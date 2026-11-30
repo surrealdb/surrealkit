@@ -30,6 +30,8 @@ pub mod codes {
 	pub const STRUCTURE_UNSUPPORTED_ENGINE: &str = "structure-unsupported-engine";
 	/// `INFO … STRUCTURE` returned a key the adapter does not map. Error.
 	pub const STRUCTURE_UNKNOWN_KEY: &str = "structure-unknown-key";
+	/// Structured field entries have no unambiguous definition for a field path. Error.
+	pub const FIELD_PATH_AMBIGUOUS: &str = "field-path-ambiguous";
 	/// A `REFERENCE` whose `ON DELETE` action is not one the contract knows. Error.
 	pub const FIELD_REFERENCE_UNRECOGNIZED: &str = "field-reference-unrecognized";
 	/// `DEFINE FIELD id` carries clauses other than `TYPE`. Warning.
