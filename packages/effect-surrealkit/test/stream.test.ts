@@ -10,7 +10,7 @@ import {
 	Stream,
 	Tracer,
 } from 'effect';
-import { QueryError, ThrownError } from 'surrealdb';
+import { SurrealQueryError, SurrealThrownError } from 'surrealdb';
 import { describe, expect, it } from 'vitest';
 
 import { makeWith } from '../src/client/client.js';
@@ -288,9 +288,11 @@ describe('stream failures and lifetime', () => {
 	const throwFrame: StreamFrame = {
 		kind: 'error',
 		slot: 1,
-		error: new ThrownError({
-			kind: 'Thrown',
+		error: new SurrealThrownError({
+			code: -32000,
 			message: 'An error occurred: stream stopped',
+			statement: undefined,
+			details: undefined,
 		}),
 		server: Duration.nanos(5n),
 	};
@@ -330,9 +332,10 @@ describe('stream failures and lifetime', () => {
 	});
 
 	it('uses the substantive error after a collateral failure', async () => {
-		const skipped = new QueryError({
-			kind: 'Query',
+		const skipped = new SurrealQueryError({
+			code: -32000,
 			message: 'The query was not executed due to a failed transaction',
+			statement: undefined,
 			details: { kind: 'NotExecuted' },
 		});
 		const { client } = withFrames([

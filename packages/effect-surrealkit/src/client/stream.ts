@@ -9,7 +9,6 @@ import {
 	Scope,
 	Stream,
 } from 'effect';
-import { UnavailableFeatureError, UnsupportedFeatureError } from 'surrealdb';
 
 import { codecIssueText } from '../internal/codecIssue.js';
 import type { Codec, Params, Statement } from '../statement/statement.js';
@@ -20,7 +19,11 @@ import {
 	StatementUnsupported,
 	StatementWriteOutcomeError,
 } from './errors.js';
-import { classify, isCollateralFailure } from './internal/classify.js';
+import {
+	classify,
+	isCollateralFailure,
+	isUnsupported,
+} from './internal/classify.js';
 import {
 	changesOf,
 	committedNote,
@@ -51,8 +54,7 @@ export const makeStream =
 		const input = (args[0] ?? {}) as Readonly<Record<string, unknown>>;
 		const decodeRow = Schema.decodeUnknownEffect(result.value);
 		const classifyError = (cause: unknown) =>
-			cause instanceof UnsupportedFeatureError ||
-			cause instanceof UnavailableFeatureError
+			isUnsupported(cause)
 				? new StatementUnsupported({
 						statement: name,
 						feature: 'stream',

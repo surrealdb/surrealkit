@@ -5,10 +5,39 @@
  * that carries its own codec, so the text never depends on input, and the
  * final result is decoded by a codec the statement names. Nothing here talks
  * to a database: `effect-surrealkit/client` runs statements.
+ *
+ * A statement is also a typed statement of the SurrealDB SDK's protocol,
+ * version 1 (`"~surrealdb/statement": 1`, `text`, `bind`, `decode`,
+ * `classify`), so the SDK's `execute` runs it with no adapter: `bind` encodes
+ * the input through the codecs and checks every value, `decode` checks the
+ * number of results and decodes the one at `valueSlot`, and `classify` turns
+ * a declared `THROW`, a transaction conflict, a record that exists or a
+ * duplicate on a declared unique index into the client's own error.
  */
-import type { Schema } from 'effect';
+import { Effect, type Schema } from 'effect';
+import type { ServerFailure } from 'surrealdb';
 
 import type { BindingUses } from '../analyze/uses.js';
+import type {
+	StatementConflict,
+	StatementDecodeError,
+	StatementEmptyResult,
+	StatementEncodeError,
+	StatementIndexConflict,
+	StatementRecordExists,
+	StatementRequestError,
+	StatementThrown,
+	StatementUnexpectedThrow,
+	StatementWriteOutcomeError,
+} from '../client/errors.js';
+import { classify } from '../client/internal/classify.js';
+import {
+	changesOf,
+	countOf,
+	decodeOutcome,
+	decode as decodeSlot,
+} from '../client/internal/decode.js';
+import { checkValues, encode } from '../client/internal/encode.js';
 import { assertResolved, withoutRefs } from './refs.js';
 
 /** A codec that needs no services, so a statement needs only a client. */
@@ -71,6 +100,18 @@ export type CheckedInput<P extends Params, I> = [P] extends [never]
 
 export const StatementTypeId = '~effect-surrealkit/Statement';
 
+/** The key and version of the SDK's typed-statement protocol. */
+export const SdkStatementKey = '~surrealdb/statement';
+
+/** What `classify` gives in place of a server failure. */
+export type Classified<Throws extends string, Unique extends string> =
+	| StatementRequestError
+	| StatementConflict
+	| StatementRecordExists
+	| StatementIndexConflict<Unique>
+	| StatementThrown<Throws>
+	| StatementUnexpectedThrow;
+
 /**
  * - `sql`: the SurrealQL text, one or more statements.
  * - `params`: the codec of every binding the text reads. Values are encoded
@@ -126,6 +167,26 @@ export interface Statement<
 	Unique extends string = string,
 > {
 	readonly [StatementTypeId]: typeof StatementTypeId;
+	/** The version of the SDK's typed-statement protocol this value speaks. */
+	readonly [SdkStatementKey]: 1;
+	/** The text, as the SDK's protocol names it: `sql`. */
+	readonly text: string;
+	/**
+	 * The bindings for an input: encoded by the codecs, every value checked.
+	 * The SDK's `execute` takes the input whole, `{}` when nothing is bound.
+	 */
+	bind(
+		input: Input<P>,
+	): Effect.Effect<Readonly<Record<string, unknown>>, StatementEncodeError>;
+	/** The result, from the answer of every statement of the text. */
+	decode(
+		results: ReadonlyArray<unknown>,
+	): Effect.Effect<
+		R['Type'],
+		StatementDecodeError | StatementEmptyResult | StatementWriteOutcomeError
+	>;
+	/** What a server failure becomes. */
+	readonly classify: (error: ServerFailure) => Classified<Throws, Unique>;
 	readonly name: string;
 	readonly sql: string;
 	readonly params: P;
@@ -210,6 +271,40 @@ const scopedNames: ReadonlySet<string> = new Set([
 	'after',
 	'event',
 ]);
+
+/**
+ * Gives a statement the members of the SDK's typed-statement protocol. They
+ * are not enumerable, so a statement still compares, prints and serialises as
+ * its description alone.
+ */
+const protocol = (statement: AnyStatement): void => {
+	const writes = changesOf([statement]);
+	Object.defineProperties(statement, {
+		[SdkStatementKey]: { value: 1 },
+		text: { value: statement.sql },
+		bind: {
+			value: (input: Readonly<Record<string, unknown>> = {}) =>
+				encode(statement, input).pipe(
+					Effect.tap((bindings) =>
+						checkValues(bindings, () => statement.name, undefined),
+					),
+				),
+		},
+		decode: {
+			value: (results: ReadonlyArray<unknown>) =>
+				countOf(statement.name, results, statement.slots, writes).pipe(
+					Effect.flatMap((all) =>
+						decodeSlot(statement, all, 0, writes),
+					),
+					Effect.mapError(decodeOutcome(statement.name, writes)),
+				),
+		},
+		classify: {
+			value: (error: ServerFailure) =>
+				classify(statement.name, [statement], error),
+		},
+	});
+};
 
 /**
  * Rejects a name SurrealQL cannot read back as a variable, or one only the
@@ -482,7 +577,8 @@ export const make = <
 			openTargets: options.openTargets,
 		}),
 		...(options.uses !== undefined && { uses: options.uses }),
-	};
+	} as unknown as Statement<P, R, Throws, Unique>;
+	protocol(statement);
 	assertStatement(statement);
 	assertUniqueIndexes(statement);
 	assertResolved(options.params, `statement \`${statement.name}\``);

@@ -1,12 +1,4 @@
 import { Context, Duration, Effect, Exit, type Schedule, Stream } from 'effect';
-import {
-	ConnectionUnavailableError,
-	InvalidSessionError,
-	MissingNamespaceDatabaseError,
-	ServerError,
-	UnavailableFeatureError,
-	UnsupportedFeatureError,
-} from 'surrealdb';
 
 import type { ElementOf } from '../statement/expr.js';
 import type {
@@ -45,6 +37,8 @@ import {
 import {
 	classify,
 	firstFailure,
+	isDefiniteRejection,
+	isUnsupported,
 	requestErrorText,
 } from './internal/classify.js';
 import { countOf, decode } from './internal/decode.js';
@@ -154,15 +148,7 @@ const commitError = (cause: unknown): TransactionError => {
 	const classified = classify(name, [], cause);
 	if (classified instanceof StatementConflict) return classified;
 	// The server answered, or the SDK refused to send the request.
-	if (
-		cause instanceof ServerError ||
-		cause instanceof ConnectionUnavailableError ||
-		cause instanceof InvalidSessionError ||
-		cause instanceof MissingNamespaceDatabaseError ||
-		cause instanceof UnsupportedFeatureError ||
-		cause instanceof UnavailableFeatureError
-	)
-		return requestError(cause);
+	if (isDefiniteRejection(cause)) return requestError(cause);
 	return commitUnknown(cause);
 };
 
@@ -369,10 +355,7 @@ const beginTransaction = (begin: NonNullable<Transport['begin']>) =>
 		Effect.tryPromise({
 			try: (signal) => begin(signal),
 			catch: (cause) =>
-				cause instanceof UnsupportedFeatureError ||
-				cause instanceof UnavailableFeatureError
-					? unsupported(cause)
-					: requestError(cause),
+				isUnsupported(cause) ? unsupported(cause) : requestError(cause),
 		}),
 	);
 

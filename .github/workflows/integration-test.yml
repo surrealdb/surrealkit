@@ -448,7 +448,9 @@ jobs:
                 # glibc (2.38+) than this runner has.
                 asset="surrealkit-${{ matrix.release }}-x86_64-unknown-linux-musl.tar.gz"
                 mkdir -p /tmp/old
-                gh release download "${{ matrix.release }}" --repo "${{ github.repository }}" \
+                # The release as published, from the repository that publishes it, so a
+                # fork's run upgrades from it too.
+                gh release download "${{ matrix.release }}" --repo surrealdb/surrealkit \
                     --pattern "$asset" --pattern "$asset.sha256" --dir /tmp/old
                 (cd /tmp/old && sha256sum -c "$asset.sha256")
                 tar -xzf "/tmp/old/$asset" -C /tmp/old

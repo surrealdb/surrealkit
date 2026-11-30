@@ -1,7 +1,11 @@
 import { inspect } from 'node:util';
 
 import { Effect, Schema, Stream } from 'effect';
-import { Features, UnavailableFeatureError } from 'surrealdb';
+import {
+	SurrealQueryError,
+	SurrealThrownError,
+	SurrealUnsupportedFeatureError,
+} from 'surrealdb';
 import { describe, expect, it } from 'vitest';
 
 import { makeWith } from '../src/client/client.js';
@@ -89,12 +93,12 @@ it('keeps undeclared THROW text for deliberate access and displays declared text
 });
 
 it('renders a transaction conflict without exposing the engine message', async () => {
-	const cause = Object.assign(
-		new Error(`Transaction conflict on ${marker}`),
-		{
-			isTransactionConflict: true,
-		},
-	);
+	const cause = new SurrealQueryError({
+		code: -32000,
+		message: `Transaction conflict on ${marker}`,
+		statement: undefined,
+		details: { kind: 'TransactionConflict' },
+	});
 	const client = makeWith({
 		...scriptedTransport({}).transport,
 		collect: async () => {
@@ -108,7 +112,10 @@ it('renders a transaction conflict without exposing the engine message', async (
 });
 
 it('renders unavailable streaming without exposing the reported SDK version', async () => {
-	const cause = new UnavailableFeatureError(Features.QueryStreaming, marker);
+	const cause = new SurrealUnsupportedFeatureError({
+		feature: 'query-streaming',
+		version: marker,
+	});
 	const client = makeWith({
 		...scriptedTransport({}).transport,
 		stream: () => {
@@ -321,7 +328,12 @@ describe('constraint errors', () => {
 	it('a THROW of the same text is a thrown message, not a conflict', async () => {
 		const error = await rejected(
 			failingWith(
-				Object.assign(duplicate('person_email'), { kind: 'Thrown' }),
+				new SurrealThrownError({
+					code: -32000,
+					message: duplicate('person_email').message,
+					statement: undefined,
+					details: undefined,
+				}),
 			).run(write, { entry: marker }),
 		);
 		expect(error).toBeInstanceOf(StatementUnexpectedThrow);

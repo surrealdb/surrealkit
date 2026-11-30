@@ -1,5 +1,5 @@
 {
-	"sdk": "2.2.2",
+	"sdk": "3.0.0-alpha.4",
 	"engine": "4.0.1",
 	"transport": "embedded",
 	"signedZero": {
@@ -31,7 +31,7 @@
 		"stream": {
 			"supported": true,
 			"requests": 1,
-			"serverTiming": true
+			"serverTiming": false
 		},
 		"withTransaction": {
 			"supported": true,

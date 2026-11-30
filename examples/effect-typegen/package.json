@@ -9,9 +9,9 @@
 		"typecheck": "tsc --noEmit"
 	},
 	"dependencies": {
-		"effect": "4.1.5",
+		"effect": "^4.1.7",
 		"effect-surrealkit": "file:../../packages/effect-surrealkit",
-		"surrealdb": "2.2.2"
+		"surrealdb": "github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.4"
 	},
 	"devDependencies": {
 		"typescript": "^5.9.2"

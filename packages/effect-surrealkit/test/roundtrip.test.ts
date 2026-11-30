@@ -16,9 +16,18 @@
  * `surrealkit test --exec`.
  */
 import { inspect } from 'node:util';
-
-import { Arbitrary, Effect, Schema } from 'effect';
-import { Duration, equals, escapeIdent, RecordId, Surreal } from 'surrealdb';
+import { Arbitrary, Effect, Redacted, Schema } from 'effect';
+import {
+	AccessToken,
+	BoundQuery,
+	Database,
+	Duration,
+	equals,
+	escapeIdent,
+	Namespace,
+	RecordId,
+} from 'surrealdb';
+import { SurrealClient } from 'surrealdb/promise';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import * as S from '../src/index.js';
@@ -89,14 +98,17 @@ interface TableCase {
 describe.skipIf(!prepared)(
 	'generated corpus modules against a prepared engine',
 	() => {
-		let db: Surreal;
+		// biome-ignore lint/suspicious/noExplicitAny: the client's capabilities differ by transport
+		let db: SurrealClient<any>;
 		let counter = 0;
 
 		const query = async <T = unknown>(
 			sql: string,
 			vars?: Row,
 		): Promise<T> => {
-			const results = await db.query<unknown[]>(sql, vars);
+			const results = (await db.query(
+				new BoundQuery(sql, { ...vars }),
+			)) as unknown[];
 			return results[results.length - 1] as T;
 		};
 
@@ -106,17 +118,27 @@ describe.skipIf(!prepared)(
 			const url = new URL(endpoint);
 			if (url.pathname === '/' || url.pathname === '')
 				url.pathname = '/rpc';
-			db = new Surreal();
-			await db.connect(url.toString());
-			// Owner of the suite database only, never a server-wide token.
-			await db.authenticate(
-				env.SURREALKIT_EXEC_TOKEN ?? fail('no database token'),
+			db = await SurrealClient.connect(
+				url.toString() as `ws://${string}`,
+				{
+					namespace: Namespace(
+						env.SURREALKIT_EXEC_NAMESPACE ?? fail('no namespace'),
+					),
+					database: Database(
+						env.SURREALKIT_EXEC_DATABASE ?? fail('no database'),
+					),
+					// Owner of the suite database only, never a server-wide token.
+					auth: {
+						_tag: 'Token',
+						token: AccessToken(
+							Redacted.make(
+								env.SURREALKIT_EXEC_TOKEN ??
+									fail('no database token'),
+							),
+						),
+					},
+				},
 			);
-			await db.use({
-				namespace:
-					env.SURREALKIT_EXEC_NAMESPACE ?? fail('no namespace'),
-				database: env.SURREALKIT_EXEC_DATABASE ?? fail('no database'),
-			});
 		});
 		afterAll(async () => {
 			await db?.close();

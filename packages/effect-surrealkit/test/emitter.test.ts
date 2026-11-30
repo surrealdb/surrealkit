@@ -22,6 +22,7 @@ import {
 	semanticDigest,
 } from '../src/emitter/index.js';
 import { refine, type TableDescriptor } from '../src/index.js';
+import { runChild } from './child.js';
 import {
 	at,
 	compiledPath,
@@ -785,9 +786,7 @@ describe('generation rules', () => {
 				'bin',
 				'tsc',
 			);
-			const compiled = spawnSync(process.execPath, [tsc, '-p', dir], {
-				encoding: 'utf8',
-			});
+			const compiled = await runChild(process.execPath, [tsc, '-p', dir]);
 			expect(`${compiled.stdout}${compiled.stderr}`).toBe('');
 			expect(compiled.status).toBe(0);
 		} finally {
@@ -835,9 +834,7 @@ describe('generation rules', () => {
 				'bin',
 				'tsc',
 			);
-			const compiled = spawnSync(process.execPath, [tsc, '-p', dir], {
-				encoding: 'utf8',
-			});
+			const compiled = await runChild(process.execPath, [tsc, '-p', dir]);
 			expect(`${compiled.stdout}${compiled.stderr}`).toBe('');
 			expect(compiled.status).toBe(0);
 		} finally {
@@ -920,9 +917,7 @@ describe('generation rules', () => {
 				'bin',
 				'tsc',
 			);
-			const compiled = spawnSync('node', [tsc, '-p', dir], {
-				encoding: 'utf8',
-			});
+			const compiled = await runChild('node', [tsc, '-p', dir]);
 			expect(`${compiled.stdout}${compiled.stderr}`).toBe('');
 			expect(compiled.status).toBe(0);
 
@@ -954,7 +949,7 @@ describe('generation rules', () => {
 				!existsSync(built) ||
 				statSync(built).mtimeMs < newest(join(pkg, 'src'))
 			) {
-				const built = spawnSync(
+				const built = await runChild(
 					'node',
 					[
 						join(
@@ -965,7 +960,7 @@ describe('generation rules', () => {
 							'cli-default.js',
 						),
 					],
-					{ cwd: pkg, encoding: 'utf8' },
+					{ cwd: pkg },
 				);
 				expect(built.status, built.stderr).toBe(0);
 			}
@@ -995,7 +990,8 @@ describe('generation rules', () => {
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
-	});
+		// With a stale dist/ it builds the package first.
+	}, 300_000);
 
 	it('closes an object without declared children unless it is FLEXIBLE or its table SCHEMALESS', async () => {
 		const document = example();

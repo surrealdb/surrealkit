@@ -1,7 +1,7 @@
 {
 	"name": "effect-surrealkit",
-	"version": "0.1.0",
-	"description": "Effect v4 schemas for SurrealDB values (SDK 2.x), an Effect emitter for SurrealKit schema documents, and typed statements built from the generated modules or analysed from .surql files",
+	"version": "1.0.0-rc.3",
+	"description": "Effect v4 schemas for SurrealDB values (SDK 3.0), an Effect emitter for SurrealKit schema documents, and typed statements built from the generated modules or analysed from .surql files",
 	"license": "Apache-2.0",
 	"type": "module",
 	"main": "./dist/index.js",
@@ -88,9 +88,9 @@
 		"surrealkit"
 	],
 	"peerDependencies": {
-		"@surrealdb/node": "^3.2.0",
-		"effect": "^4.1.5",
-		"surrealdb": "^2.2.2"
+		"@surrealdb/node": "^4.0.0",
+		"effect": "^4.1.7",
+		"surrealdb": "^3.0.0-alpha.3"
 	},
 	"peerDependenciesMeta": {
 		"@surrealdb/node": {
@@ -99,12 +99,12 @@
 	},
 	"devDependencies": {
 		"@biomejs/biome": "2.4.2",
-		"@surrealdb/node": "3.2.0",
+		"@surrealdb/node": "github:benpsnyder/surrealdb.js#surrealdb-node-4.0.0-b5c0d5639585",
 		"@surrealdb/node-native": "4.0.1",
 		"@types/node": "^24.3.0",
 		"ajv": "8.17.1",
-		"effect": "4.1.5",
-		"surrealdb": "2.2.2",
+		"effect": "^4.1.7",
+		"surrealdb": "github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.4",
 		"tsup": "^8.2.4",
 		"typescript": "^5.9.2",
 		"vitest": "^3.2.4"

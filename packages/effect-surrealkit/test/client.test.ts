@@ -13,11 +13,16 @@ import {
 } from 'effect';
 import { TestClock } from 'effect/testing';
 import {
+	type BoundQuery,
 	DateTime,
-	ExpressionError,
 	GeometryCollection,
 	GeometryPoint,
 	RecordId,
+	Surreal,
+	SurrealAlreadyExistsError,
+	SurrealQueryError,
+	SurrealServerInternalError,
+	SurrealThrownError,
 } from 'surrealdb';
 import { describe, expect, it } from 'vitest';
 
@@ -104,65 +109,72 @@ const transactionRefusal = (sql: string): string | undefined => {
 	return undefined;
 };
 
-/** An SDK stand-in that records each request and answers with `answer`. */
+/**
+ * An SDK stand-in that records each request and answers with `answer`: a
+ * Promise client whose `runEffect` runs the client's Effect on a `Surreal`
+ * service of `query`, `queryAnswers` and `transaction`.
+ */
 const fake = (answer: (call: Call) => Promise<unknown>) => {
 	const calls: Array<Call> = [];
-	const db = {
-		query: (sql: string, bindings: Record<string, unknown> = {}) => {
-			let signal: AbortSignal | undefined;
-			let retry: unknown;
-			const request = {
-				signal(value: AbortSignal | undefined) {
-					signal = value;
-					return request;
-				},
-				retry(value: unknown) {
-					retry = value;
-					return request;
-				},
-				// biome-ignore lint/suspicious/noThenProperty: the SDK's query is a thenable
-				then(
-					resolve: (value: unknown) => unknown,
-					reject: (reason: unknown) => unknown,
-				) {
-					const call = {
-						sql,
-						bindings,
-						atomic: false,
-						retry,
-						signal,
-					};
-					calls.push(call);
-					return answer(call).then(resolve, reject);
-				},
-			};
-			return request;
-		},
-		transaction: (
-			queries: ReadonlyArray<{
-				readonly query: string;
-				readonly bindings: Record<string, unknown>;
-			}>,
-			options?: {
-				readonly retry?: unknown;
-				readonly signal?: AbortSignal;
+	let signal: AbortSignal | undefined;
+	const sent = (call: Call) =>
+		Effect.tryPromise({
+			try: () => {
+				calls.push(call);
+				return answer(call);
 			},
-		) => {
+			catch: (error) => error,
+		});
+	const service = {
+		query: (query: BoundQuery) =>
+			sent({
+				sql: query.query,
+				bindings: query.bindings as Record<string, unknown>,
+				atomic: false,
+				retry: undefined,
+				signal,
+			}),
+		queryAnswers: (query: BoundQuery) =>
+			sent({
+				sql: query.query,
+				bindings: query.bindings as Record<string, unknown>,
+				atomic: false,
+				retry: undefined,
+				signal,
+			}).pipe(
+				Effect.map((values) =>
+					(values as ReadonlyArray<unknown>).map((value) => ({
+						ok: true,
+						value,
+					})),
+				),
+			),
+		transaction: (queries: ReadonlyArray<BoundQuery>) => {
 			const [first] = queries;
 			const refusal = transactionRefusal(first?.query ?? '');
-			if (refusal !== undefined) {
-				return Promise.reject(new ExpressionError(refusal));
-			}
-			const call = {
+			if (refusal !== undefined) return Effect.fail(new Error(refusal));
+			return sent({
 				sql: first?.query ?? '',
-				bindings: first?.bindings ?? {},
+				bindings: (first?.bindings ?? {}) as Record<string, unknown>,
 				atomic: true,
-				retry: options?.retry,
-				signal: options?.signal,
+				retry: undefined,
+				signal,
 				request: first,
-			};
-			calls.push(call);
-			return answer(call);
+			});
+		},
+	};
+	const db = {
+		runEffect: <A, E>(
+			program: Effect.Effect<A, E, Surreal>,
+			options?: { readonly signal?: AbortSignal | undefined },
+		) => {
+			signal = options?.signal;
+			return Effect.runPromise(
+				Effect.provideService(program, Surreal, service as never),
+				options?.signal === undefined
+					? undefined
+					: { signal: options.signal },
+			);
 		},
 	};
 	return { calls, client: makeClient(db as unknown as Queryable), db };
@@ -171,8 +183,35 @@ const fake = (answer: (call: Call) => Promise<unknown>) => {
 const failure = <A, E>(effect: Effect.Effect<A, E>): Promise<E> =>
 	Effect.runPromise(Effect.flip(effect));
 
-const serverError = (message: string, fields: Record<string, unknown>) =>
-	Object.assign(new Error(message), fields);
+/** A server's error, as the SDK reports it. */
+const serverError = (message: string, fields: Record<string, unknown>) => {
+	const base = { code: -32000, message, statement: undefined };
+	if (fields.isTransactionConflict === true)
+		return new SurrealQueryError({
+			...base,
+			details: { kind: 'TransactionConflict' },
+		});
+	switch (fields.kind) {
+		case 'Thrown':
+			return new SurrealThrownError({ ...base, details: undefined });
+		case 'AlreadyExists':
+			return new SurrealAlreadyExistsError({
+				...base,
+				details: fields.details as never,
+			});
+		case 'Query':
+			return new SurrealQueryError({
+				...base,
+				details: fields.details as never,
+			});
+		default:
+			return new SurrealServerInternalError({
+				...base,
+				kind: String(fields.kind ?? 'Internal'),
+				details: undefined,
+			});
+	}
+};
 
 const add = make({
 	name: 'add',

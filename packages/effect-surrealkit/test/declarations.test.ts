@@ -6,7 +6,6 @@
  * has a portable name for it only if the consumer's program resolves
  * `surrealdb` itself, so a fresh build (no tsbuildinfo) must report no TS2883.
  */
-import { spawnSync } from 'node:child_process';
 import {
 	cpSync,
 	mkdirSync,
@@ -23,6 +22,7 @@ import ts from 'typescript';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { PEER_VERSIONS } from '../src/emitter/version.js';
+import { runChild } from './child.js';
 import { goldenDir } from './documents.js';
 
 const pkg = join(import.meta.dirname, '..');
@@ -174,11 +174,13 @@ export const program = (person: typeof PersonCreate.Type) =>
 describe('declaration emit in a pnpm consumer', () => {
 	let root = '';
 
-	beforeAll(() => {
-		const built = spawnSync(
+	// The whole build, declarations included: about a minute on a loaded
+	// runner, beyond the 60 s hookTimeout.
+	beforeAll(async () => {
+		const built = await runChild(
 			process.execPath,
 			[join(modules, 'tsup', 'dist', 'cli-default.js')],
-			{ cwd: pkg, encoding: 'utf8' },
+			{ cwd: pkg },
 		);
 		expect(built.status, `${built.stdout}${built.stderr}`).toBe(0);
 
@@ -206,18 +208,17 @@ describe('declaration emit in a pnpm consumer', () => {
 		};
 		place('uuidv7', '1.2.1', []);
 		place('@surrealdb/cbor', '2.0.0-alpha.4', []);
-		place('@surrealdb/sqon', '0.2.1', [
-			['@surrealdb/cbor', '2.0.0-alpha.4'],
-			['uuidv7', '1.2.1'],
-		]);
-		place('surrealdb', PEER_VERSIONS.surrealdb, [
-			['@surrealdb/sqon', '0.2.1'],
-		]);
 		// effect is large and has no dependencies: link it in place.
 		link(
 			join(modules, 'effect'),
 			join(entry('effect', PEER_VERSIONS.effect), 'effect'),
 		);
+		// The SDK's dependencies, and effect, its peer, beside it.
+		place('surrealdb', PEER_VERSIONS.surrealdb, [
+			['@surrealdb/cbor', '2.0.0-alpha.4'],
+			['uuidv7', '1.2.1'],
+			['effect', PEER_VERSIONS.effect],
+		]);
 		const self = join(
 			entry('effect-surrealkit', '0.1.0'),
 			'effect-surrealkit',
@@ -272,7 +273,7 @@ describe('declaration emit in a pnpm consumer', () => {
 				include: ['src/**/*.ts'],
 			}),
 		);
-	});
+	}, 300_000);
 
 	afterAll(() => {
 		if (root !== '' && process.env.KEEP_PNPM_ROOT !== '1')
@@ -280,11 +281,11 @@ describe('declaration emit in a pnpm consumer', () => {
 		else console.log('kept', root);
 	});
 
-	it('the corpus modules, and statements built from them, emit declarations with no non-portable type', () => {
-		const result = spawnSync(
+	it('the corpus modules, and statements built from them, emit declarations with no non-portable type', async () => {
+		const result = await runChild(
 			process.execPath,
 			[join(modules, 'typescript', 'bin', 'tsc'), '-p', root],
-			{ cwd: root, encoding: 'utf8' },
+			{ cwd: root },
 		);
 		const output = `${result.stdout}${result.stderr}`;
 		expect(output).not.toMatch(/TS2883|TS2742/);
