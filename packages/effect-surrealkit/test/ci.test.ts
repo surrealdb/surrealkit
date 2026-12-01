@@ -1,8 +1,9 @@
 /**
  * The Node floor in `engines` is exercised: the CI jobs that run the suite
- * and the content mapper each run on it.
+ * and the content mapper each run on it. The server the engine job starts has
+ * the transport goldens and skip lists its lanes compare with.
  */
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
@@ -64,5 +65,53 @@ describe('the CI workflow', () => {
 		expect(job).toBeDefined();
 		expect(nodeVersions(job as string)).toEqual([floor, '24']);
 		expect(job).toMatch(/node-version: \$\{\{ matrix\.node \}\}/u);
+	});
+
+	/**
+	 * The engine job runs the suite over WebSocket and HTTP RPC against the
+	 * server its matrix names. The transport matrix test reads the golden
+	 * named by that server's exact version, and skips where there is none;
+	 * `test:skips` reads the lists named by its major and minor version.
+	 */
+	const engine = jobs.get('engine') ?? '';
+	const servers = /^\s+surrealdb: \[(.*)\]\s*$/mu
+		.exec(engine)?.[1]
+		?.split(',')
+		.map((v) => v.trim().replace(/^"|"$/gu, ''));
+
+	it('starts a released SurrealDB in the engine job', () => {
+		expect(engine).toMatch(
+			/image: surrealdb\/surrealdb:\$\{\{ matrix\.surrealdb \}\}/u,
+		);
+		expect(servers).toBeDefined();
+		expect(servers?.length).toBeGreaterThan(0);
+		for (const server of servers ?? [])
+			expect(server).toMatch(/^v\d+\.\d+\.\d+$/u);
+	});
+
+	it.each(
+		(servers ?? []).flatMap((server) =>
+			['ws', 'http'].map((transport) => [server, transport] as const),
+		),
+	)('has the transport golden and the skip list the engine job reads on %s over %s', (server, transport) => {
+		const version = server.replace(/^v/u, '');
+		const minor = version.split('.').slice(0, 2).join('.');
+		expect(
+			existsSync(
+				join(
+					packageRoot,
+					'test',
+					'golden',
+					'transports',
+					`${version}-${transport}.json`,
+				),
+			),
+			`test/golden/transports/${version}-${transport}.json`,
+		).toBe(true);
+		const lane = `remote-${minor}${transport === 'http' ? '-http' : ''}`;
+		expect(
+			existsSync(join(packageRoot, 'test', 'skips', `${lane}.txt`)),
+			`test/skips/${lane}.txt`,
+		).toBe(true);
 	});
 });

@@ -5,6 +5,7 @@
  */
 import { Effect, Layer, Schedule, Schema } from 'effect';
 import * as SurrealSchema from 'effect-surrealkit';
+import { Surreal } from 'surrealdb';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
@@ -187,10 +188,19 @@ describe.skipIf(!engineConfigured)('against the engine', () => {
 			expect(asUser).toEqual([
 				{ id: expect.anything(), name: 'Ann', age: 30 },
 			]);
-			expect(session).toMatchObject(
+			// The session closed with the scope: the SDK refuses its calls.
+			await expect(
+				Promise.resolve(
+					session.runEffect(
+						Effect.flatMap(Effect.service(Surreal), (db) =>
+							db.query('RETURN 1;'),
+						),
+					),
+				),
+			).rejects.toMatchObject(
 				engine.transport === 'http'
-					? { isConnected: false }
-					: { isValid: false },
+					? {}
+					: { _tag: 'SurrealUsageError' },
 			);
 			expect(await runHere(run(visible))).toEqual(asRoot);
 		});

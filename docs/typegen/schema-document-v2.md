@@ -76,7 +76,12 @@ know MUST produce the error diagnostic `structure-unknown-key` rather than being
 dropped. Supported today: SurrealDB **3.2.x**, **3.3.x** and **4.0.x**.
 
 Plain `INFO` (the `DEFINE …` strings) MAY be captured as evidence in `define`
-properties. It is never the source of a semantic value when STRUCTURE provides one.
+properties. When SurrealDB 3.3 reports both a generated wildcard and its explicit
+definition, plain `INFO` can corroborate the effective STRUCTURE entry. The
+adapter only resolves a pair with the same quoted wildcard path and parent
+element kind when the other entry has only generated defaults. A conflict
+without that evidence is `field-path-ambiguous`. Semantic values still come from
+the STRUCTURE entry.
 
 For an engine minor without an adapter, SurrealKit still produces a document, read from
 plain `INFO` by a fallback reader that splits each engine-rendered `DEFINE` into its
@@ -545,6 +550,7 @@ reason, in its configuration. Codes are stable identifiers; reasons are not.
 | --- | --- | --- |
 | `structure-unsupported-engine` | error | The engine minor has no adapter. |
 | `structure-unknown-key` | error | STRUCTURE returned a key the adapter does not map. |
+| `field-path-ambiguous` | error | STRUCTURE returned repeated definitions without a provable effective field. |
 | `kind-unrecognized` | error | A kind string could not be parsed; the kind becomes `unknown`. |
 | `param-value-nondeterministic` | error | `surrealkit compile`: a `DEFINE PARAM` stored a different value when defined again (`time::now()`, `rand::*`), so the document would change on every run. |
 | `compile-engine-mismatch` | error | `surrealkit compile`: `[typegen] engine` names an engine minor other than the embedded one, so the document describes the embedded engine's behaviour. |
@@ -658,7 +664,7 @@ sent on its own to a fresh `corpus`/`corpus` database as root.
 Gated modules live outside `schema/` on purpose: SurrealKit's own suite
 (`schema_state::tests::splitting_and_preparing_agree_with_surrealdb`) applies every file
 under a `schema/` directory in the repository, alone, to a default-capability engine on
-every CI lane (embedded 4.0.0 and servers 3.2.4, 3.3.0 and 4.0.0), and checks that splitting
+every CI lane (embedded 4.0.0 and a 4.0.1 server), and checks that splitting
 and `OVERWRITE` preparation agree with SurrealDB. Every `schema/` file therefore has to be
 portable and free of duplicate definitions; the typegen corpus's files are applied after the
 files before them, because 4.0 refuses a nested field whose parent is not declared yet. The repository-wide splitter-parity test

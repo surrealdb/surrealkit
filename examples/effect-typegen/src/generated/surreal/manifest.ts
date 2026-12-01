@@ -4,13 +4,13 @@
 export const manifest = {
 	store: "app",
 	semanticDigest: "sha256:54af6f982acad58a2114c56e70d65ce5a6217fc7f881a5205a800f99504e30a1",
-	emitter: { name: "effect-surrealkit", version: "0.1.0" },
+	emitter: { name: "effect-surrealkit", version: "1.0.0-rc.6" },
 	profile: { int: "safe-number", datetime: "sdk" },
-	peers: { effect: "4.1.5", surrealdb: "2.2.2" },
+	peers: { effect: "4.1.7", surrealdb: "3.0.0-alpha.5" },
 	source: {
 		kind: "compile",
 		modules: ["default"],
-		surrealkit: "1.0.0-beta.7",
+		surrealkit: "1.0.0-rc.6",
 		engine: "4.0.0",
 		adapter: "structure-4.0",
 	},

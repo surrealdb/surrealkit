@@ -323,6 +323,7 @@ export {
 	type NoParams,
 	type Params,
 	type Result,
+	SdkStatementKey,
 	type Statement,
 	StatementTypeId,
 	type Thrown,

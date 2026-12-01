@@ -19,9 +19,12 @@ import { describe, expect, it } from 'vitest';
 import {
 	decodeDocument,
 	generate,
+	PEER_VERSIONS,
 	semanticDigest,
 } from '../src/emitter/index.js';
+import { unarySchema } from '../src/emitter/kinds.js';
 import { refine, type TableDescriptor } from '../src/index.js';
+import { runChild } from './child.js';
 import {
 	at,
 	compiledPath,
@@ -238,15 +241,21 @@ describe('golden generated output', () => {
 			join(goldenDir('example'), 'manifest.ts'),
 			'utf8',
 		);
-		const bumped = manifest
-			.replace(
-				'name: "effect-surrealkit", version: "0.1.0"',
-				'name: "effect-surrealkit", version: "0.2.0"',
-			)
-			.replace('surrealkit: "1.0.0-beta.6"', 'surrealkit: "1.0.0"')
-			.replace('commit: "fd7b075"', 'commit: "0123456789abcdef"')
-			.replace('engine: "3.3.0"', 'engine: "3.3.9"');
-		expect(bumped).not.toBe(manifest);
+		// The emitter version is whichever release last regenerated the golden.
+		let bumped = manifest;
+		for (const [from, to] of [
+			[
+				/name: "effect-surrealkit", version: "[^"]*"/,
+				'name: "effect-surrealkit", version: "0.0.0-bumped"',
+			],
+			['surrealkit: "1.0.0-beta.6"', 'surrealkit: "1.0.0"'],
+			['commit: "fd7b075"', 'commit: "0123456789abcdef"'],
+			['engine: "3.3.0"', 'engine: "3.3.9"'],
+		] as const) {
+			const next = bumped.replace(from, to);
+			expect(next, to).not.toBe(bumped);
+			bumped = next;
+		}
 		expect(withoutToolVersions(bumped)).toBe(withoutToolVersions(manifest));
 		const unpinnedCommit = manifest.replace(/\t\tcommit: "[^"]*",\n/, '');
 		expect(withoutToolVersions(unpinnedCommit)).toBe(
@@ -256,8 +265,11 @@ describe('golden generated output', () => {
 			['name: "effect-surrealkit"', 'name: "other"'],
 			['adapter: "structure-3.3"', 'adapter: "structure-3.2"'],
 			['store: "corpus"', 'store: "other"'],
-			['effect: "4.1.5"', 'effect: "4.1.6"'],
-			['surrealdb: "2.2.2"', 'surrealdb: "2.2.3"'],
+			[`effect: "${PEER_VERSIONS.effect}"`, 'effect: "0.0.0-other"'],
+			[
+				`surrealdb: "${PEER_VERSIONS.surrealdb}"`,
+				'surrealdb: "0.0.0-other"',
+			],
 		] as const) {
 			expect(
 				withoutToolVersions(manifest.replace(from, to)),
@@ -292,6 +304,68 @@ describe('generation rules', () => {
 		expect(
 			normal.files.map((file) => file.content).join('\n'),
 		).not.toContain('.pipe(Schema.optionalKey)');
+	});
+	it('extends a trailing pipe instead of chaining another one', () => {
+		expect(unarySchema('Schema.Array', 'SurrealSchema.String', true)).toBe(
+			'Schema.Array(SurrealSchema.String)',
+		);
+		expect(
+			unarySchema('Schema.optionalKey', 'Schema.Struct({ a: X })', true),
+		).toBe('Schema.Struct({ a: X }).pipe(Schema.optionalKey)');
+		expect(
+			unarySchema(
+				'Schema.optionalKey',
+				'Schema.Struct({ a: X }).pipe(Schema.Array)',
+				true,
+			),
+		).toBe(
+			'Schema.Struct({ a: X }).pipe(Schema.Array, Schema.optionalKey)',
+		);
+		expect(
+			unarySchema('Schema.optionalKey', 'Schema.Literals([")"])', true),
+		).toBe('Schema.Literals([")"]).pipe(Schema.optionalKey)');
+		expect(
+			unarySchema(
+				'Schema.optionalKey',
+				'X.pipe(Schema.Array).check(c)',
+				true,
+			),
+		).toBe('X.pipe(Schema.Array).check(c).pipe(Schema.optionalKey)');
+		expect(
+			unarySchema('Schema.optionalKey', 'Schema.Struct({})', false),
+		).toBe('Schema.optionalKey(Schema.Struct({}))');
+	});
+	it('pipes nullable and optional wrappers around a call', () => {
+		expect(
+			unarySchema(
+				'Schema.NullOr',
+				'SurrealSchema.RecordIdFromJsonAs(SiteId)',
+				true,
+			),
+		).toBe('SurrealSchema.RecordIdFromJsonAs(SiteId).pipe(Schema.NullOr)');
+		expect(
+			unarySchema(
+				'Schema.optionalKey',
+				unarySchema(
+					'Schema.NullOr',
+					'SurrealSchema.RecordIdFromJsonAs(SiteId)',
+					true,
+				),
+				true,
+			),
+		).toBe(
+			'SurrealSchema.RecordIdFromJsonAs(SiteId).pipe(Schema.NullOr, Schema.optionalKey)',
+		);
+	});
+	it('never chains pipe calls in pipeable output', async () => {
+		const document = readJson(compiledPath('corpus'));
+		const piped = await run(
+			generate(document, { ...corpusOptions, pipeable: true }),
+		);
+		for (const file of piped.files)
+			expect(file.content, file.path).not.toMatch(
+				/\)\.pipe\([^()]*\)\.pipe\(/,
+			);
 	});
 	const example = () =>
 		readJson(examplePath) as Record<string, unknown> & {
@@ -785,9 +859,7 @@ describe('generation rules', () => {
 				'bin',
 				'tsc',
 			);
-			const compiled = spawnSync(process.execPath, [tsc, '-p', dir], {
-				encoding: 'utf8',
-			});
+			const compiled = await runChild(process.execPath, [tsc, '-p', dir]);
 			expect(`${compiled.stdout}${compiled.stderr}`).toBe('');
 			expect(compiled.status).toBe(0);
 		} finally {
@@ -835,9 +907,7 @@ describe('generation rules', () => {
 				'bin',
 				'tsc',
 			);
-			const compiled = spawnSync(process.execPath, [tsc, '-p', dir], {
-				encoding: 'utf8',
-			});
+			const compiled = await runChild(process.execPath, [tsc, '-p', dir]);
 			expect(`${compiled.stdout}${compiled.stderr}`).toBe('');
 			expect(compiled.status).toBe(0);
 		} finally {
@@ -920,9 +990,7 @@ describe('generation rules', () => {
 				'bin',
 				'tsc',
 			);
-			const compiled = spawnSync('node', [tsc, '-p', dir], {
-				encoding: 'utf8',
-			});
+			const compiled = await runChild('node', [tsc, '-p', dir]);
 			expect(`${compiled.stdout}${compiled.stderr}`).toBe('');
 			expect(compiled.status).toBe(0);
 
@@ -954,7 +1022,7 @@ describe('generation rules', () => {
 				!existsSync(built) ||
 				statSync(built).mtimeMs < newest(join(pkg, 'src'))
 			) {
-				const built = spawnSync(
+				const built = await runChild(
 					'node',
 					[
 						join(
@@ -965,7 +1033,7 @@ describe('generation rules', () => {
 							'cli-default.js',
 						),
 					],
-					{ cwd: pkg, encoding: 'utf8' },
+					{ cwd: pkg },
 				);
 				expect(built.status, built.stderr).toBe(0);
 			}
@@ -995,7 +1063,8 @@ describe('generation rules', () => {
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
-	});
+		// With a stale dist/ it builds the package first.
+	}, 300_000);
 
 	it('closes an object without declared children unless it is FLEXIBLE or its table SCHEMALESS', async () => {
 		const document = example();

@@ -13,12 +13,13 @@
  *   thrown away without an error.
  */
 import { Exit, Schema } from 'effect';
-import { DateTime, RecordId, type Surreal } from 'surrealdb';
+import { DateTime, RecordId } from 'surrealdb';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import * as SurrealSchema from '../src/index.js';
 import { presenceDocument } from './documents.js';
 import {
+	type Db,
 	type Engine,
 	engineConfigured,
 	engineSkipReason,
@@ -72,7 +73,7 @@ describe.skipIf(!engineConfigured)(
 	'field-presence matrix against a disposable engine',
 	() => {
 		let engine: Engine;
-		let db: Surreal;
+		let db: Db;
 		const one = async <T = Record<string, unknown>>(
 			sql: string,
 			vars?: Record<string, unknown>,

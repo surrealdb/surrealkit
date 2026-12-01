@@ -1,19 +1,50 @@
 /**
- * A database for tests: an in-memory engine (`@surrealdb/node`, imported only
- * when one is started), or any connection a test already has, with schema
+ * A database for tests: an in-memory engine (`@surrealdb/node`'s
+ * `NodeEngine.layer`, imported only when one is started, under the SDK's
+ * `Surreal.layer`), or any Promise client a test already has, with schema
  * text to load and record users to sign up.
  */
 import { Context, Effect, Layer, type Scope } from 'effect';
-import { Surreal, type SurrealSession } from 'surrealdb';
+import {
+	AccessName,
+	Database as DatabaseName,
+	Namespace,
+	Surreal,
+} from 'surrealdb';
+import { SurrealClient as PromiseClient } from 'surrealdb/promise';
 
-import { type Client, make, SurrealClient } from '../client/client.js';
+import {
+	type Client,
+	make,
+	type Queryable,
+	SurrealClient,
+} from '../client/client.js';
 import { TestingError } from './errors.js';
 
+/** A second session of a {@link Connection}, as `newSession` gives it. */
+export interface SessionHandle extends Queryable {
+	readonly query: (text: string) => PromiseLike<ReadonlyArray<unknown>>;
+	readonly use: (target: {
+		readonly namespace?: Namespace;
+		readonly database?: DatabaseName;
+	}) => PromiseLike<void>;
+	readonly signup: (credentials: {
+		readonly access: AccessName;
+		readonly namespace: Namespace;
+		readonly database: DatabaseName;
+		readonly variables: Readonly<Record<string, unknown>>;
+	}) => PromiseLike<unknown>;
+	readonly close: () => PromiseLike<void>;
+}
+
 /**
- * What the helpers need from an SDK connection: queries, and new sessions
- * for record users.
+ * What the helpers need from a Promise client of `surrealdb/promise`:
+ * `runEffect` for the client, queries, and new sessions for record users.
  */
-export type Connection = Pick<Surreal, 'query' | 'transaction' | 'newSession'>;
+export interface Connection extends Queryable {
+	readonly query: (text: string) => PromiseLike<ReadonlyArray<unknown>>;
+	readonly newSession?: () => PromiseLike<SessionHandle>;
+}
 
 /** A database a test owns: its connection, scope and client. */
 export interface Database {
@@ -79,11 +110,68 @@ export interface MemoryOptions {
 	readonly namespace?: string;
 	/** Default `test`. */
 	readonly database?: string;
+	/** Where the engine keeps its data. Default `memory`. */
+	readonly storage?: Storage;
 }
+
+/**
+ * The SDK's client over `@surrealdb/node`'s engine, in the namespace and
+ * database of `scope`, as a Promise client that closes with the scope.
+ *
+ * @internal
+ */
+export const engineClient = (
+	scope: { readonly namespace: string; readonly database: string },
+	storage: Storage = 'memory',
+	engine?: object,
+) =>
+	Effect.gen(function* () {
+		const { NodeEngine } = yield* nodeEngines;
+		const layer = Surreal.layer({
+			namespace: Namespace(scope.namespace),
+			database: DatabaseName(scope.database),
+		}).pipe(
+			Layer.provideMerge(
+				NodeEngine.layer({
+					storage,
+					...(engine !== undefined && { engine }),
+				}) as never,
+			),
+		);
+		return yield* Effect.acquireRelease(
+			Effect.tryPromise({
+				try: () =>
+					PromiseClient.connect(
+						layer as never,
+					) as PromiseLike<unknown>,
+				catch: (cause) =>
+					new TestingError({
+						message: `the memory database did not start: ${messageOf(cause)}`,
+						cause,
+					}),
+			}),
+			(client) =>
+				Effect.promise(() =>
+					(client as { readonly close: () => Promise<void> }).close(),
+				),
+		) as Effect.Effect<Connection, TestingError, Scope.Scope>;
+	});
+
+/** Where the engine keeps its data, as `NodeEngine.layer` takes it. */
+export type Storage =
+	| 'memory'
+	| `rocksdb://${string}`
+	| `surrealkv://${string}`
+	| `surrealkv+versioned://${string}`;
 
 /** @internal */
 export interface NodeEngines {
-	readonly createNodeEngines: (options?: object) => unknown;
+	readonly NodeEngine: {
+		readonly layer: (options: {
+			readonly storage: Storage;
+			readonly engine?: object;
+		}) => Layer.Layer<never, unknown>;
+	};
 }
 
 /** The command that installs the optional engine. */
@@ -97,7 +185,7 @@ export const INSTALL_ENGINE =
  * @internal
  */
 export const nodeEngines = Effect.tryPromise({
-	try: () => import('@surrealdb/node') as Promise<NodeEngines>,
+	try: () => import('@surrealdb/node') as unknown as Promise<NodeEngines>,
 	catch: (cause) =>
 		new TestingError({
 			message: `a memory database needs \`@surrealdb/node\` and \`@surrealdb/node-native\` installed (\`${INSTALL_ENGINE}\`): ${messageOf(cause)}`,
@@ -113,33 +201,11 @@ export const memory = (
 	options: MemoryOptions = {},
 ): Effect.Effect<Database, TestingError, Scope.Scope> =>
 	Effect.gen(function* () {
-		const { createNodeEngines } = yield* nodeEngines;
 		const scope = {
 			namespace: options.namespace ?? 'test',
 			database: options.database ?? 'test',
 		};
-		const db = yield* Effect.acquireRelease(
-			Effect.tryPromise({
-				try: async () => {
-					const surreal = new Surreal({
-						engines: createNodeEngines() as never,
-					});
-					try {
-						await surreal.connect('mem://', scope);
-						return surreal;
-					} catch (cause) {
-						await surreal.close();
-						throw cause;
-					}
-				},
-				catch: (cause) =>
-					new TestingError({
-						message: `the memory database did not start: ${messageOf(cause)}`,
-						cause,
-					}),
-			}),
-			(surreal) => Effect.promise(() => surreal.close()),
-		);
+		const db = yield* engineClient(scope, options.storage);
 		const database = fromConnection(db, scope);
 		if (options.schema !== undefined) yield* database.load(options.schema);
 		return database;
@@ -178,7 +244,7 @@ export interface RecordUserOptions {
 
 /** A record user's session and a client that runs statements as it. */
 export interface RecordUser {
-	readonly session: SurrealSession;
+	readonly session: SessionHandle;
 	readonly client: Client;
 }
 
@@ -200,23 +266,41 @@ export const recordUser = (
 			namespace: database.namespace,
 			database: database.database,
 		};
+		const { newSession } = database.connection;
+		if (newSession === undefined) {
+			return yield* Effect.fail(
+				new TestingError({
+					message:
+						'the connection has no second sessions for a record user',
+				}),
+			);
+		}
 		const session = yield* Effect.acquireRelease(
 			Effect.tryPromise({
-				try: () => database.connection.newSession(),
+				try: () =>
+					Reflect.apply(
+						newSession,
+						database.connection,
+						[],
+					) as PromiseLike<SessionHandle>,
 				catch: (cause) =>
 					new TestingError({
 						message: `no session for a record user: ${messageOf(cause)}`,
 						cause,
 					}),
 			}),
-			(opened) => Effect.promise(() => opened.closeSession()),
+			(opened) => Effect.promise(() => Promise.resolve(opened.close())),
 		);
 		yield* Effect.tryPromise({
 			try: async () => {
-				await session.use(scope);
+				const names = {
+					namespace: Namespace(scope.namespace),
+					database: DatabaseName(scope.database),
+				};
+				await session.use(names);
 				await session.signup({
-					...scope,
-					access: options.access,
+					...names,
+					access: AccessName(options.access),
 					variables: { ...options.variables },
 				});
 			},
@@ -226,12 +310,5 @@ export const recordUser = (
 					cause,
 				}),
 		});
-		const { connection } = database;
-		return {
-			session,
-			client: make(
-				session,
-				connection instanceof Surreal ? { connection } : undefined,
-			),
-		};
+		return { session, client: make(session) };
 	});

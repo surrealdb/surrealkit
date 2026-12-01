@@ -11,7 +11,8 @@ import { Surreal } from 'surrealdb';
 
 import { analyzeSync } from '../analyze/analyze.js';
 import type { HoleDelimiters } from '../analyze/lexer.js';
-import { nodeEngines } from './database.js';
+import { serverKind } from '../client/internal/classify.js';
+import { engineClient } from './database.js';
 import { TestingError } from './errors.js';
 
 /** A file by the name its problems carry, and its text. */
@@ -133,10 +134,10 @@ const isTimeout = (error: unknown): boolean => {
 		typeof at === 'object' && at !== null && depth < 8;
 		at = (at as { readonly cause?: unknown }).cause, depth++
 	) {
-		const { kind, details } = at as {
-			readonly kind?: unknown;
+		const { details } = at as {
 			readonly details?: { readonly kind?: unknown } | null;
 		};
+		const kind = serverKind(at) ?? (at as { readonly kind?: unknown }).kind;
 		if (
 			kind === 'Query' &&
 			typeof details === 'object' &&
@@ -226,36 +227,27 @@ const startEngine = (
 	timeoutSeconds: number,
 ): Effect.Effect<Engine, TestingError, Scope.Scope> =>
 	Effect.gen(function* () {
-		const { createNodeEngines } = yield* nodeEngines;
-		const surreal = yield* Effect.acquireRelease(
-			Effect.tryPromise({
-				try: async () => {
-					const surreal = new Surreal({
-						engines: createNodeEngines(
-							engineOptions(timeoutSeconds),
-						) as never,
-					});
-					try {
-						await surreal.connect('mem://', {
-							namespace: 'verify',
-							database: 'verify',
-						});
-						return surreal;
-					} catch (cause) {
-						await surreal.close();
-						throw cause;
-					}
-				},
-				catch: (cause) =>
+		const db = yield* engineClient(
+			{ namespace: 'verify', database: 'verify' },
+			'memory',
+			engineOptions(timeoutSeconds),
+		).pipe(
+			Effect.mapError(
+				(error) =>
 					new TestingError({
-						message: `the in-memory engine did not start: ${messageOf(cause)}`,
-						cause,
+						message: error.message.replace(
+							'the memory database',
+							'the in-memory engine',
+						),
+						cause: error.cause,
 					}),
-			}),
-			(surreal) => Effect.promise(() => surreal.close()),
+			),
 		);
 		const version = yield* Effect.tryPromise({
-			try: () => surreal.version(),
+			try: () =>
+				db.runEffect(
+					Effect.flatMap(Effect.service(Surreal), (s) => s.version),
+				),
 			catch: (cause) =>
 				new TestingError({
 					message: `the in-memory engine did not report its version: ${messageOf(cause)}`,
@@ -263,8 +255,21 @@ const startEngine = (
 				}),
 		});
 		return {
-			version: version.version.replace(/^surrealdb-/u, ''),
-			send: (sql) => surreal.query(sql).responses(),
+			version: version.replace(/^surrealdb-/u, ''),
+			send: (sql) =>
+				Promise.resolve(
+					db.runEffect(
+						Effect.flatMap(Effect.service(Surreal), (s) =>
+							s.queryAnswers(sql),
+						),
+					),
+				).then((answers) =>
+					answers.map((answer) =>
+						answer.ok
+							? { success: true as const }
+							: { success: false as const, error: answer.error },
+					),
+				),
 		};
 	});
 

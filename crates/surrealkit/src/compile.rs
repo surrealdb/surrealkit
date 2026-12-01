@@ -778,6 +778,30 @@ mod corpus {
 	}
 
 	#[tokio::test]
+	async fn a_generated_wildcard_retains_its_explicit_assertion() {
+		let modules = one_file(indoc::indoc! {"
+			DEFINE TABLE probe SCHEMAFULL;
+			DEFINE FIELD after ON probe TYPE { links: array<object> };
+			DEFINE FIELD after.links ON probe TYPE array<object>;
+			DEFINE FIELD OVERWRITE after.links.* ON probe TYPE object ASSERT $value != NONE;
+			DEFINE FIELD after.links.*.id ON probe TYPE string;
+		"});
+		let compiled = compile(&modules, &CompileOpts::default()).await.expect("compile");
+		let document = compiled.document;
+		assert_eq!(document.provenance.adapter, "structure-4.0");
+		let wildcard: Vec<_> = document.tables[0]
+			.fields
+			.iter()
+			.filter(|field| field.path == ["after", "links", "*"])
+			.collect();
+		assert_eq!(wildcard.len(), 1);
+		assert_eq!(
+			wildcard[0].assert.as_ref().map(|clause| clause.expr.as_str()),
+			Some("$value != NONE")
+		);
+	}
+
+	#[tokio::test]
 	async fn accesses_and_users_outside_the_database_are_warnings() {
 		let compiled = compile(
 			&one_file(

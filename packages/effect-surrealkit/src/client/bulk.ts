@@ -7,17 +7,6 @@ import {
 	type Scope,
 	Stream,
 } from 'effect';
-import {
-	AuthenticationError,
-	ConnectionUnavailableError,
-	ExpressionError,
-	InvalidSessionError,
-	MissingNamespaceDatabaseError,
-	ServerError,
-	UnavailableFeatureError,
-	UnsupportedFeatureError,
-	UnsupportedVersionError,
-} from 'surrealdb';
 
 import type { ElementOf } from '../statement/expr.js';
 import type {
@@ -38,7 +27,11 @@ import {
 	TransactionOutcomeUnknown,
 } from './errors.js';
 import { makeWithTransaction, type TransactionClient } from './interactive.js';
-import { classify, firstFailure } from './internal/classify.js';
+import {
+	classify,
+	firstFailure,
+	isDefiniteRejection,
+} from './internal/classify.js';
 import {
 	changesOf,
 	countOf,
@@ -201,16 +194,7 @@ const inputWith = (
 ): Readonly<Record<string, unknown>> => ({ ...input, [key]: rows });
 
 /** The engine rejected the request, or the SDK refused it before dispatch. */
-const definiteRejection = (cause: unknown): boolean =>
-	cause instanceof ServerError ||
-	cause instanceof AuthenticationError ||
-	cause instanceof ConnectionUnavailableError ||
-	cause instanceof ExpressionError ||
-	cause instanceof InvalidSessionError ||
-	cause instanceof MissingNamespaceDatabaseError ||
-	cause instanceof UnavailableFeatureError ||
-	cause instanceof UnsupportedFeatureError ||
-	cause instanceof UnsupportedVersionError;
+const definiteRejection = isDefiniteRejection;
 
 const failureOf = (
 	statement: AnyStatement,

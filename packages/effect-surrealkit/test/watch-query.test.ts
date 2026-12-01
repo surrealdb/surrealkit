@@ -1,6 +1,6 @@
 import { setImmediate } from 'node:timers/promises';
 import { Effect, Fiber, Option, Schema, Stream } from 'effect';
-import { NotAllowedError, RecordId } from 'surrealdb';
+import { RecordId, SurrealNotAllowedError } from 'surrealdb';
 import { expect, it } from 'vitest';
 
 import { makeWith } from '../src/client/client.js';
@@ -215,9 +215,10 @@ it('clears a previously visible snapshot on a structured server session-expiry r
 		},
 		collect: async () => {
 			if (read) {
-				throw new NotAllowedError({
-					kind: 'NotAllowed',
+				throw new SurrealNotAllowedError({
+					code: -32000,
 					message: 'fixture session expired',
+					statement: undefined,
 					details: {
 						kind: 'Auth',
 						details: { kind: 'SessionExpired' },

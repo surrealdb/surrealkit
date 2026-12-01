@@ -1,9 +1,5 @@
 import { Deferred, Duration, Effect, Fiber, Schedule, Schema } from 'effect';
-import {
-	QueryError,
-	type SurrealSession,
-	UnsupportedFeatureError,
-} from 'surrealdb';
+import { SurrealQueryError } from 'surrealdb';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
@@ -16,6 +12,7 @@ import {
 	SurrealClient,
 	withTransaction,
 } from '../src/client/index.js';
+import { UnsupportedCapability } from '../src/client/internal/classify.js';
 import { requestPart } from '../src/client/internal/join.js';
 import { sdkTransport } from '../src/client/internal/transport.js';
 import { make } from '../src/statement/index.js';
@@ -24,6 +21,7 @@ import {
 	engineConfigured,
 	engineSkipReason,
 	interactiveTransactions,
+	type Session,
 	startEngine,
 } from './engine.js';
 
@@ -92,7 +90,7 @@ describe.skipIf(!engineConfigured || !interactiveTransactions)(
 	'interactive transactions on a disposable engine',
 	() => {
 		let engine: Engine;
-		let another: SurrealSession;
+		let another: Session;
 
 		beforeAll(async () => {
 			engine = await startEngine();
@@ -194,12 +192,12 @@ describe.skipIf(!engineConfigured || !interactiveTransactions)(
 				);
 				const error = await Effect.runPromise(Effect.flip(failed));
 				expect(error).toBeInstanceOf(StatementConflict);
-				expect(error).toHaveProperty('cause', expect.any(QueryError));
+				expect(error).toHaveProperty(
+					'cause',
+					expect.any(SurrealQueryError),
+				);
 				expect(error).toMatchObject({
-					cause: {
-						isTransactionConflict: true,
-						details: { kind: 'TransactionConflict' },
-					},
+					cause: { details: { kind: 'TransactionConflict' } },
 				});
 				expect(await outside()).toBe(1);
 			} finally {
@@ -304,7 +302,7 @@ describe.skipIf(!engineConfigured || interactiveTransactions)(
 				expect(result).toBeInstanceOf(StatementUnsupported);
 				expect(result).toMatchObject({
 					feature: 'interactive transaction',
-					cause: expect.any(UnsupportedFeatureError),
+					cause: expect.any(UnsupportedCapability),
 				});
 			} finally {
 				await engine.stop();

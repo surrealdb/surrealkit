@@ -1,16 +1,26 @@
 # effect-surrealkit
 
 [Effect](https://effect.website) v4 schemas for SurrealDB values exactly as
-the JavaScript SDK (`surrealdb` 2.x) decodes and encodes them, an emitter
+the JavaScript SDK (`surrealdb` 3.0) decodes and encodes them, an emitter
 that turns a SurrealKit schema document v2 into typed Effect modules, and
 typed statements built from those modules.
 
 ```sh
-npm i effect-surrealkit effect@4.1.5 surrealdb@2.2.2
+npm i effect-surrealkit effect@4.1.7 surrealdb@3.0.0-alpha.3
 ```
 
-The peers are `effect` 4.1.5 or later and `surrealdb` 2.2.2 or later, and the
-package needs Node 22.21.1 or later where it runs on Node.
+The peers are `effect` 4.1.7 or later and `surrealdb` 3.0.0-alpha.3 or later
+(and `@surrealdb/node` 4 for the test kit's embedded engine), and the package
+needs Node 22.21.1 or later where it runs on Node.
+
+A statement of effect-surrealkit is also a typed statement of the SDK's
+protocol, version 1 (`"~surrealdb/statement": 1`, `text`, `bind`, `decode`,
+`classify`), so the SDK's own `execute` runs it with no adapter, a declared
+`THROW` failing as `StatementThrown`:
+
+```ts
+const value = yield* (yield* Surreal).execute(adults, { minimum: 18, city: 'Leeds' });
+```
 
 Every runtime export imports only `effect` and `surrealdb` value classes, so it
 runs in browsers, Workers, Bun and Node. The emitter (`effect-surrealkit/emitter`)
@@ -172,19 +182,18 @@ ranges stay server-side.
 
 ### What changes for existing users' requirements
 
-- The `effect` peer range is `^4.1.5`, raised from `^4.0.6`. A project on
-  `effect` 4.0.6 to 4.1.4 sees a peer warning, or a refused install under
-  strict peer checks, until it moves to 4.1.5 or later.
+- The `effect` peer range is `^4.1.7`, raised from `^4.0.6`. A project on
+  `effect` 4.0.6 to 4.1.6 sees a peer warning, or a refused install under
+  strict peer checks, until it moves to 4.1.7 or later.
 - `engines.node` is `>=22.21.1`, raised from `^20.19.0 || >=22.12.0`, and the
   same holds for `vite-plugin-surrealkit`. Node 20 and Node 22 before 22.21.1
   are no longer supported or tested; CI tests Node 22.21.1 and 24. 22.21.1 is
   the first Node 22 release on which the `.surql` imports work without a flag
   (see [the content mapper](#importing-surql-files-the-content-mapper)).
-- The `surrealdb` peer range is `^2.2.2`, raised from `^2.1.1`. The client
-  relies on what SDK 2.2.2 does: on the embedded engine SDK 2.1.1 fails 10 of
-  the package's tests (no `cbor.2` negotiation, no `Float16Array` codec,
-  negative zero sent as positive zero), 2.2.0 fails 3 and 2.2.1 fails 1. A
-  project on SDK 2.1.x or 2.2.0 to 2.2.1 moves to 2.2.2 or later.
+- The `surrealdb` peer is the 3.0 SDK, `^3.0.0-alpha.3`, raised from
+  `^2.1.1`, and `@surrealdb/node`, the optional peer of the test kit's
+  embedded engine, is `^4.0.0`. The client and the test kit run on the 3.0
+  SDK, so a project on SDK 2.x moves to it.
 
 ### What changes for existing users of the emitter
 
@@ -231,6 +240,12 @@ instead of `Schema.Struct({})`, so a value other than `{}` fails to decode or
 encode instead of reaching SurrealDB (see
 [Interpretation notes](#interpretation-notes)). The generated modules need
 an `effect-surrealkit` that exports `EmptyObject`.
+
+`manifest.ts` records under `peers` the versions the generated code is
+written and tested against, `effect` 4.1.7 and `surrealdb` 3.0.0-alpha.5
+(`PEER_VERSIONS` of `effect-surrealkit/emitter`); 1.0.0-rc.4 still recorded
+4.1.5 and 2.2.2. A project that compares its generated files byte for byte
+(`surrealkit compile --check`) regenerates them.
 
 ### What changes for existing users of the client
 
@@ -699,7 +714,7 @@ import { Effect } from 'effect';
 import * as SurrealSchema from 'effect-surrealkit';
 import { layer, run } from 'effect-surrealkit/client';
 import { eq, gte, param, select } from 'effect-surrealkit/statement';
-import { Surreal } from 'surrealdb';
+import { SurrealClient } from 'surrealdb/promise';
 import { PersonTable } from './generated/surreal/index.js';
 
 const adults = select(PersonTable)
@@ -711,14 +726,20 @@ const adults = select(PersonTable)
 // adults.sql: SELECT id AS id, name AS name, nickname AS nickname FROM ⟨person⟩
 //             WHERE age >= $minimum AND address.city = $city ORDER BY name ASC;
 
-const db = new Surreal();
-await db.connect(url, { namespace, database, authentication });
+const db = await SurrealClient.connect(url, { namespace, database, auth });
 
 const rows = await Effect.runPromise(
   run(adults, { minimum: 18, city: 'Leeds' }).pipe(Effect.provide(layer(db))),
 );
 // ReadonlyArray<{ id: PersonId; name: string; nickname: string | undefined }>
 ```
+
+`layer` and `make` take a Promise client or session of `surrealdb/promise`
+and run the client's requests through its `runEffect`, on its connection and
+session. On the SDK's Effect API, `layerSurreal` provides the client from the
+`Surreal` service in context (`Surreal.layerWebSocket(url)`, or
+`Surreal.layer()` over `NodeEngine.layer({ storage })`), with interactive
+transactions and live queries where that layer provides them.
 
 A misspelt field, a string compared with an int, a missing or extra binding
 and a wrong binding type are compile errors. Where a mistake would otherwise
@@ -3008,6 +3029,11 @@ const sum = stream(readings, { minimum: 10 }).pipe(
 ```
 
 This sends the statement's SurrealQL with the encoded `minimum` binding.
+Where the connection streams queries (the SDK's `Capability.Streaming`: the
+embedded engine and WebSocket), the rows of the value slot are emitted as
+the server sends them, before later statements of the request end. Over
+HTTP, or on a server that refuses to stream, the request is answered whole
+and its rows are emitted from that answer.
 Each consumer pull reads only far enough to decode and emit the next row.
 Taking the first few rows or interrupting the effect closes the iterator
 and aborts the request. The connection can serve subsequent requests.
@@ -3128,12 +3154,18 @@ Registering a live source requires a supported transport such as WebSocket.
 The Stream exposes `Loading`, `Current` with the decoded result, and `Stale`.
 After a transient disconnect, it reacquires listeners on the restored session
 and reads the current result. Periodic reads (every 30 seconds by default)
-also pick up changes in visibility that produced no notification. Reads and
-registrations use the same session. For a child SDK session, pass its owning
-connection to `make(session, { connection: db })`. Changing the database or
-access token ends that observation. Start a new one after a token rotation,
-identity change or permanent disconnect. Interrupting
-the Stream releases the listeners.
+also pick up changes in visibility that produced no notification. Reads,
+registrations and connection events all go through the `runEffect` of the
+client or session given to `make`, so they share one session and its own
+connection: a child session (`client.newSession()`, `session.fork()`) needs
+nothing more, and no other connection can be named as its owner. Closing a
+session publishes no event; the observer reads the session's `closed` flag
+before each read, before delivering a snapshot and on each reconcile tick, and
+ends with `WatchQueryClosed` (reason `session-closed`). A session closed while
+the observer waits for a notification is therefore noticed at the next tick,
+within `reconcileEvery`. Changing the database or access token ends that
+observation. Start a new one after a token rotation, identity change or
+permanent disconnect. Interrupting the Stream releases the listeners.
 
 Use the current snapshot for display or cache refresh. For processing every
 committed change, keep a durable journal and checkpoint. On SDK 2.2.2, a
@@ -3153,14 +3185,14 @@ JavaScript's safe range, decimals, NaN and infinities, datetimes and
 durations with nanoseconds, UUIDs, bytes, sets, geometry, composite
 record IDs, and nested lists and objects.
 
-| Capability | 4.0.1 embedded | 4.0.0 WebSocket | 4.0.0 HTTP | 3.3.4 WebSocket | 3.3.4 HTTP |
+| Capability | 4.0.1 embedded | 4.0.1 WebSocket | 4.0.1 HTTP | 3.3.4 WebSocket | 3.3.4 HTTP |
 | --- | --- | --- | --- | --- | --- |
-| JavaScript SDK | 2.2.2 | 2.2.2 | 2.2.2 | 2.2.2 | 2.2.2 |
+| JavaScript SDK | 3.0.0-alpha.5 | 3.0.0-alpha.5 | 3.0.0-alpha.5 | 3.0.0-alpha.5 | 3.0.0-alpha.5 |
 | `run` | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only |
 | `transaction` | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only |
 | `pipeline`, each statement | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing |
 | `pipeline`, each transaction | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing |
-| `stream` | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing |
+| `stream` | 1 request, client timing only | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing |
 | `withTransaction`, one statement | 3 requests, server timing | 3 requests, server timing | Unsupported | 3 requests, server timing | Unsupported |
 | `liveScoped`, start and kill | 2 requests, client timing only | 2 requests, client timing only | Unsupported | 2 requests, client timing only | Unsupported |
 | `bulk`, two chunks, atomic | 4 requests, server timing | 4 requests, server timing | 1 request, client timing only | 4 requests, server timing | 1 request, client timing only |
@@ -3703,7 +3735,11 @@ SurrealKit's own test suite under `typegen_corpus/compiled/`, and every input
 document is validated against the published JSON Schema. The golden
 comparison ignores the emitter version in `manifest.ts` (and SurrealKit's pin
 ignores the SurrealKit and engine versions), so a release does not mean
-regenerating them.
+regenerating them. It compares `peers`, which is `PEER_VERSIONS`, and
+`test/peer-versions.test.ts` fails when `PEER_VERSIONS` differs from the
+`effect` or `surrealdb` installed, so a bump of either updates
+`PEER_VERSIONS` and regenerates the goldens and
+[the example](../../examples/effect-typegen).
 `test/types` compiles the golden modules with positive and `@ts-expect-error`
 fixtures under `strict` and `exactOptionalPropertyTypes`.
 `test/budget.test.ts` type-checks 300 generated statements (`test/budget-fixture.ts`:
@@ -3737,14 +3773,16 @@ under `SURREAL_TRANSPORT=http`. Seven lanes are pinned: `embedded`,
 `remote-4.0` and `remote-4.0-http`. A lane is named by major and minor
 version, but its list is pinned against one exact release: `embedded` against
 the `@surrealdb/node` engine (4.0.1), the `binary-3.3` and `remote-3.3` lists
-against SurrealDB 3.3.4, and the `remote-4.0` lists against 4.0.0, the server
+against SurrealDB 3.3.4, and the `remote-4.0` lists against 4.0.1, the server
 the CI workflow starts. The transport matrix test compares with a golden named
 by the exact version (`test/golden/transports/<version>-<transport>.json`) and
 skips where there is none, so on another patch release of the same minor
-(a 4.0.1 server, say) it is skipped and `test:skips` reports it as skipped
-and not listed. Every run prints the pinned lanes; a
-lane without a list (`binary-4.0`, say) is reported as unpinned and not
-compared, and a list is written only from a passing run. After a change that
+(a 4.0.0 server, say) it is skipped and `test:skips` reports it as skipped
+and not listed. `test/ci.test.ts` fails when the server the CI workflow starts
+has no WebSocket or HTTP golden, or no `remote` list for either transport.
+Every run prints the pinned lanes; a lane without a list (`binary-4.0`, say)
+is reported as unpinned and not compared, and a list is written only from a
+passing run. After a change that
 is meant to skip or un-skip a test, rewrite the list from a passing run and
 commit it with the change:
 

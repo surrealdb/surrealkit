@@ -124,7 +124,8 @@ describe.skipIf(!engineConfigured)(
 				await engine.db.transaction([
 					new BoundQuery(joined.sql, bindings),
 				]),
-			).toStrictEqual([key === '__proto__' ? undefined : 7]);
+				// The 3.0 SDK sends a binding named `__proto__`; 2.x lost it.
+			).toStrictEqual([7]);
 			await compareClientModes(makeClient(engine.db), key);
 		});
 	},

@@ -531,7 +531,7 @@ capability. `files` and `gql` are still accepted, change nothing and are recorde
 
 The compiled document equals what `surrealkit typegen` reads from a database
 synced from the same files on the same engine minor: SurrealKit's test suite
-checks it against a live SurrealDB 4.0.0 server. The embedded engine is
+checks it against a live SurrealDB 4.0.1 server. The embedded engine is
 always SurrealKit's own `surrealdb` version (4.0), so a project deploying to 3.3
 gets a document shaped by 4.0, and a nested field whose parent is not declared is
 refused, as 4.0 refuses it. Name the minor you deploy to and compile
@@ -597,14 +597,14 @@ acknowledge = { "param-value-nondeterministic" = "$started is informational only
 
 [`effect-surrealkit`](packages/effect-surrealkit) is the reference emitter: it
 turns schema document v2 into [Effect](https://effect.website) v4 schemas whose
-`Type` and `Encoded` match what the JavaScript SDK (`surrealdb` 2.x) returns
+`Type` and `Encoded` match what the JavaScript SDK (`surrealdb` 3.0) returns
 and accepts, plus runtime codecs for every SurrealDB value.
 
 `effect-surrealkit` is not published to npm yet. Build it from this repository
 (`packages/effect-surrealkit`: `npm install && npm run build`) and depend on that
 directory, or on the package from a Git checkout (its `prepare` script builds it),
-with `effect` 4 (4.1.5 or later) and `surrealdb` 2 (2.2.2 or later) as peers,
-on Node 22.21.1 or later.
+with `effect` 4 (4.1.7 or later) and `surrealdb` 3.0 (3.0.0-alpha.3 or later) as
+peers, on Node 22.21.1 or later.
 
 ```toml
 # surrealkit.toml

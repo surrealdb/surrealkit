@@ -1,11 +1,19 @@
-import { Effect, Schema, Stream } from 'effect';
-import { RecordId, Surreal } from 'surrealdb';
+import { Effect, Redacted, Schedule, Schema, Stream } from 'effect';
+import {
+	type BoundQuery,
+	Database,
+	Namespace,
+	RecordId,
+	Surreal,
+	type WebSocketUrl,
+} from 'surrealdb';
+import { SurrealClient } from 'surrealdb/promise';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import {
 	bindLive,
 	make as makeClient,
-	StatementScopeError,
+	type Queryable,
 	StatementUnsupported,
 } from '../src/client/index.js';
 import { Int, RecordIdFor, String as SurrealString } from '../src/index.js';
@@ -19,8 +27,10 @@ import {
 } from '../src/statement/index.js';
 import { layerFrom, recordUser } from '../src/testing/index.js';
 import {
+	type Db,
 	type Engine,
 	engineConfigured,
+	type Session,
 	startEngine,
 	transport,
 	within,
@@ -99,10 +109,13 @@ const setup = `
 	RELATE watch_vertex:reconnect->watch_edge->watch_vertex:target;
 `;
 
-const query = (db: Surreal, sql: string, bindings?: Record<string, unknown>) =>
-	Effect.promise(() => db.query(sql, bindings).collect());
+const query = (
+	db: Db | Session,
+	sql: string,
+	bindings?: Record<string, unknown>,
+) => Effect.promise(() => db.query(sql, bindings).collect());
 const liveIds = (
-	db: Surreal,
+	db: Db,
 	table: 'watch_entry' | 'watch_vertex' | 'watch_edge',
 ) =>
 	Effect.promise(async () => {
@@ -132,12 +145,12 @@ const user = (name: string) =>
 			access: 'watch_access',
 			variables: { name },
 		});
-		const [id] = yield* Effect.promise(() =>
-			session.query<[RecordId]>('RETURN $auth.id;').collect(),
-		);
-		return { session, client, id };
+		const [id] = (yield* Effect.promise(() =>
+			Promise.resolve(session.query('RETURN $auth.id;')),
+		)) as ReadonlyArray<RecordId>;
+		return { session, client, id: id as RecordId };
 	});
-const graphStates = (db: Surreal, input: typeof source) =>
+const graphStates = (db: Queryable, input: typeof source) =>
 	nextFrom(
 		makeClient(db).watchQuery(
 			connected,
@@ -158,6 +171,55 @@ const currentGraph = (...keys: string[]) => ({
 	_tag: 'Current',
 	value: { linked: keys.map(vertex) },
 });
+
+/** The connection's status, as the SDK's `Surreal` service has it. */
+const statusOf = (db: Queryable) =>
+	Promise.resolve(
+		db.runEffect(
+			Effect.flatMap(
+				Effect.service(Surreal),
+				(sdk) => sdk.status.current,
+			),
+		),
+	);
+/** Whether a session was closed, as the SDK's `Surreal` service has it. */
+const closedOf = (db: Queryable) =>
+	Promise.resolve(
+		db.runEffect(
+			Effect.flatMap(Effect.service(Surreal), (sdk) => sdk.closed),
+		),
+	);
+/** A client whose reads of `sql` are counted as they are sent. */
+const countingReads = (db: Queryable, sql: string) => {
+	const reads = { count: 0 };
+	const client: Queryable = {
+		runEffect: (program, options) =>
+			db.runEffect(
+				Effect.flatMap(Effect.service(Surreal), (sdk) =>
+					Effect.provideService(
+						program,
+						Surreal,
+						Object.create(sdk, {
+							query: {
+								value: (
+									bound: BoundQuery,
+									...rest: unknown[]
+								) => {
+									if (bound.query === sql) reads.count++;
+									return Reflect.apply(sdk.query, sdk, [
+										bound,
+										...rest,
+									]);
+								},
+							},
+						}) as Surreal['Service'],
+					),
+				),
+				options,
+			),
+	};
+	return { client, reads };
+};
 
 // Let the writer commit during the gap before the SDK observes the new socket.
 const reconnectableSocket = () => {
@@ -187,19 +249,23 @@ const reconnectableSocket = () => {
 	return {
 		sockets,
 		ready,
-		db: new Surreal({ websocketImpl: TrackedWebSocket }),
+		connect: (engine: Engine) => {
+			if (engine.rpcUrl === undefined)
+				throw new Error('WebSocket fixture requires an RPC URL');
+			return SurrealClient.connect(engine.rpcUrl as WebSocketUrl, {
+				namespace: Namespace(engine.namespace),
+				database: Database(engine.namespace),
+				auth: () => ({
+					username: 'root',
+					password: Redacted.make('root'),
+				}),
+				reconnect: Schedule.recurs(2),
+				transport: {
+					dial: (url, offer) => new TrackedWebSocket(url, [...offer]),
+				},
+			});
+		},
 	};
-};
-
-const connectSocket = async (engine: Engine, db: Surreal) => {
-	if (engine.rpcUrl === undefined)
-		throw new Error('WebSocket fixture requires an RPC URL');
-	await db.connect(engine.rpcUrl, {
-		namespace: engine.namespace,
-		database: engine.namespace,
-		authentication: { username: 'root', password: 'root' },
-		reconnect: { attempts: 2, retryDelay: 1, retryDelayJitter: 0 },
-	});
 };
 const closeSocket = (sockets: WebSocket[]) => {
 	const socket = sockets.at(-1);
@@ -300,7 +366,7 @@ describe.skipIf(!engineConfigured || transport === 'http')(
 					"CREATE watch_entry:entitled SET owner = $owner, score = 1, label = 'Entitled', secret = 'private';",
 					{ owner },
 				);
-				const client = makeClient(session, { connection: db });
+				const client = makeClient(session);
 				const next = yield* nextFrom(
 					client.watchQuery(
 						topEntry,
@@ -328,7 +394,16 @@ describe.skipIf(!engineConfigured || transport === 'http')(
 						state._tag === 'Current' && state.value.length > 0,
 				});
 				expect(visible).toEqual(granted);
-				yield* Effect.promise(() => session.invalidate());
+				yield* Effect.promise(() =>
+					Promise.resolve(
+						session.runEffect(
+							Effect.flatMap(
+								Effect.service(Surreal),
+								(sdk) => sdk.invalidate,
+							),
+						),
+					),
+				);
 				expect(yield* next).toEqual({ _tag: 'Stale' });
 				expect(yield* Effect.flip(next)).toMatchObject({
 					_tag: 'WatchQueryClosed',
@@ -348,14 +423,15 @@ describe.skipIf(!engineConfigured || transport === 'http')(
 		it('discovers a closed child before delivering a queued snapshot', async () => {
 			const db = engine.db;
 			const child = await db.forkSession();
-			const requests = vi.spyOn(child, 'query');
+			const { client: counted, reads } = countingReads(
+				child.sdk,
+				connected.sql,
+			);
 			try {
 				await run(
 					Effect.scoped(
 						Effect.gen(function* () {
-							const client = makeClient(child, {
-								connection: db,
-							});
+							const client = makeClient(counted);
 							const next = yield* nextFrom(
 								client.watchQuery(
 									connected,
@@ -370,17 +446,15 @@ describe.skipIf(!engineConfigured || transport === 'http')(
 							// Starting the second read proves the first result is already queued.
 							yield* Effect.promise(() =>
 								vi.waitFor(() => {
-									const reads = requests.mock.calls.filter(
-										([sql]) =>
-											Object.is(sql, connected.sql),
-									);
-									expect(reads.length).toBeGreaterThanOrEqual(
+									expect(reads.count).toBeGreaterThanOrEqual(
 										2,
 									);
 								}),
 							);
 							yield* Effect.promise(() => child.closeSession());
-							expect(db.status).toBe('connected');
+							expect(
+								yield* Effect.promise(() => statusOf(db)),
+							).toBe('connected');
 							expect(yield* next).toEqual({ _tag: 'Stale' });
 							expect(yield* Effect.flip(next)).toMatchObject({
 								_tag: 'WatchQueryClosed',
@@ -392,50 +466,16 @@ describe.skipIf(!engineConfigured || transport === 'http')(
 				expect(await run(liveIds(db, 'watch_vertex'))).toEqual([]);
 				expect(await run(liveIds(db, 'watch_edge'))).toEqual([]);
 			} finally {
-				requests.mockRestore();
-				if (child.isValid) await child.closeSession();
-			}
-		});
-
-		it('rejects a mismatched session owner before registering or reading', async () => {
-			const db = engine.db;
-			const otherEngine =
-				engine.rpcUrl === undefined ? await startEngine() : undefined;
-			const other = otherEngine?.db ?? new Surreal();
-			try {
-				if (otherEngine === undefined)
-					await connectSocket(engine, other);
-				const child = await db.forkSession();
-				const requests = vi.spyOn(child, 'query');
-				try {
-					const client = makeClient(child, { connection: other });
-					const stream = client.watchQuery(
-						connected,
-						{ sources: [vertices, edges] },
-						source,
-					);
-					expect(
-						await run(Effect.flip(Stream.runDrain(stream))),
-					).toBeInstanceOf(StatementScopeError);
-					expect(requests).not.toHaveBeenCalled();
-					expect(await run(liveIds(db, 'watch_vertex'))).toEqual([]);
-					expect(await run(liveIds(db, 'watch_edge'))).toEqual([]);
-				} finally {
-					requests.mockRestore();
-					await child.closeSession();
-				}
-			} finally {
-				if (otherEngine === undefined) await other.close();
-				else await otherEngine.stop();
+				if (!(await closedOf(child.sdk))) await child.closeSession();
 			}
 		});
 
 		it.skipIf(transport !== 'ws')(
 			'marks a WebSocket stale and reacquires sources on reconnect',
 			async () => {
-				const { db, ready, sockets } = reconnectableSocket();
+				const { connect, ready, sockets } = reconnectableSocket();
+				const db = await connect(engine);
 				try {
-					await connectSocket(engine, db);
 					const writer = engine.db;
 					const observe = Effect.gen(function* () {
 						const next = yield* graphStates(db, reconnect);
@@ -484,9 +524,9 @@ describe.skipIf(!engineConfigured || transport === 'http')(
 		it.skipIf(transport !== 'ws')(
 			'closes a scope while its WebSocket is still reconnecting',
 			async () => {
-				const { db, ready, sockets } = reconnectableSocket();
+				const { connect, ready, sockets } = reconnectableSocket();
+				const db = await connect(engine);
 				try {
-					await connectSocket(engine, db);
 					const observe = Effect.gen(function* () {
 						const next = yield* graphStates(db, source);
 						expect(yield* next).toEqual({ _tag: 'Loading' });
@@ -495,7 +535,7 @@ describe.skipIf(!engineConfigured || transport === 'http')(
 						expect(yield* next).toEqual({ _tag: 'Stale' });
 					});
 					await within(run(Effect.scoped(observe)), 3_000);
-					expect(db.status).toBe('reconnecting');
+					expect(await statusOf(db)).toBe('reconnecting');
 					expect(
 						await run(liveIds(engine.db, 'watch_vertex')),
 					).toEqual([]);

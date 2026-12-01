@@ -154,9 +154,10 @@ describe('Duration', () => {
 	});
 
 	it('rejects durations beyond u64 seconds', () => {
+		// The 3.0 SDK refuses to make one; the codec refuses one all the same.
 		expect(() =>
 			encode(S.Duration, new Duration([S.DURATION_MAX_SECONDS + 1n, 0n])),
-		).toThrow(/exceeds/);
+		).toThrow(/exceeds|at most/);
 	});
 
 	it('DurationLiteral matches exactly that duration', () => {
@@ -213,9 +214,8 @@ describe('Decimal', () => {
 	});
 
 	it('decimalFromString reads signs, leading dots and exponents exactly', () => {
-		// The SDK's string constructor turns '+1.5' into 0.5 and '+2' into 0,
-		// and throws on '.5e1'; none of that text reaches it.
-		expect(new Decimal('+1.5').toString()).toBe('0.5');
+		// The 2.x SDK's string constructor turned '+1.5' into 0.5 and '+2'
+		// into 0, and threw on '.5e1'; none of that text reaches it.
 		for (const [text, value] of [
 			['+1.5', '1.5'],
 			['+2', '2'],
@@ -497,10 +497,10 @@ describe('RecordIdFor', () => {
 	});
 
 	it('numeric keys are integers', () => {
-		const fractional = new RecordId('t', 1.5);
-		for (const schema of [S.RecordIdFor('t'), S.RecordIdAny]) {
-			expect(() => decode(schema, fractional)).toThrow();
-		}
+		// The 3.0 SDK refuses to make a record id with a fractional key, at
+		// run time and, for a literal, at compile time.
+		// @ts-expect-error: a number key is an integer
+		expect(() => new RecordId('t', 1.5)).toThrow(/record id key/);
 		expect(() => decode(S.RecordKey, 1.5)).toThrow(/record id key/);
 		expect(() => decode(S.RecordKey, Number.NaN)).toThrow(/record id key/);
 		expect(decode(S.RecordKey, 2)).toBe(2);

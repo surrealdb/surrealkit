@@ -1960,21 +1960,28 @@ exports[`type diagnostics > step/target-filter-uncommon-field 1`] = `
 exports[`type diagnostics > stream/result-must-be-list-of-rows-only 1`] = `
 [
   "TS2379: Argument of type 'Statement<{ readonly id: brand<declareConstructor<_RecordId<"person">, _RecordId<"person">, readonly [declareConstructor<RecordIdValue, RecordIdValue, readonly [], RecordIdValue>], _RecordId<...>>, "corpus/person">; }, UndefinedOr<...>, never, never>' is not assignable to parameter of type 'Statement<{ readonly id: brand<declareConstructor<_RecordId<"person">, _RecordId<"person">, readonly [declareConstructor<RecordIdValue, RecordIdValue, readonly [], RecordIdValue>], _RecordId<...>>, "corpus/person">; }, $Array<...>, never, never>' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the types of the target's properties.
-  Property 'value' is missing in type 'UndefinedOr<declareConstructor<{ readonly name: string; readonly id: _RecordId<"person"> & Brand<"corpus/person">; readonly role: "owner" | "member" | "admin"; readonly address: { readonly [x: string]: SurrealValue; readonly city: string; }; ... 15 more ...; readonly ssn?: string; }, { ...; }, readonly [...], { ...;...' but required in type '$Array<Codec>'.",
+  The types returned by 'decode(...)' are incompatible between these types.
+    Type 'Effect<{ readonly name: string; readonly id: _RecordId<"person"> & Brand<"corpus/person">; readonly role: "owner" | "member" | "admin"; readonly address: { readonly [x: string]: SurrealValue; readonly city: string; }; ... 15 more ...; readonly ssn?: string; } | undefined, StatementDecodeError | ... 1 more ... | Stat...' is not assignable to type 'Effect<readonly unknown[], StatementDecodeError | StatementEmptyResult | StatementWriteOutcomeError, never>' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the types of the target's properties.
+      Type '{ readonly name: string; readonly id: _RecordId<"person"> & Brand<"corpus/person">; readonly role: "owner" | "member" | "admin"; readonly address: { readonly [x: string]: SurrealValue; readonly city: string; }; ... 15 more ...; readonly ssn?: string; } | undefined' is not assignable to type 'readonly unknown[]'.
+        Type 'undefined' is not assignable to type 'readonly unknown[]'.",
 ]
 `;
 
 exports[`type diagnostics > stream/result-must-be-list-of-rows-optional 1`] = `
 [
   "TS2379: Argument of type 'Statement<{}, UndefinedOr<$Array<Number>>, never, never>' is not assignable to parameter of type 'Statement<{}, $Array<Codec>, never, never>' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the types of the target's properties.
-  Property 'value' is missing in type 'UndefinedOr<$Array<Number>>' but required in type '$Array<Codec>'.",
+  The types returned by 'decode(...)' are incompatible between these types.
+    Type 'Effect<readonly number[] | undefined, StatementDecodeError | StatementEmptyResult | StatementWriteOutcomeError, never>' is not assignable to type 'Effect<readonly unknown[], StatementDecodeError | StatementEmptyResult | StatementWriteOutcomeError, never>' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the types of the target's properties.
+      Type 'readonly number[] | undefined' is not assignable to type 'readonly unknown[]'.
+        Type 'undefined' is not assignable to type 'readonly unknown[]'.",
 ]
 `;
 
 exports[`type diagnostics > stream/result-must-be-list-of-rows-tuple 1`] = `
 [
   "TS2379: Argument of type 'Statement<{}, Tuple<readonly [Number]>, never, never>' is not assignable to parameter of type 'Statement<{}, $Array<Codec>, never, never>' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the types of the target's properties.
-  Property 'value' is missing in type 'Tuple<readonly [Number]>' but required in type '$Array<Codec>'.",
+  Types of property 'result' are incompatible.
+    Property 'value' is missing in type 'Tuple<readonly [Number]>' but required in type '$Array<Codec>'.",
 ]
 `;
 
