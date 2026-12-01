@@ -8,5 +8,5 @@ export const EMITTER_VERSION = '1.0.0-rc.6';
  */
 export const PEER_VERSIONS = {
 	effect: '4.1.7',
-	surrealdb: '3.0.0-alpha.4',
+	surrealdb: '3.0.0-alpha.5',
 } as const;

@@ -242,7 +242,7 @@ encode instead of reaching SurrealDB (see
 an `effect-surrealkit` that exports `EmptyObject`.
 
 `manifest.ts` records under `peers` the versions the generated code is
-written and tested against, `effect` 4.1.7 and `surrealdb` 3.0.0-alpha.4
+written and tested against, `effect` 4.1.7 and `surrealdb` 3.0.0-alpha.5
 (`PEER_VERSIONS` of `effect-surrealkit/emitter`); 1.0.0-rc.4 still recorded
 4.1.5 and 2.2.2. A project that compares its generated files byte for byte
 (`surrealkit compile --check`) regenerates them.
@@ -3187,7 +3187,7 @@ record IDs, and nested lists and objects.
 
 | Capability | 4.0.1 embedded | 4.0.1 WebSocket | 4.0.1 HTTP | 3.3.4 WebSocket | 3.3.4 HTTP |
 | --- | --- | --- | --- | --- | --- |
-| JavaScript SDK | 3.0.0-alpha.4 | 3.0.0-alpha.4 | 3.0.0-alpha.4 | 3.0.0-alpha.4 | 3.0.0-alpha.4 |
+| JavaScript SDK | 3.0.0-alpha.5 | 3.0.0-alpha.5 | 3.0.0-alpha.5 | 3.0.0-alpha.5 | 3.0.0-alpha.5 |
 | `run` | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only |
 | `transaction` | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only |
 | `pipeline`, each statement | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing |

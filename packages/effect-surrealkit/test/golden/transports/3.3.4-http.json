@@ -1,5 +1,5 @@
 {
-	"sdk": "3.0.0-alpha.4",
+	"sdk": "3.0.0-alpha.5",
 	"engine": "3.3.4",
 	"transport": "http",
 	"signedZero": {

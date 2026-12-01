@@ -6,7 +6,7 @@ export const manifest = {
 	semanticDigest: "sha256:54af6f982acad58a2114c56e70d65ce5a6217fc7f881a5205a800f99504e30a1",
 	emitter: { name: "effect-surrealkit", version: "1.0.0-rc.6" },
 	profile: { int: "safe-number", datetime: "sdk" },
-	peers: { effect: "4.1.7", surrealdb: "3.0.0-alpha.4" },
+	peers: { effect: "4.1.7", surrealdb: "3.0.0-alpha.5" },
 	source: {
 		kind: "compile",
 		modules: ["default"],
