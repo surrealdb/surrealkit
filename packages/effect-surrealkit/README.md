@@ -182,19 +182,18 @@ ranges stay server-side.
 
 ### What changes for existing users' requirements
 
-- The `effect` peer range is `^4.1.5`, raised from `^4.0.6`. A project on
-  `effect` 4.0.6 to 4.1.4 sees a peer warning, or a refused install under
-  strict peer checks, until it moves to 4.1.5 or later.
+- The `effect` peer range is `^4.1.7`, raised from `^4.0.6`. A project on
+  `effect` 4.0.6 to 4.1.6 sees a peer warning, or a refused install under
+  strict peer checks, until it moves to 4.1.7 or later.
 - `engines.node` is `>=22.21.1`, raised from `^20.19.0 || >=22.12.0`, and the
   same holds for `vite-plugin-surrealkit`. Node 20 and Node 22 before 22.21.1
   are no longer supported or tested; CI tests Node 22.21.1 and 24. 22.21.1 is
   the first Node 22 release on which the `.surql` imports work without a flag
   (see [the content mapper](#importing-surql-files-the-content-mapper)).
-- The `surrealdb` peer range is `^2.2.2`, raised from `^2.1.1`. The client
-  relies on what SDK 2.2.2 does: on the embedded engine SDK 2.1.1 fails 10 of
-  the package's tests (no `cbor.2` negotiation, no `Float16Array` codec,
-  negative zero sent as positive zero), 2.2.0 fails 3 and 2.2.1 fails 1. A
-  project on SDK 2.1.x or 2.2.0 to 2.2.1 moves to 2.2.2 or later.
+- The `surrealdb` peer is the 3.0 SDK, `^3.0.0-alpha.3`, raised from
+  `^2.1.1`, and `@surrealdb/node`, the optional peer of the test kit's
+  embedded engine, is `^4.0.0`. The client and the test kit run on the 3.0
+  SDK, so a project on SDK 2.x moves to it.
 
 ### What changes for existing users of the emitter
 
@@ -241,6 +240,12 @@ instead of `Schema.Struct({})`, so a value other than `{}` fails to decode or
 encode instead of reaching SurrealDB (see
 [Interpretation notes](#interpretation-notes)). The generated modules need
 an `effect-surrealkit` that exports `EmptyObject`.
+
+`manifest.ts` records under `peers` the versions the generated code is
+written and tested against, `effect` 4.1.7 and `surrealdb` 3.0.0-alpha.4
+(`PEER_VERSIONS` of `effect-surrealkit/emitter`); 1.0.0-rc.4 still recorded
+4.1.5 and 2.2.2. A project that compares its generated files byte for byte
+(`surrealkit compile --check`) regenerates them.
 
 ### What changes for existing users of the client
 
@@ -3730,7 +3735,11 @@ SurrealKit's own test suite under `typegen_corpus/compiled/`, and every input
 document is validated against the published JSON Schema. The golden
 comparison ignores the emitter version in `manifest.ts` (and SurrealKit's pin
 ignores the SurrealKit and engine versions), so a release does not mean
-regenerating them.
+regenerating them. It compares `peers`, which is `PEER_VERSIONS`, and
+`test/peer-versions.test.ts` fails when `PEER_VERSIONS` differs from the
+`effect` or `surrealdb` installed, so a bump of either updates
+`PEER_VERSIONS` and regenerates the goldens and
+[the example](../../examples/effect-typegen).
 `test/types` compiles the golden modules with positive and `@ts-expect-error`
 fixtures under `strict` and `exactOptionalPropertyTypes`.
 `test/budget.test.ts` type-checks 300 generated statements (`test/budget-fixture.ts`:

@@ -10,6 +10,7 @@ import {
 	cpSync,
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
 	realpathSync,
 	rmSync,
 	symlinkSync,
@@ -31,6 +32,12 @@ const link = (target: string, path: string) => {
 	mkdirSync(join(path, '..'), { recursive: true });
 	symlinkSync(target, path, 'junction');
 };
+const versionAt = (dir: string): string =>
+	(
+		JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as {
+			version: string;
+		}
+	).version;
 
 const statements = `import { Effect, Schema } from 'effect';
 import * as SurrealSchema from 'effect-surrealkit';
@@ -189,17 +196,23 @@ describe('declaration emit in a pnpm consumer', () => {
 		);
 		// The virtual store: each package at
 		// node_modules/.pnpm/<name>@<version>/node_modules/<name>, its
-		// dependencies symlinked beside it.
+		// dependencies symlinked beside it. Each comes from the package's own
+		// install, and must be the version its entry is named for: the peers
+		// are the ones PEER_VERSIONS names (test/peer-versions.test.ts).
 		const store = join(root, 'node_modules', '.pnpm');
 		const entry = (name: string, version: string) =>
 			join(store, `${name.replace('/', '+')}@${version}`, 'node_modules');
+		const installed = (name: string, version: string) => {
+			expect(versionAt(join(modules, name)), name).toBe(version);
+			return join(modules, name);
+		};
 		const place = (
 			name: string,
 			version: string,
 			deps: ReadonlyArray<readonly [string, string]>,
 		) => {
 			const dir = join(entry(name, version), name);
-			cpSync(join(modules, name), dir, { recursive: true });
+			cpSync(installed(name, version), dir, { recursive: true });
 			for (const [dep, depVersion] of deps)
 				link(
 					join(entry(dep, depVersion), dep),
@@ -210,7 +223,7 @@ describe('declaration emit in a pnpm consumer', () => {
 		place('@surrealdb/cbor', '2.0.0-alpha.4', []);
 		// effect is large and has no dependencies: link it in place.
 		link(
-			join(modules, 'effect'),
+			installed('effect', PEER_VERSIONS.effect),
 			join(entry('effect', PEER_VERSIONS.effect), 'effect'),
 		);
 		// The SDK's dependencies, and effect, its peer, beside it.
@@ -219,17 +232,15 @@ describe('declaration emit in a pnpm consumer', () => {
 			['uuidv7', '1.2.1'],
 			['effect', PEER_VERSIONS.effect],
 		]);
-		const self = join(
-			entry('effect-surrealkit', '0.1.0'),
-			'effect-surrealkit',
-		);
+		const own = versionAt(pkg);
+		const self = join(entry('effect-surrealkit', own), 'effect-surrealkit');
 		mkdirSync(self, { recursive: true });
 		cpSync(join(pkg, 'package.json'), join(self, 'package.json'));
 		cpSync(join(pkg, 'dist'), join(self, 'dist'), { recursive: true });
 		const consumer: Array<readonly [string, string]> = [
 			['effect', PEER_VERSIONS.effect],
 			['surrealdb', PEER_VERSIONS.surrealdb],
-			['effect-surrealkit', '0.1.0'],
+			['effect-surrealkit', own],
 		];
 		for (const [name, version] of consumer) {
 			// The peers resolved beside effect-surrealkit, and every direct
@@ -237,7 +248,7 @@ describe('declaration emit in a pnpm consumer', () => {
 			if (name !== 'effect-surrealkit')
 				link(
 					join(entry(name, version), name),
-					join(entry('effect-surrealkit', '0.1.0'), name),
+					join(entry('effect-surrealkit', own), name),
 				);
 			link(
 				join(entry(name, version), name),

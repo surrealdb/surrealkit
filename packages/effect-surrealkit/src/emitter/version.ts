@@ -1,5 +1,12 @@
 /** The emitter's own version, recorded in every generated manifest. */
-export const EMITTER_VERSION = '1.0.0-rc.4';
+export const EMITTER_VERSION = '1.0.0-rc.5';
 
-/** The exact peer versions generated code is written and tested against. */
-export const PEER_VERSIONS = { effect: '4.1.5', surrealdb: '2.2.2' } as const;
+/**
+ * The exact peer versions generated code is written and tested against: the
+ * versions installed for the package's own tests (`test/peer-versions.test.ts`
+ * fails when they differ).
+ */
+export const PEER_VERSIONS = {
+	effect: '4.1.7',
+	surrealdb: '3.0.0-alpha.4',
+} as const;

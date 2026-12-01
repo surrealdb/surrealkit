@@ -19,6 +19,7 @@ import { describe, expect, it } from 'vitest';
 import {
 	decodeDocument,
 	generate,
+	PEER_VERSIONS,
 	semanticDigest,
 } from '../src/emitter/index.js';
 import { unarySchema } from '../src/emitter/kinds.js';
@@ -240,15 +241,21 @@ describe('golden generated output', () => {
 			join(goldenDir('example'), 'manifest.ts'),
 			'utf8',
 		);
-		const bumped = manifest
-			.replace(
-				'name: "effect-surrealkit", version: "0.1.0"',
-				'name: "effect-surrealkit", version: "0.2.0"',
-			)
-			.replace('surrealkit: "1.0.0-beta.6"', 'surrealkit: "1.0.0"')
-			.replace('commit: "fd7b075"', 'commit: "0123456789abcdef"')
-			.replace('engine: "3.3.0"', 'engine: "3.3.9"');
-		expect(bumped).not.toBe(manifest);
+		// The emitter version is whichever release last regenerated the golden.
+		let bumped = manifest;
+		for (const [from, to] of [
+			[
+				/name: "effect-surrealkit", version: "[^"]*"/,
+				'name: "effect-surrealkit", version: "0.0.0-bumped"',
+			],
+			['surrealkit: "1.0.0-beta.6"', 'surrealkit: "1.0.0"'],
+			['commit: "fd7b075"', 'commit: "0123456789abcdef"'],
+			['engine: "3.3.0"', 'engine: "3.3.9"'],
+		] as const) {
+			const next = bumped.replace(from, to);
+			expect(next, to).not.toBe(bumped);
+			bumped = next;
+		}
 		expect(withoutToolVersions(bumped)).toBe(withoutToolVersions(manifest));
 		const unpinnedCommit = manifest.replace(/\t\tcommit: "[^"]*",\n/, '');
 		expect(withoutToolVersions(unpinnedCommit)).toBe(
@@ -258,8 +265,11 @@ describe('golden generated output', () => {
 			['name: "effect-surrealkit"', 'name: "other"'],
 			['adapter: "structure-3.3"', 'adapter: "structure-3.2"'],
 			['store: "corpus"', 'store: "other"'],
-			['effect: "4.1.5"', 'effect: "4.1.6"'],
-			['surrealdb: "2.2.2"', 'surrealdb: "2.2.3"'],
+			[`effect: "${PEER_VERSIONS.effect}"`, 'effect: "0.0.0-other"'],
+			[
+				`surrealdb: "${PEER_VERSIONS.surrealdb}"`,
+				'surrealdb: "0.0.0-other"',
+			],
 		] as const) {
 			expect(
 				withoutToolVersions(manifest.replace(from, to)),

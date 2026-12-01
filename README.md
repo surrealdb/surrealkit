@@ -597,14 +597,14 @@ acknowledge = { "param-value-nondeterministic" = "$started is informational only
 
 [`effect-surrealkit`](packages/effect-surrealkit) is the reference emitter: it
 turns schema document v2 into [Effect](https://effect.website) v4 schemas whose
-`Type` and `Encoded` match what the JavaScript SDK (`surrealdb` 2.x) returns
+`Type` and `Encoded` match what the JavaScript SDK (`surrealdb` 3.0) returns
 and accepts, plus runtime codecs for every SurrealDB value.
 
 `effect-surrealkit` is not published to npm yet. Build it from this repository
 (`packages/effect-surrealkit`: `npm install && npm run build`) and depend on that
 directory, or on the package from a Git checkout (its `prepare` script builds it),
-with `effect` 4 (4.1.5 or later) and `surrealdb` 2 (2.2.2 or later) as peers,
-on Node 22.21.1 or later.
+with `effect` 4 (4.1.7 or later) and `surrealdb` 3.0 (3.0.0-alpha.3 or later) as
+peers, on Node 22.21.1 or later.
 
 ```toml
 # surrealkit.toml
