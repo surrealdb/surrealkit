@@ -4,7 +4,7 @@
 export const manifest = {
 	store: "scripts",
 	semanticDigest: "sha256:e3e58668aed843ec7700d1fc2fb085b6e61cb3d8460c72be2c53d45ddf16e417",
-	emitter: { name: "effect-surrealkit", version: "1.0.0-rc.5" },
+	emitter: { name: "effect-surrealkit", version: "1.0.0-rc.6" },
 	profile: { int: "safe-number", datetime: "sdk" },
 	peers: { effect: "4.1.7", surrealdb: "3.0.0-alpha.4" },
 	source: {

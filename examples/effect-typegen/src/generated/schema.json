@@ -4,7 +4,7 @@
   "provenance": {
     "generator": {
       "name": "surrealkit",
-      "version": "1.0.0-rc.5"
+      "version": "1.0.0-rc.6"
     },
     "engine": {
       "version": "4.0.0",

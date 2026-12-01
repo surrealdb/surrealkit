@@ -664,7 +664,7 @@ sent on its own to a fresh `corpus`/`corpus` database as root.
 Gated modules live outside `schema/` on purpose: SurrealKit's own suite
 (`schema_state::tests::splitting_and_preparing_agree_with_surrealdb`) applies every file
 under a `schema/` directory in the repository, alone, to a default-capability engine on
-every CI lane (embedded 4.0.0 and servers 3.2.4, 3.3.0 and 4.0.0), and checks that splitting
+every CI lane (embedded 4.0.0 and a 4.0.1 server), and checks that splitting
 and `OVERWRITE` preparation agree with SurrealDB. Every `schema/` file therefore has to be
 portable and free of duplicate definitions; the typegen corpus's files are applied after the
 files before them, because 4.0 refuses a nested field whose parent is not declared yet. The repository-wide splitter-parity test

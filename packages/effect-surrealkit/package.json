@@ -1,6 +1,6 @@
 {
 	"name": "effect-surrealkit",
-	"version": "1.0.0-rc.5",
+	"version": "1.0.0-rc.6",
 	"description": "Effect v4 schemas for SurrealDB values (SDK 3.0), an Effect emitter for SurrealKit schema documents, and typed statements built from the generated modules or analysed from .surql files",
 	"license": "Apache-2.0",
 	"type": "module",

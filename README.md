@@ -531,7 +531,7 @@ capability. `files` and `gql` are still accepted, change nothing and are recorde
 
 The compiled document equals what `surrealkit typegen` reads from a database
 synced from the same files on the same engine minor: SurrealKit's test suite
-checks it against a live SurrealDB 4.0.0 server. The embedded engine is
+checks it against a live SurrealDB 4.0.1 server. The embedded engine is
 always SurrealKit's own `surrealdb` version (4.0), so a project deploying to 3.3
 gets a document shaped by 4.0, and a nested field whose parent is not declared is
 refused, as 4.0 refuses it. Name the minor you deploy to and compile

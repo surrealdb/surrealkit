@@ -1,5 +1,5 @@
 /** The emitter's own version, recorded in every generated manifest. */
-export const EMITTER_VERSION = '1.0.0-rc.5';
+export const EMITTER_VERSION = '1.0.0-rc.6';
 
 /**
  * The exact peer versions generated code is written and tested against: the
