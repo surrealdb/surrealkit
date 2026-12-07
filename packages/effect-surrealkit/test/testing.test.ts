@@ -5,7 +5,7 @@
  */
 import { Effect, Layer, Schedule, Schema } from 'effect';
 import * as SurrealSchema from 'effect-surrealkit';
-import { Surreal } from 'surrealdb';
+import { DateTime, Surreal } from 'surrealdb';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
@@ -27,6 +27,8 @@ import {
 	and,
 	eq,
 	gte,
+	idRange,
+	lt,
 	make,
 	param,
 	part,
@@ -38,11 +40,14 @@ import {
 	checkConstraintErrors,
 	conflict,
 	expectIndex,
+	expectKeyRange,
 	expectNoIndex,
 	explain,
 	failure,
 	fake,
 	IndexExpectationError,
+	KeyRangeExpectationError,
+	keyRangesOf,
 	loadSchema,
 	memoryLayer,
 	recordExists,
@@ -357,6 +362,205 @@ describe.skipIf(!engineConfigured)('against the engine', () => {
 		});
 	});
 
+	describe('key ranges', () => {
+		// A table whose record id names its parts, which SurrealDB 4.0 reads
+		// by a range of its record ids. SurrealDB 3.3 does not parse the
+		// definition, so everything about it is in the 4.0 branches.
+		const ReadingId = SurrealSchema.RecordIdFor('reading', {
+			key: Schema.Tuple([SurrealSchema.String, SurrealSchema.DateTime]),
+		});
+		const ReadingTable = {
+			name: 'reading',
+			schemafull: true,
+			id: ReadingId,
+			select: Schema.Struct({
+				id: ReadingId,
+				city: SurrealSchema.String,
+				at: SurrealSchema.DateTime,
+				celsius: SurrealSchema.Float,
+			}),
+		} as const;
+		const city = param('city', SurrealSchema.String);
+		const start = param('start', SurrealSchema.DateTime);
+		const end = param('end', SurrealSchema.DateTime);
+		const inCity = select(ReadingTable)
+			.where((row) => eq(row.city, city))
+			.build('readings of a city');
+		const inCityBetween = select(ReadingTable)
+			.where((row) =>
+				and(eq(row.city, city), gte(row.at, start), lt(row.at, end)),
+			)
+			.build('readings of a city between');
+		const since = select(ReadingTable)
+			.where((row) => gte(row.at, start))
+			.build('readings since');
+		const span = select(
+			ReadingTable,
+			idRange(ReadingTable, { from: [city, start], to: [city, end] }),
+		).build('readings of a span');
+		const input = {
+			city: 'London',
+			start: new DateTime('2026-01-01T00:00:00Z'),
+			end: new DateTime('2027-01-01T00:00:00Z'),
+		};
+
+		beforeAll(async () => {
+			if (engine.majorVersion < 4) return;
+			await engine.db.query(`
+				DEFINE TABLE reading SCHEMAFULL;
+				DEFINE FIELD id ON reading TYPE [city: string, at: datetime];
+				DEFINE FIELD celsius ON reading TYPE float;
+				CREATE reading:['London', d'2026-03-01T00:00:00Z'] SET celsius = 9.5;
+			`);
+		});
+
+		it('a condition that fixes the leading parts of a named record id plans as a KeyRangeScan of the table', async () => {
+			if (engine.majorVersion < 4) return;
+			const fixed = await runHere(explain(inCity, { city: 'London' }));
+			expect(fixed.keyRanges).toStrictEqual([
+				{ table: 'reading', key: "city = 'London'" },
+			]);
+			expect(fixed.indexes).toStrictEqual([]);
+			// The node itself, as SurrealDB 4.0.1 writes it.
+			const nodes: Array<unknown> = [];
+			const collect = (node: unknown): void => {
+				const { operator, attributes, children } = node as {
+					readonly operator?: unknown;
+					readonly attributes?: unknown;
+					readonly children?: ReadonlyArray<unknown>;
+				};
+				if (operator === 'KeyRangeScan') nodes.push(attributes);
+				for (const child of children ?? []) collect(child);
+			};
+			collect(fixed.plan);
+			expect(nodes).toStrictEqual([
+				{
+					direction: 'Forward',
+					key: "city = 'London'",
+					residual: 'yes',
+					table: 'reading',
+				},
+			]);
+
+			const bounded = await runHere(explain(inCityBetween, input));
+			expect(bounded.keyRanges).toStrictEqual([
+				{
+					table: 'reading',
+					key: "city = 'London'",
+					range: "at >= d'2026-01-01T00:00:00Z' AND at < d'2027-01-01T00:00:00Z'",
+				},
+			]);
+			expect(keyRangesOf(bounded.plan)).toStrictEqual(bounded.keyRanges);
+		});
+
+		it('expectKeyRange reads the plan, and says what a plan reads instead', async () => {
+			// A table with no named id is never read by a key range, on
+			// either engine: a scan, or an index.
+			for (const [statement, value] of [
+				[byName, { name: 'Ann' }],
+				[byEmail, { email: 'ann@example.com' }],
+			] as const) {
+				const error = await Effect.runPromise(
+					Effect.flip(
+						expectKeyRange(
+							statement as AnyStatement,
+							value as never,
+							'person',
+						),
+					).pipe(Effect.provide(database)),
+				);
+				expect(error).toBeInstanceOf(KeyRangeExpectationError);
+				expect(error).toMatchObject({
+					statement: statement.name,
+					table: 'person',
+					keyRanges: [],
+				});
+			}
+			if (engine.majorVersion < 4) return;
+
+			await runHere(
+				Effect.all([
+					expectKeyRange(inCity, { city: 'London' }, 'reading'),
+					expectKeyRange(inCityBetween, input, 'reading'),
+				]),
+			);
+			// The range is of another table than the one expected.
+			const other = await Effect.runPromise(
+				Effect.flip(
+					expectKeyRange(inCity, { city: 'London' }, 'person'),
+				).pipe(Effect.provide(database)),
+			);
+			expect(other).toMatchObject({
+				table: 'person',
+				keyRanges: [{ table: 'reading', key: "city = 'London'" }],
+				sources: ['KeyRangeScan'],
+			});
+			// A condition on the second part alone fixes no leading part.
+			const scanned = await Effect.runPromise(
+				Effect.flip(
+					expectKeyRange(since, { start: input.start }, 'reading'),
+				).pipe(Effect.provide(database)),
+			);
+			expect(scanned).toBeInstanceOf(KeyRangeExpectationError);
+			expect(scanned).toMatchObject({
+				statement: 'readings since',
+				table: 'reading',
+				keyRanges: [],
+				sources: ['TableScan'],
+				message:
+					'`readings since` does not read `reading` by a range of its record ids; its plan reads rows from `TableScan`',
+			});
+			// An index is not a key range.
+			expect(
+				await Effect.runPromise(
+					Effect.flip(
+						expectKeyRange(
+							byEmail,
+							{ email: 'ann@example.com' },
+							'person',
+						),
+					).pipe(Effect.provide(database)),
+				),
+			).toMatchObject({ sources: ['IndexScan'] });
+		});
+
+		it('an id range given as the subject is a runtime value the plan does not describe', async () => {
+			if (engine.majorVersion < 4) return;
+			const planned = await runHere(explain(span, input));
+			expect(planned.keyRanges).toStrictEqual([]);
+			expect(
+				await Effect.runPromise(
+					Effect.flip(expectKeyRange(span, input, 'reading')).pipe(
+						Effect.provide(database),
+					),
+				),
+			).toMatchObject({
+				sources: ['Values'],
+				message:
+					'`readings of a span` does not read `reading` by a range of its record ids; its plan reads rows from `Values`',
+			});
+			// A range written as a literal subject is a `RecordIdScan`.
+			const literal = make({
+				name: 'people of a range',
+				sql: 'SELECT * FROM person:ann..=kit;',
+				params: {},
+				result: Schema.Unknown,
+				writes: false,
+			});
+			expect(
+				await Effect.runPromise(
+					Effect.flip(expectKeyRange(literal, {}, 'person')).pipe(
+						Effect.provide(database),
+					),
+				),
+			).toMatchObject({ keyRanges: [], sources: ['RecordIdScan'] });
+			// It reads the rows of the range all the same.
+			expect(
+				(await runHere(run(span, input))).map(({ celsius }) => celsius),
+			).toStrictEqual([9.5]);
+		});
+	});
+
 	describe('the scripted client refuses what the SDK refuses', () => {
 		const one = make({
 			name: 'one',
@@ -465,6 +669,20 @@ describe('fake', () => {
 		expect(thrownError).toMatchObject({
 			statement: 'guarded',
 			reason: 'No name',
+		});
+		expect('event' in thrownError).toBe(false);
+		// The same message from an event that a write of the statement fired.
+		const inEvent = await failureOf(
+			fake({
+				guarded: thrown('No name', { events: ['accept', 'guard'] }),
+			}).run(guarded, { name: 'x' }),
+		);
+		expect(inEvent).toBeInstanceOf(StatementThrown);
+		expect(inEvent).toMatchObject({
+			statement: 'guarded',
+			reason: 'No name',
+			event: 'accept',
+			events: ['accept', 'guard'],
 		});
 		expect(
 			await Effect.runPromise(

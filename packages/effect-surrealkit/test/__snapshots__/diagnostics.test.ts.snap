@@ -1245,6 +1245,12 @@ exports[`type diagnostics > project/alias-string 1`] = `
 ]
 `;
 
+exports[`type diagnostics > range/named-missing-part 1`] = `
+[
+  "TS2345: Argument of type '{ from: { city: string; }; }' is not assignable to parameter of type '"\`from\`: a key of \`reading\` also needs \`at\`"'.",
+]
+`;
+
 exports[`type diagnostics > range/not-a-record 1`] = `
 [
   "TS2345: Argument of type 'IdRange<"id_int", Record<never, never>>' is not assignable to parameter of type 'IdOf<{ readonly name: "id_int"; readonly type: "normal"; readonly schemafull: true; readonly drop: false; readonly id: brand<declareConstructor<RecordIdOf<"id_int", number>, RecordIdOf<"id_int", number>, readonly [...], RecordIdOf<...>>, "corpus/id_int">; ... 10 more ...; readonly indexes: {}; }, Params>'.
@@ -1310,6 +1316,30 @@ exports[`type diagnostics > record/array-part 1`] = `
 ]
 `;
 
+exports[`type diagnostics > record/named-extra-part 1`] = `
+[
+  "TS2345: Argument of type '{ city: string; at: Expr<Schema.declareConstructor<DateTime, DateTime, readonly [], DateTime>, { readonly at: Schema.declareConstructor<DateTime, DateTime, readonly [], DateTime>; }>; day: number; }' is not assignable to parameter of type '"\`day\` is not part of a key of \`reading\`"'.",
+]
+`;
+
+exports[`type diagnostics > record/named-missing-part 1`] = `
+[
+  "TS2345: Argument of type '{ city: string; }' is not assignable to parameter of type '"a key of \`reading\` also needs \`at\`"'.",
+]
+`;
+
+exports[`type diagnostics > record/named-part-written 1`] = `
+[
+  "TS2345: Argument of type '{ celsius: number; city: string; }' is not assignable to parameter of type '"this value is not an object, which \`reading\` takes in CREATE"'.",
+]
+`;
+
+exports[`type diagnostics > record/named-wrong-part 1`] = `
+[
+  "TS2345: Argument of type '{ device: Expr<Schema.declareConstructor<Uuid, Uuid, readonly [], Uuid>, { readonly device: Schema.declareConstructor<Uuid, Uuid, readonly [], Uuid>; }>; channel: string; at: Expr<...>; }' is not assignable to parameter of type '"\`channel\` is not what a key of \`sample\` holds there"'.",
+]
+`;
+
 exports[`type diagnostics > record/not-an-array 1`] = `
 [
   "TS2345: Argument of type 'number[]' is not assignable to parameter of type '"the key of \`id_int\` is not an array"'.",
@@ -1342,6 +1372,12 @@ exports[`type diagnostics > record/other-table 1`] = `
       Types of property '"Encoded"' are incompatible.
         Type '_RecordId<"team">' is not assignable to type '_RecordId<"person">'.
           Type '"team"' is not assignable to type '"person"'.",
+]
+`;
+
+exports[`type diagnostics > record/unnamed-by-name 1`] = `
+[
+  "TS2345: Argument of type '{ city: string; at: Expr<Schema.declareConstructor<DateTime, DateTime, readonly [], DateTime>, { readonly at: Schema.declareConstructor<DateTime, DateTime, readonly [], DateTime>; }>; }' is not assignable to parameter of type '"the key of \`id_array\` is not an object"'.",
 ]
 `;
 
@@ -1929,7 +1965,7 @@ exports[`type diagnostics > step/into-wrong-table 1`] = `
 
 exports[`type diagnostics > step/not-a-relation 1`] = `
 [
-  "TS2345: Argument of type '"team"' is not assignable to parameter of type '"follows" | "knows" | "likes" | "member_of" | "rates"'.",
+  "TS2345: Argument of type '"team"' is not assignable to parameter of type '"drawn_from" | "follows" | "knows" | "likes" | "member_of" | "rates"'.",
 ]
 `;
 

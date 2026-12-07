@@ -113,6 +113,14 @@ export interface TableDescriptor {
 	readonly schemafull: boolean;
 	readonly drop: boolean;
 	readonly id: Schema.Top;
+	/**
+	 * The names of the parts of the record id, in position order, when
+	 * `DEFINE FIELD id` names them (`TYPE [city: string, at: datetime]`,
+	 * SurrealDB 4.0). Each is a field of every selected row, derived from
+	 * the id, that no write takes: its presence is `required` in `select`
+	 * and `excluded` in `create`, `merge` and `content`.
+	 */
+	readonly idParts?: ReadonlyArray<string>;
 	readonly select: RowSchema;
 	/**
 	 * The stored row as a session reads it when field permissions may hide

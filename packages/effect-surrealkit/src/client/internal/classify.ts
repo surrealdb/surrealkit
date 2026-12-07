@@ -1,3 +1,4 @@
+import { deliveryOf, isSurrealError } from 'surrealdb';
 import type { AnyStatement } from '../../statement/statement.js';
 import {
 	StatementConflict,
@@ -164,6 +165,61 @@ export const firstFailure = (
 
 const thrownPrefix = 'An error occurred: ';
 
+const eventPrefix = 'Error while processing event ';
+
+/** A `THROW` raised inside an event, as read from the engine's message. */
+export interface EventThrow {
+	/**
+	 * The events the failure passed through, outermost first: the event
+	 * the statement's own write fired, then each event fired by a write of
+	 * the one before it. The last is the event whose body threw.
+	 */
+	readonly events: readonly [string, ...Array<string>];
+	/** The thrown text, without the engine's prefixes. */
+	readonly reason: string;
+}
+
+/**
+ * The `THROW` an engine message reports from inside an event, or
+ * `undefined` for a message of any other form.
+ *
+ * SurrealDB 3.3 and 4.0 name the event in front of the failure of one of
+ * its clauses, once per event the failure passes through:
+ *
+ * ```text
+ * Error while processing event <name>: An error occurred: <reason>
+ * Error while processing event <outer>: Error while processing event <inner>: An error occurred: <reason>
+ * ```
+ *
+ * `test/conformance.test.ts` pins both forms ("a THROW inside an event").
+ * The message is read from the left, and only its fixed parts decide what
+ * it is: an event's name ends at the first `: `, what follows a name must be
+ * another event prefix or the `THROW` prefix, and the reason is everything
+ * after the first `THROW` prefix. So a reason keeps any text of its own that
+ * looks like a prefix, and an event failure that is not a `THROW` (a
+ * duplicate on a unique index, a failed cast) is not read, whatever values
+ * its message quotes. The engine writes an event's name as it is, unescaped:
+ * a name that itself contains `: ` is cut short there and so is not read
+ * either.
+ */
+export const eventThrow = (message: string): EventThrow | undefined => {
+	const events: Array<string> = [];
+	let rest = message;
+	while (rest.startsWith(eventPrefix)) {
+		rest = rest.slice(eventPrefix.length);
+		const end = rest.indexOf(': ');
+		if (end <= 0) return;
+		events.push(rest.slice(0, end));
+		rest = rest.slice(end + ': '.length);
+	}
+	const [first, ...others] = events;
+	if (first === undefined || !rest.startsWith(thrownPrefix)) return;
+	return {
+		events: [first, ...others],
+		reason: rest.slice(thrownPrefix.length),
+	};
+};
+
 // The collector gives the SDK one query. Only complete, known diagnostic
 // strings from the SDK's preflight can be shown without exposing its input.
 const transactionRefusals = new Set([
@@ -221,6 +277,17 @@ export const requestErrorText = (error: unknown): string => {
 	const refusal = batchRefusal(error);
 	if (refusal !== undefined) return refusal;
 	return 'SurrealDB request failed';
+};
+
+export const makeRequestError = (
+	statement: string,
+	cause: unknown,
+): StatementRequestError => {
+	const delivery = isSurrealError(cause) ? deliveryOf(cause) : undefined;
+	const message = requestErrorText(cause);
+	return delivery === undefined
+		? new StatementRequestError({ statement, message, cause })
+		: new StatementRequestError({ statement, message, cause, delivery });
 };
 
 /** The statement that declares a `THROW` message, and where. */
@@ -354,11 +421,48 @@ const indexDeclarer = (
 		: `one of ${names.map((name) => `\`${name}\``).join(', ')}`;
 };
 
+/** A `THROW` as the client reports it: its text, and the events it passed through. */
+interface Thrown {
+	readonly reason: string;
+	readonly event?: string;
+	readonly events?: ReadonlyArray<string>;
+}
+
+/**
+ * The `THROW` the engine error `error` reports, or `undefined`: one raised
+ * inside an event, whatever the error's kind, or an error of kind `Thrown`.
+ */
+const thrownBy = (error: Error): Thrown | undefined => {
+	const kind = serverKind(error);
+	if (kind === undefined) return;
+	const fromEvent = eventThrow(error.message);
+	if (fromEvent !== undefined) {
+		return {
+			reason: fromEvent.reason,
+			event: fromEvent.events[0],
+			events: fromEvent.events,
+		};
+	}
+	if (kind !== 'Thrown') return;
+	return {
+		reason: error.message.startsWith(thrownPrefix)
+			? error.message.slice(thrownPrefix.length)
+			: error.message,
+	};
+};
+
 /**
  * Maps an SDK error to the client's error for the request `name`, which sent
  * `statements`: a declared `THROW`, a transaction conflict, a record that
  * exists or a duplicate on a declared unique index each get their own
  * class, and anything else is a request error.
+ *
+ * A `THROW` is read from an error of kind `Thrown`, and from an error of
+ * any server kind whose message is an event's report of one
+ * ({@link eventThrow}): SurrealDB 4.0 reports that as `Internal`. Either
+ * way the reason is the thrown text alone, which is what a statement
+ * declares, and a `THROW` from an event carries the events it passed
+ * through.
  *
  * The SDK chains server errors through `cause`. They are matched by shape
  * rather than by class, so a second installed copy of the SDK still maps.
@@ -377,22 +481,19 @@ export const classify = <Throws extends string, Unique extends string = never>(
 	const declared = new Set(
 		statements.flatMap((statement) => statement.uniqueIndexes ?? []),
 	);
-	let unexpected: string | undefined;
+	let unexpected: Thrown | undefined;
 	for (
 		let error: unknown = cause;
 		error instanceof Error;
 		error = error.cause
 	) {
-		const kind = serverKind(error);
-		if (kind === 'Thrown') {
-			const reason = error.message.startsWith(thrownPrefix)
-				? error.message.slice(thrownPrefix.length)
-				: error.message;
-			const declarer = declaredBy(statements, reason);
+		const thrown = thrownBy(error);
+		if (thrown !== undefined) {
+			const declarer = declaredBy(statements, thrown.reason);
 			if (declarer !== undefined) {
-				return new StatementThrown<Throws>({ ...declarer, reason });
+				return new StatementThrown<Throws>({ ...declarer, ...thrown });
 			}
-			unexpected ??= reason;
+			unexpected ??= thrown;
 		}
 		if (isConflict(error)) {
 			return new StatementConflict({
@@ -426,13 +527,9 @@ export const classify = <Throws extends string, Unique extends string = never>(
 	if (unexpected !== undefined) {
 		return new StatementUnexpectedThrow({
 			statement: name,
-			reason: unexpected,
+			...unexpected,
 			cause,
 		});
 	}
-	return new StatementRequestError({
-		statement: name,
-		message: requestErrorText(cause),
-		cause,
-	});
+	return makeRequestError(name, cause);
 };

@@ -231,9 +231,11 @@ describe('golden generated output', () => {
 			}
 		}
 		// Every integer position of the corpus: ids, fields, literals, checks,
-		// function arguments and returns, and the manifest's profile (20), and
-		// the fields of the JSON world (11).
-		expect(changed).toBe(31);
+		// function arguments and returns, and the manifest's profile (22), and
+		// the fields of the JSON world (12). A named part of a record id that
+		// is an integer counts three times: in the key, as the row's field and
+		// in the JSON world.
+		expect(changed).toBe(34);
 	});
 
 	it('ignores only tool versions when comparing goldens', () => {
@@ -798,6 +800,281 @@ describe('generation rules', () => {
 		// Fields still follow the profile.
 		const modules = result.files.map((f) => f.content).join('\n');
 		expect(modules).toMatch(/DateTimeEffect/);
+	});
+
+	describe('a record id that names its parts', () => {
+		type Tables = Array<Record<string, unknown>>;
+		const corpus = () =>
+			readJson(compiledPath('corpus')) as Record<string, unknown> & {
+				tables: Tables;
+			};
+		const table = (document: { tables: Tables }, name: string) =>
+			document.tables.find((t) => t.name === name) as Record<
+				string,
+				unknown
+			>;
+		const fileOf = (
+			result: { files: ReadonlyArray<{ path: string; content: string }> },
+			path: string,
+		) => result.files.find((f) => f.path === path)?.content ?? '';
+
+		it('prints the names on the id, each part as a selected field only, and the names on the descriptor', async () => {
+			const result = await run(generate(corpus(), { ...corpusOptions }));
+			expect(fileOf(result, 'ids.ts')).toContain(
+				'export const ReadingId = SurrealSchema.RecordIdFor("reading", { key: Schema.Tuple([SurrealSchema.String, SurrealSchema.DateTime]), parts: ["city", "at"] }).pipe(Schema.brand("corpus/reading"));',
+			);
+			const reading = fileOf(result, 'reading.ts');
+			// The parts follow `id`, in the order the id declares them.
+			expect(reading).toContain(
+				[
+					'export const Reading = Schema.Struct({',
+					'\tid: ReadingId,',
+					'\tcity: SurrealSchema.String,',
+					'\tat: SurrealSchema.DateTime,',
+					'\tcelsius: ReadingFields.celsius,',
+					'});',
+				].join('\n'),
+			);
+			// No write takes them, and `refine` cannot reach them.
+			for (const variant of ['Create', 'Merge', 'Content']) {
+				expect(reading).toMatch(
+					new RegExp(
+						`export const Reading${variant} = Schema\\.Struct\\(\\{\\n\\tcelsius: [^\\n]+\\n\\}\\);`,
+					),
+				);
+			}
+			expect(reading).toContain(
+				'export const ReadingFields = {\n\tcelsius: SurrealSchema.Float,\n} as const;',
+			);
+			expect(reading).toContain('\tidParts: ["city", "at"],');
+			for (const part of ['city', 'at']) {
+				expect(reading).toContain(
+					`\t\t${part}: { select: "required", create: "excluded", merge: "excluded", content: "excluded" },`,
+				);
+			}
+			// An unnamed tuple key, and a relation, are as they always were.
+			expect(fileOf(result, 'id-array.ts')).not.toContain('idParts');
+			expect(fileOf(result, 'drawn-from.ts')).not.toContain('idParts');
+			expect(fileOf(result, 'ids.ts')).toContain(
+				'export const DrawnFromId = SurrealSchema.RecordIdFor("drawn_from", { key: Schema.Tuple([SurrealSchema.Uuid, SurrealSchema.Uuid]) }).pipe(Schema.brand("corpus/drawn_from"));',
+			);
+		});
+
+		it('gives a part the integer profile of its id, in the key and in the row alike', async () => {
+			// Only the id is switched: every other integer stays a number.
+			const result = await run(
+				generate(corpus(), {
+					...corpusOptions,
+					fields: { 'sample.id': { int: 'bigint' } },
+				}),
+			);
+			expect(fileOf(result, 'ids.ts')).toContain(
+				'RecordIdFor("sample", { key: Schema.Tuple([SurrealSchema.Uuid, SurrealSchema.Int64, SurrealSchema.DateTime]), parts: ["device", "channel", "at"] })',
+			);
+			const sample = fileOf(result, 'sample.ts');
+			expect(sample).toContain('\tchannel: SurrealSchema.Int64,');
+			expect(sample).toContain('\tchannel: SurrealSchema.Int64FromJson,');
+			expect(fileOf(result, 'id-int.ts')).not.toContain('Int64');
+			// And the other way round: a bigint store whose id stays a number.
+			const mixed = await run(
+				generate(corpus(), {
+					...corpusOptions,
+					int: 'bigint',
+					fields: { 'sample.id': { int: 'safe-number' } },
+				}),
+			);
+			expect(fileOf(mixed, 'ids.ts')).toContain(
+				'RecordIdFor("sample", { key: Schema.Tuple([SurrealSchema.Uuid, SurrealSchema.Int, SurrealSchema.DateTime]), parts: ["device", "channel", "at"] })',
+			);
+			expect(fileOf(mixed, 'sample.ts')).toContain(
+				'\tchannel: SurrealSchema.Int,',
+			);
+			expect(fileOf(mixed, 'sample.ts')).not.toContain('Int64');
+		});
+
+		it('keeps a datetime part an SDK value under the effect-datetime profile, as the key holds it', async () => {
+			const result = await run(
+				generate(corpus(), {
+					...corpusOptions,
+					datetime: 'effect-datetime',
+				}),
+			);
+			expect(fileOf(result, 'reading.ts')).toContain(
+				'\tat: SurrealSchema.DateTime,',
+			);
+			expect(fileOf(result, 'reading.ts')).not.toContain(
+				'DateTimeEffect',
+			);
+		});
+
+		it('refuses settings for a part: it is the part of the id, with the schema of the id', async () => {
+			for (const settings of [
+				{ int: 'bigint' },
+				{ datetime: 'effect-datetime' },
+				{ create: 'optional' },
+			]) {
+				const error = await failure(
+					generate(corpus(), {
+						...corpusOptions,
+						fields: { 'sample.channel': settings },
+					}),
+				);
+				expect(error._tag).toBe('GenerateError');
+				expect(error.message).toContain(
+					'  "sample.channel" (a part of "sample.id")',
+				);
+			}
+		});
+
+		it('refuses a document whose names do not fit the id or the fields', async () => {
+			const cases: ReadonlyArray<
+				readonly [string, (reading: Record<string, unknown>) => void]
+			> = [
+				[
+					'names 1 part(s) of a record id that has 2',
+					(reading) => {
+						reading.idKeyNames = ['city'];
+					},
+				],
+				[
+					'names the parts of a record id whose kind (idKey) is not a tuple',
+					(reading) => {
+						reading.idKey = { kind: 'string' };
+					},
+				],
+				[
+					'names the part `city` twice',
+					(reading) => {
+						reading.idKeyNames = ['city', 'city'];
+					},
+				],
+				[
+					'names a part `id`, which every record already has',
+					(reading) => {
+						reading.idKeyNames = ['city', 'id'];
+					},
+				],
+				[
+					'names the part `celsius`, which is also a stored field',
+					(reading) => {
+						reading.idKeyNames = ['city', 'celsius'];
+					},
+				],
+				[
+					'names the parts of the record id of a view',
+					(reading) => {
+						reading.view = { select: 'SELECT * FROM sample' };
+					},
+				],
+			];
+			for (const [reason, change] of cases) {
+				const document = corpus();
+				change(table(document, 'reading'));
+				const error = await failure(decodeDocument(document));
+				expect(error._tag).toBe('DocumentError');
+				expect(error.message).toContain(`table \`reading\` ${reason}`);
+			}
+			// A name that is not a plain identifier never decodes.
+			const document = corpus();
+			table(document, 'reading').idKeyNames = ['my city', 'at'];
+			expect((await failure(decodeDocument(document))).message).toContain(
+				'idKeyNames',
+			);
+			// A relation table has no named parts.
+			const relation = corpus();
+			table(relation, 'drawn_from').idKeyNames = ['a', 'b'];
+			expect((await failure(decodeDocument(relation))).message).toContain(
+				'table `drawn_from` names the parts of the record id of a relation table',
+			);
+		});
+
+		it('leaves a document without named parts as it was, byte for byte', async () => {
+			// `idKeyNames` is absent, not empty, when an id names nothing.
+			const document = readJson(compiledPath('corpus')) as {
+				tables: Tables;
+			};
+			const named = document.tables
+				.filter((t) => t.idKeyNames !== undefined)
+				.map((t) => t.name);
+			expect(named).toEqual(['reading', 'sample']);
+			const decoded = await run(decodeDocument(document));
+			expect(decoded).toEqual(document);
+			expect(
+				'idKeyNames' in
+					(decoded.tables.find((t) => t.name === 'id_array') ?? {}),
+			).toBe(false);
+		});
+	});
+
+	describe('the fields option', () => {
+		it('refuses an entry that names nothing in the document', async () => {
+			const error = await failure(
+				generate(example(), {
+					...corpusOptions,
+					fields: {
+						'person.emial': { create: 'optional' },
+						'person.email': { create: 'optional' },
+						'persn.email': { int: 'bigint' },
+						'fn::nope': { int: 'bigint' },
+					},
+				}),
+			);
+			expect(error._tag).toBe('GenerateError');
+			expect(error.message).toContain(
+				'hold entries that name nothing in the schema document',
+			);
+			expect(error.message).toContain('`option-field-unknown`');
+			// Each one, sorted, and not the entry that names a field.
+			expect(error.message.split('\n').slice(1)).toEqual([
+				'  "fn::nope"',
+				'  "persn.email"',
+				'  "person.emial"',
+			]);
+		});
+
+		it('accepts a declared field, a parent of one, an element, a record id and a function', async () => {
+			const document = readJson(compiledPath('corpus')) as {
+				tables: Array<{
+					name: string;
+					fields: Array<{ path: Array<string> }>;
+				}>;
+				functions: Array<{ name: string }>;
+			};
+			const fields: Record<string, { int: 'bigint' }> = {};
+			for (const table of document.tables) {
+				fields[`${table.name}.id`] = { int: 'bigint' };
+				for (const field of table.fields) {
+					fields[`${table.name}.${field.path.join('.')}`] = {
+						int: 'bigint',
+					};
+				}
+			}
+			for (const fn of document.functions) {
+				fields[fn.name] = { int: 'bigint' };
+			}
+			expect(Object.keys(fields).length).toBeGreaterThan(100);
+			expect(Object.keys(fields)).toContain('person.tags.*');
+			const result = await run(
+				generate(document, { ...corpusOptions, fields }),
+			);
+			expect(result.files.length).toBeGreaterThan(0);
+		});
+
+		it('lets an acknowledged entry through as a warning', async () => {
+			const result = await run(
+				generate(example(), {
+					...corpusOptions,
+					acknowledge: {
+						'option-field-unknown':
+							'the options are shared with another store',
+					},
+					fields: { 'elsewhere.total': { int: 'bigint' } },
+				}),
+			);
+			expect(result.warnings).toContain(
+				'options: option-field-unknown (elsewhere.total): the entry names nothing in the schema document and applies to nothing (acknowledged: the options are shared with another store)',
+			);
+		});
 	});
 
 	it('writes the store registry where no table module can be, so a table named `store` keeps its name', async () => {

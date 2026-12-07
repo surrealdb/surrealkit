@@ -492,6 +492,8 @@ pub(super) fn read_field(define: &str, field: FieldDefine<'_>) -> RawField {
 		permissions: field_permissions(field.permissions),
 		comment: field.comment,
 		define: Some(define.to_string()),
+		// Plain INFO writes the names of a record id's parts in the `TYPE` text.
+		key_components: None,
 	}
 }
 

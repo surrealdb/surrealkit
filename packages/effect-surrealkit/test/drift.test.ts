@@ -238,6 +238,77 @@ describe.skipIf(!engineConfigured)('schema drift on an engine', () => {
 		]);
 	});
 
+	it('finds a record id whose named parts differ', async () => {
+		// SurrealDB 4.0 names the parts of a tuple key; 3.3 refuses the syntax.
+		if (engine.majorVersion < 4) return;
+		await within(
+			engine.db.query(`
+				DEFINE TABLE dr_reading SCHEMAFULL;
+				DEFINE FIELD id ON dr_reading TYPE [city: string, at: datetime];
+				DEFINE TABLE dr_plain SCHEMAFULL;
+				DEFINE FIELD id ON dr_plain TYPE [string, datetime];
+			`),
+			20_000,
+		);
+		const key = Schema.Tuple([
+			SurrealSchema.String,
+			SurrealSchema.DateTime,
+		]);
+		const table = (name: string, idParts?: ReadonlyArray<string>) => ({
+			name,
+			type: 'normal',
+			...(idParts !== undefined && { idParts }),
+			id: SurrealSchema.RecordIdFor(name, { key }),
+		});
+		expect(
+			await drift({
+				tables: {
+					dr_reading: table('dr_reading', ['city', 'at']),
+					dr_plain: table('dr_plain'),
+				},
+			}),
+		).toEqual([]);
+		const differences = await drift({
+			tables: {
+				// Other names, another order, no names; and names the
+				// database does not define.
+				a: table('dr_reading', ['city', 'time']),
+				b: table('dr_reading', ['at', 'city']),
+				c: table('dr_reading'),
+				d: table('dr_plain', ['city', 'at']),
+			},
+		});
+		expect(only(differences)).toEqual([
+			{
+				kind: 'id-parts',
+				table: 'dr_reading',
+				declared: '[city, time]',
+				live: '[city, at]',
+			},
+			{
+				kind: 'id-parts',
+				table: 'dr_reading',
+				declared: '[at, city]',
+				live: '[city, at]',
+			},
+			{
+				kind: 'id-parts',
+				table: 'dr_reading',
+				declared: '(none)',
+				live: '[city, at]',
+			},
+			{
+				kind: 'id-parts',
+				table: 'dr_plain',
+				declared: '[city, at]',
+				live: '(none)',
+			},
+		]);
+		expect(differences[0]?.message).toBe(
+			'the record id of `dr_reading` is declared with the named parts [city, time] and defined with [city, at]',
+		);
+	});
+
 	it('finds an index that is missing, of another kind or over other fields', async () => {
 		const differences = await drift({
 			tables: {

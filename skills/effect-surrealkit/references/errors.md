@@ -7,7 +7,7 @@ Every statement here cites the package README (`packages/effect-surrealkit/READM
 | Error | When | Written? |
 | --- | --- | --- |
 | `StatementEncodeError` | a binding failed its codec or is not a value the SDK sends without loss | no, nothing was sent |
-| `StatementThrown` | a `THROW` whose message the statement declares | not by a transaction |
+| `StatementThrown` | a `THROW` whose message the statement declares, from its own text or from an event a write of it fired | not by a transaction |
 | `StatementUnexpectedThrow` | a `THROW` whose message it does not declare | as above |
 | `StatementConflict` | a transaction conflict that `retry` did not resolve | rolled back |
 | `StatementIndexConflict` | a duplicate on a unique index the statement declares, named by `index` | not by that statement |
@@ -18,6 +18,16 @@ Every statement here cites the package README (`packages/effect-surrealkit/READM
 | `StatementWriteOutcomeError` | the same, for a statement not known to be read-only | yes: read back before resending |
 
 Error messages, default inspection and JSON output never show raw server diagnostics or the duplicated value and record id of a constraint error; read `cause` directly and privately when those are needed. (README, "Running statements")
+
+## A `THROW` inside an event
+
+SurrealDB 3.3.4 and 4.0.1 report a `THROW` raised by an event as an internal error, not a thrown one, whose message names each event the failure passed through in front of the thrown text: `Error while processing event <outer>: Error while processing event <inner>: An error occurred: <reason>`. (`test/conformance.test.ts`, "a THROW inside an event")
+
+- The client unwraps it: `reason` is the thrown text alone, `event` the event the statement's own write fired, `events` every event named, outermost first, so the last is the one whose body threw. (README, "Running statements"; `test/client.test.ts`, "reads a THROW an event raised")
+- A declared reason is a `StatementThrown`; an undeclared one is a `StatementUnexpectedThrow` with the same fields. (`test/statement-engine.test.ts`, "maps a THROW an event raised to the same typed error")
+- No text shows what an event throws, so declare it: `declareThrows(statement, messages)` on any statement, a builder's included, or `throws` on `make`. `part` refuses a message its text never throws. Nothing checks the messages against the schema. (README, "Running statements"; `test/statement.test.ts`, "declare the messages an event of a written table can THROW")
+- An event failure that is not a `THROW` (a duplicate, a failed cast) stays a `StatementRequestError`. (`test/client.test.ts`, "leaves an event failure that is not a THROW")
+- In tests without an engine, `thrown(message, { events })` scripts it. (README, "Testing"; `test/testing.test.ts`, "raises a THROW, a conflict and a failure as the engine would")
 
 ## A value that may already be taken
 

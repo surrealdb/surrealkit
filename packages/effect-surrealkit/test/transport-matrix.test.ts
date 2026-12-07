@@ -508,7 +508,7 @@ it('README transport table matches every committed golden', () => {
 	);
 	expect(files).toEqual(
 		expect.arrayContaining([
-			'4.0.1-embedded.json',
+			'4.0.2-embedded.json',
 			'3.3.4-ws.json',
 			'3.3.4-http.json',
 		]),

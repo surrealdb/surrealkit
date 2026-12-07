@@ -395,6 +395,176 @@ describe('run', () => {
 		expect(error).not.toBeInstanceOf(StatementRequestError);
 	});
 
+	it('reads a THROW an event raised: the reason alone, matched against the declared messages, with the events it passed through', async () => {
+		// As SurrealDB 4.0 reports it (test/conformance.test.ts, "a THROW
+		// inside an event"): Internal, the event named in front.
+		const inEvent = (message: string) =>
+			serverError(message, { kind: 'Internal' });
+		const one = await failure(
+			fake(() =>
+				Promise.reject(
+					inEvent(
+						'Error while processing event guard: An error occurred: Not the owner',
+					),
+				),
+			).client.run(guarded, { boundOwner: 'x' }),
+		);
+		expect(one).toBeInstanceOf(StatementThrown);
+		expect(one).toMatchObject({
+			statement: 'guarded',
+			reason: 'Not the owner',
+			message: 'Not the owner',
+			event: 'guard',
+			events: ['guard'],
+		});
+
+		// An event whose write fired another: the innermost reason is the
+		// one matched, and the first event is the statement's own.
+		const nested = new Error('query failed', {
+			cause: inEvent(
+				'Error while processing event accept: Error while processing event forward: Error while processing event guard: An error occurred: Not the owner',
+			),
+		});
+		expect(
+			await failure(
+				fake(() => Promise.reject(nested)).client.run(guarded, {
+					boundOwner: 'x',
+				}),
+			),
+		).toMatchObject({
+			_tag: 'StatementThrown',
+			reason: 'Not the owner',
+			event: 'accept',
+			events: ['accept', 'forward', 'guard'],
+		});
+
+		// A THROW of the statement itself carries no event.
+		const own = await failure(
+			fake(() =>
+				Promise.reject(
+					serverError('An error occurred: Not the owner', {
+						kind: 'Thrown',
+					}),
+				),
+			).client.run(guarded, { boundOwner: 'x' }),
+		);
+		expect('event' in own).toBe(false);
+		expect('events' in own).toBe(false);
+	});
+
+	it('maps an undeclared THROW an event raised to its own error, unwrapped, with the event', async () => {
+		const other = serverError(
+			'Error while processing event forward: Error while processing event guard: An error occurred: item_empty',
+			{ kind: 'Internal' },
+		);
+		const error = await failure(
+			fake(() => Promise.reject(other)).client.run(guarded, {
+				boundOwner: 'x',
+			}),
+		);
+		expect(error).toBeInstanceOf(StatementUnexpectedThrow);
+		expect(error).toMatchObject({
+			statement: 'guarded',
+			reason: 'item_empty',
+			event: 'forward',
+			events: ['forward', 'guard'],
+			cause: other,
+		});
+		// The display stays the statement and the fixed message.
+		expect(JSON.parse(JSON.stringify(error))).toStrictEqual({
+			_tag: 'StatementUnexpectedThrow',
+			statement: 'guarded',
+			message: '`guarded` threw a message it does not declare',
+		});
+	});
+
+	it('reads an event’s message from the left, so a reason keeps text of its own that looks like a prefix', async () => {
+		const classified = async (message: string, kind = 'Internal') =>
+			failure(
+				fake(() =>
+					Promise.reject(serverError(message, { kind })),
+				).client.run(guarded, { boundOwner: 'x' }),
+			);
+		// The reason contains the THROW prefix.
+		expect(
+			await classified(
+				'Error while processing event guard: An error occurred: seen: An error occurred: Not the owner',
+			),
+		).toMatchObject({
+			_tag: 'StatementUnexpectedThrow',
+			reason: 'seen: An error occurred: Not the owner',
+			events: ['guard'],
+		});
+		// The reason looks like another event's report.
+		expect(
+			await classified(
+				'Error while processing event guard: An error occurred: Error while processing event x: An error occurred: Not the owner',
+			),
+		).toMatchObject({
+			_tag: 'StatementUnexpectedThrow',
+			reason: 'Error while processing event x: An error occurred: Not the owner',
+			events: ['guard'],
+		});
+		// A name with a colon and no space after it is a name.
+		expect(
+			await classified(
+				'Error while processing event odd:name: An error occurred: Not the owner',
+			),
+		).toMatchObject({
+			_tag: 'StatementThrown',
+			reason: 'Not the owner',
+			event: 'odd:name',
+		});
+		// A statement's own THROW of such a text is not an event's.
+		const own = await classified(
+			'An error occurred: Error while processing event guard: An error occurred: Not the owner',
+			'Thrown',
+		);
+		expect(own).toMatchObject({
+			_tag: 'StatementUnexpectedThrow',
+			reason: 'Error while processing event guard: An error occurred: Not the owner',
+		});
+		expect('event' in own).toBe(false);
+	});
+
+	it('leaves an event failure that is not a THROW, and a message the server did not report, a request error', async () => {
+		for (const error of [
+			// A duplicate on a unique index, raised by a write of the event.
+			serverError(
+				"Error while processing event copy: Database index `uq_email` already contains 'k@x.io', with record `audit:1`",
+				{ kind: 'Internal' },
+			),
+			// A failed cast in the event's body.
+			serverError(
+				"Error while processing event raises: Could not cast into `int` using input `'x'`",
+				{ kind: 'Internal' },
+			),
+			// A value the failure quotes cannot make it a THROW, declared
+			// or not: only what follows the event's name is read.
+			serverError(
+				"Error while processing event copy: Database index `uq_email` already contains 'x: An error occurred: Not the owner",
+				{ kind: 'Internal' },
+			),
+			// Nor can an event name the engine writes unescaped.
+			serverError(
+				'Error while processing event odd: name: An error occurred: Not the owner',
+				{ kind: 'Internal' },
+			),
+			// The same text from something other than the server.
+			new Error(
+				'Error while processing event guard: An error occurred: Not the owner',
+			),
+		]) {
+			const classified = await failure(
+				fake(() => Promise.reject(error)).client.run(guarded, {
+					boundOwner: 'x',
+				}),
+			);
+			expect(classified).toBeInstanceOf(StatementRequestError);
+			expect(classified).toMatchObject({ cause: error });
+		}
+	});
+
 	it('says where a declared THROW comes from when its part records it', async () => {
 		const sited = sequence(
 			part({

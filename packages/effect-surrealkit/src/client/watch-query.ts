@@ -11,7 +11,6 @@ import type { Client, InputOf } from './client.js';
 import {
 	LiveQueryClosed,
 	type StatementError,
-	StatementRequestError,
 	StatementScopeError,
 	StatementUnsupported,
 	WatchQueryClosed,
@@ -20,7 +19,7 @@ import {
 	causedBy,
 	isAuthenticationFailure,
 	isClosedSession,
-	requestErrorText,
+	makeRequestError,
 } from './internal/classify.js';
 import type {
 	Signal,
@@ -199,12 +198,7 @@ const maintain = <A, E>(
 					if (verify !== undefined) {
 						const verified = yield* Effect.tryPromise({
 							try: verify,
-							catch: (cause) =>
-								new StatementRequestError({
-									statement: name,
-									message: requestErrorText(cause),
-									cause,
-								}),
+							catch: (cause) => makeRequestError(name, cause),
 						});
 						if (!verified)
 							return yield* Effect.fail(

@@ -3237,9 +3237,17 @@ DEFINE ACCESS acc ON DATABASE TYPE RECORD
 				path.contains("/schema/")
 					|| path.contains("embed_schema")
 					|| path.contains("embed_modules")
+					// Record ids whose parts are named: gated because 3.x refuses them, and
+					// every lane here is a 4.0 engine. `sync` has to split and re-apply
+					// `DEFINE FIELD id … TYPE [city: string, at: datetime]` like any other.
+					|| path.ends_with("schema-gated/32_named_ids.v4.0.surql")
 			})
 			.map(|(path, sql)| (path.clone(), sql.clone(), corpus_prior(path, &repo)))
 			.collect();
+		assert!(
+			corpus.iter().any(|(path, ..)| path.ends_with("32_named_ids.v4.0.surql")),
+			"the named-id module is part of this check"
+		);
 		corpus.push(("tricky".to_string(), TRICKY_SCHEMA.to_string(), String::new()));
 		corpus.push(("crlf".to_string(), TRICKY_SCHEMA.replace('\n', "\r\n"), String::new()));
 		for (path, sql, prior) in corpus {

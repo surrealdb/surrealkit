@@ -1,6 +1,6 @@
 //! A fresh database for a test: in memory by default, or a new namespace on the
 //! server at `SURREALKIT_TEST_URL`, so the same tests can run against released
-//! servers as well as the embedded engine. CI runs them on a SurrealDB 4.0.1 server,
+//! servers as well as the embedded engine. CI runs them on a SurrealDB 4.0.2 server,
 //! which differs from the embedded 4.0 engine in places only a server shows.
 
 use surrealdb::Surreal;

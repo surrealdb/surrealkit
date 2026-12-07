@@ -596,3 +596,41 @@ export const make = <
 	}
 	return statement;
 };
+
+/**
+ * `statement`, also declaring `messages`: `THROW` messages its own text does
+ * not raise but a run of it can meet, because an event of a table it writes
+ * throws them (or a function it calls does). A client then fails with a typed
+ * `StatementThrown` for each of them, where it would otherwise report a
+ * `StatementUnexpectedThrow`.
+ *
+ * Nothing checks the messages against the schema: an event is not part of the
+ * statement's text. A builder (`create`, `update`, …) declares no message,
+ * and `part` refuses one its text never throws, so this is how a write says
+ * what the events it fires can throw.
+ *
+ * @example
+ * ```ts
+ * const addReading = declareThrows(
+ *   create(ReadingTable).content(param('reading', ReadingCreate)).build(),
+ *   ['reading_refused'],
+ * );
+ * ```
+ */
+export const declareThrows = <
+	P extends Params,
+	R extends Codec,
+	Throws extends string,
+	Unique extends string,
+	const More extends string,
+>(
+	statement: Statement<P, R, Throws, Unique>,
+	messages: ReadonlyArray<More>,
+): Statement<P, R, Throws | More, Unique> => {
+	const declared = {
+		...statement,
+		throws: [...new Set<string>([...statement.throws, ...messages])],
+	} as unknown as Statement<P, R, Throws | More, Unique>;
+	protocol(declared);
+	return declared;
+};

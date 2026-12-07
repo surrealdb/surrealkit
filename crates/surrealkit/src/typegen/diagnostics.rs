@@ -36,6 +36,11 @@ pub mod codes {
 	pub const FIELD_REFERENCE_UNRECOGNIZED: &str = "field-reference-unrecognized";
 	/// `DEFINE FIELD id` carries clauses other than `TYPE`. Warning.
 	pub const FIELD_ID_CLAUSES_IGNORED: &str = "field-id-clauses-ignored";
+	/// The named parts an engine reports for a record id do not fit the kind of `id`. Error.
+	pub const FIELD_ID_COMPONENTS_MISMATCH: &str = "field-id-components-mismatch";
+	/// `DEFINE FIELD id` names the parts of the record id, and schema version 1 has no place
+	/// for the names. Warning.
+	pub const FIELD_ID_COMPONENTS_IGNORED: &str = "field-id-components-ignored";
 	/// `VALUE` reads its input and has a fallback; the conservative contract applies. Warning.
 	pub const FIELD_VALUE_INPUT_CONDITIONAL: &str = "field-value-input-conditional";
 	/// An optional function argument precedes a required one. Warning.

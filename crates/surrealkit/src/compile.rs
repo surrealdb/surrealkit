@@ -73,6 +73,10 @@ pub struct CompileOpts {
 	/// from the embedded engine's minor the document carries the error
 	/// `compile-engine-mismatch`, because it then describes the embedded engine's behaviour.
 	pub expected_engine: Option<String>,
+	/// `[definitions] strict_duplicates` / `--strict-duplicates`: promote cross-file
+	/// duplicates of `table`, `field`, `index`, `event`, `function`, and `analyzer`
+	/// to `Severity::Error`.
+	pub strict_duplicates: bool,
 }
 
 /// What one compile produced.
@@ -142,11 +146,23 @@ async fn engine(features: &[ExperimentalFeature]) -> Result<Surreal<Any>> {
 	Ok(db)
 }
 
-/// A `definition-duplicate` warning for every entity the files define more than once.
-fn duplicates(files: &[&SchemaFile]) -> Result<Vec<Diagnostic>> {
+fn is_strict_duplicate_kind(kind: &str) -> bool {
+	matches!(kind, "table" | "field" | "index" | "event" | "function" | "analyzer")
+}
+
+/// A `definition-duplicate` diagnostic for every entity the files define more than once.
+///
+/// When `strict_duplicates` is set, cross-file duplicates (spanning distinct file paths)
+/// of `table`, `field`, `index`, `event`, `function`, or `analyzer` become `Severity::Error`.
+/// Same-file duplicates and other kinds remain warnings.
+pub fn duplicate_diagnostics(
+	files: &[&SchemaFile],
+	strict_duplicates: bool,
+	allow_all_statements: bool,
+) -> Result<Vec<Diagnostic>> {
 	let mut seen: BTreeMap<(String, Option<String>, String), Vec<String>> = BTreeMap::new();
 	for file in files {
-		let catalog = build_catalog_snapshot(std::slice::from_ref(*file), false)?;
+		let catalog = build_catalog_snapshot(std::slice::from_ref(*file), allow_all_statements)?;
 		for entity in catalog.entities {
 			seen.entry((
 				entity.kind.as_str().to_string(),
@@ -165,8 +181,15 @@ fn duplicates(files: &[&SchemaFile]) -> Result<Vec<Diagnostic>> {
 				Some(scope) => format!("{kind} {name} ON {scope}"),
 				None => format!("{kind} {name}"),
 			};
+			let distinct_files = paths.iter().collect::<std::collections::BTreeSet<_>>().len();
+			let severity =
+				if strict_duplicates && is_strict_duplicate_kind(&kind) && distinct_files > 1 {
+					Severity::Error
+				} else {
+					Severity::Warning
+				};
 			let mut d = Diagnostic::new(
-				Severity::Warning,
+				severity,
 				codes::DEFINITION_DUPLICATE,
 				what,
 				format!(
@@ -187,6 +210,25 @@ fn duplicates(files: &[&SchemaFile]) -> Result<Vec<Diagnostic>> {
 			d
 		})
 		.collect())
+}
+
+/// Fail when any strict duplicate (`table`, `field`, `index`, `event`, `function`, or
+/// `analyzer` defined across distinct schema files) is present.
+pub fn reject_strict_duplicates(files: &[&SchemaFile], allow_all_statements: bool) -> Result<()> {
+	let errors: Vec<Diagnostic> = duplicate_diagnostics(files, true, allow_all_statements)?
+		.into_iter()
+		.filter(|d| d.severity == Severity::Error)
+		.collect();
+	if errors.is_empty() {
+		return Ok(());
+	}
+	let details: Vec<String> =
+		errors.into_iter().map(|d| format!("  - {}: {}", d.source, d.reason)).collect();
+	anyhow::bail!(
+		"refusing duplicate definitions across schema files ([definitions] strict_duplicates / \
+		 --strict-duplicates):\n{}",
+		details.join("\n")
+	);
 }
 
 /// The `DEFINE PARAM` statements of prepared SQL, in order.
@@ -321,7 +363,7 @@ pub async fn compile(modules: &[CompileModule], opts: &CompileOpts) -> Result<Co
 	let db = engine(&features).await?;
 
 	let files: Vec<&SchemaFile> = modules.iter().flat_map(|m| m.files.iter()).collect();
-	let mut diagnostics = duplicates(&files)?;
+	let mut diagnostics = duplicate_diagnostics(&files, opts.strict_duplicates, false)?;
 	let mut params = Vec::new();
 	for module in modules {
 		for file in &module.files {
@@ -702,6 +744,7 @@ mod corpus {
 				typegen_schema_version: crate::typegen::SchemaVersion::V1,
 				typegen_emitters: Vec::new(),
 				typegen_acknowledge: Default::default(),
+				strict_duplicates: false,
 			},
 		)
 		.await
@@ -1051,5 +1094,100 @@ mod corpus {
 		};
 		assert_eq!(semantic(&compiled), semantic(&live), "compile vs live {exact}");
 		assert_eq!(compiled.semantic_digest, live.semantic_digest);
+	}
+
+	#[tokio::test]
+	async fn strict_duplicates_promotes_only_cross_file_six_kinds() {
+		let file_a = SchemaFile {
+			path: "schema/a.surql".into(),
+			sql: "
+DEFINE TABLE reading SCHEMAFULL;
+DEFINE FIELD level ON reading TYPE int;
+DEFINE INDEX idx_level ON reading FIELDS level;
+DEFINE EVENT ev_reading ON reading WHEN $event = \"CREATE\" THEN {};
+DEFINE FUNCTION fn::check_reading($x: int) -> int { RETURN $x; };
+DEFINE ANALYZER reading_az TOKENIZERS blank;
+DEFINE PARAM $reading_limit VALUE 10;
+DEFINE TABLE same_file SCHEMAFULL;
+DEFINE TABLE OVERWRITE same_file SCHEMAFULL COMMENT 'redefined';
+"
+			.into(),
+			hash: "a".into(),
+		};
+		let file_b = SchemaFile {
+			path: "schema/b.surql".into(),
+			sql: "
+DEFINE TABLE reading SCHEMAFULL;
+DEFINE FIELD level ON reading TYPE int;
+DEFINE INDEX idx_level ON reading FIELDS level;
+DEFINE EVENT ev_reading ON reading WHEN $event = \"CREATE\" THEN {};
+DEFINE FUNCTION fn::check_reading($x: int) -> int { RETURN $x; };
+DEFINE ANALYZER reading_az TOKENIZERS blank;
+DEFINE PARAM $reading_limit VALUE 20;
+"
+			.into(),
+			hash: "b".into(),
+		};
+		let module = CompileModule {
+			name: "default".into(),
+			files: vec![file_a, file_b],
+		};
+
+		// Default (strict_duplicates = false): all duplicates are warnings.
+		let default_doc = compile(std::slice::from_ref(&module), &CompileOpts::default())
+			.await
+			.expect("default compile")
+			.document;
+		let dup_default: Vec<_> = default_doc
+			.diagnostics
+			.iter()
+			.filter(|d| d.code == codes::DEFINITION_DUPLICATE)
+			.collect();
+		assert_eq!(dup_default.len(), 8, "{dup_default:?}");
+		assert!(dup_default.iter().all(|d| d.severity == Severity::Warning), "{dup_default:?}");
+
+		// strict_duplicates = true: cross-file duplicates of the 6 kinds become errors;
+		// same-file (`same_file`) and `param` stay warnings.
+		let strict_opts = CompileOpts {
+			strict_duplicates: true,
+			..CompileOpts::default()
+		};
+		let strict_doc = compile(std::slice::from_ref(&module), &strict_opts)
+			.await
+			.expect("strict compile")
+			.document;
+		let dup_strict: Vec<_> = strict_doc
+			.diagnostics
+			.iter()
+			.filter(|d| d.code == codes::DEFINITION_DUPLICATE)
+			.collect();
+		let errors: Vec<_> = dup_strict.iter().filter(|d| d.severity == Severity::Error).collect();
+		let warnings: Vec<_> =
+			dup_strict.iter().filter(|d| d.severity == Severity::Warning).collect();
+		assert_eq!(errors.len(), 6, "{dup_strict:?}");
+		assert_eq!(warnings.len(), 2, "{dup_strict:?}");
+		assert!(warnings.iter().any(|d| d.source == "table same_file"), "{warnings:?}");
+		assert!(warnings.iter().any(|d| d.source == "param $reading_limit"), "{warnings:?}");
+
+		// run_compile fails on the strict errors by default.
+		let tmp = tempfile::TempDir::new().expect("tempdir");
+		let folder = tmp.path().join("database");
+		std::fs::create_dir_all(folder.join("schema")).expect("schema dir");
+		std::fs::write(folder.join("schema/a.surql"), &module.files[0].sql).expect("write a");
+		std::fs::write(folder.join("schema/b.surql"), &module.files[1].sql).expect("write b");
+		let err = run_compile(
+			&crate::project::ProjectConfig::default(),
+			&folder.to_string_lossy(),
+			&[crate::module::Module::default_module()],
+			&strict_opts,
+			&crate::typegen::TypegenOpts {
+				strict: true,
+				..crate::typegen::TypegenOpts::default()
+			},
+		)
+		.await
+		.unwrap_err()
+		.to_string();
+		assert!(err.contains("definition-duplicate"), "{err}");
 	}
 }

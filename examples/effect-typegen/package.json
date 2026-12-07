@@ -11,7 +11,7 @@
 	"dependencies": {
 		"effect": "^4.1.7",
 		"effect-surrealkit": "file:../../packages/effect-surrealkit",
-		"surrealdb": "github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.5"
+		"surrealdb": "github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.6"
 	},
 	"devDependencies": {
 		"typescript": "^5.9.2"

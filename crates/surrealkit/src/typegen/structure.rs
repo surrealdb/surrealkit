@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
-use super::build_v2::{RawField, RawFunction, RawIndex, RawSchema, RawTable};
+use super::build_v2::{RawField, RawFunction, RawIndex, RawKeyComponent, RawSchema, RawTable};
 use super::define::parse_field;
 use super::diagnostics::{Diagnostic, Severity, codes};
 use super::document::{
@@ -85,13 +85,16 @@ impl Adapter {
 /// The keys only 4.0 returns, as `(what, key)` on an object [`Reader::object`] reads. Three are
 /// engine bookkeeping that is not schema: the database's `compatibility` level, a bucket's
 /// `presign_nonce` (random for every definition) and a table's `migrations`, with its
-/// `generation` counter. `extensions` and `types` are definitions, read below.
+/// `generation` counter. `extensions` and `types` are definitions, read below, and so are a
+/// field's `components`: the named parts of a record id, which only an `id` field whose
+/// `TYPE` names them has ([`read_key_components`]).
 const KEYS_40: &[(&str, &str)] = &[
 	("db", "compatibility"),
 	("db", "extensions"),
 	("db", "types"),
 	("bucket", "presign_nonce"),
 	("tableInfo", "migrations"),
+	("field", "components"),
 ];
 
 /// What one introspection read: `INFO FOR DB STRUCTURE`, and per table `INFO FOR TABLE
@@ -708,6 +711,7 @@ fn read_table_info(
 		let default = r
 			.string(f, "default", "field", t)
 			.map(|expr| (expr, r.flag(f, "default_always", "field", t)));
+		let key_components = read_key_components(r, f, t);
 		fields.push(RawField {
 			define: plain.and_then(|p| p.get("fields")?.get(&name)?.as_str().map(str::to_string)),
 			kind: r.string(f, "kind", "field", t),
@@ -721,6 +725,7 @@ fn read_table_info(
 			reference,
 			permissions,
 			comment: r.string(f, "comment", "field", t),
+			key_components,
 			name,
 		});
 	}
@@ -758,6 +763,55 @@ fn read_table_info(
 		});
 	}
 	(normalize_fields(r, table, fields, plain), indexes, events)
+}
+
+/// The named parts of a record id: the `components` SurrealDB 4.0 lists on an `id` field whose
+/// `TYPE` names them, `[{ name, position, kind }, …]`, one for each item of the key's tuple
+/// and in its order. The kind beside it is written without the names (`[string, datetime]`),
+/// so this list is where STRUCTURE says them.
+///
+/// `None` when the field has no `components`. A list this reader does not understand (an
+/// empty one, an entry without a name, or positions that are not `0, 1, 2, …` in order) is
+/// reported as an error and read as far as it can be, so the builder then refuses names that
+/// do not fit the kind instead of trusting them.
+fn read_key_components(
+	r: &mut Reader,
+	field: &Map<String, Value>,
+	table: Option<&str>,
+) -> Option<Vec<RawKeyComponent>> {
+	let listed = field.get("components")?;
+	if listed.is_null() {
+		return None;
+	}
+	let entries = r.array(field, "components", "field", table);
+	if entries.is_empty() && listed.is_array() {
+		r.shape("field.components", listed, "at least one component", table);
+	}
+	let mut components = Vec::new();
+	for (index, entry) in entries.iter().enumerate() {
+		let what = "field.components[]";
+		let Some(entry) = r.object(entry, what, &["name", "position", "kind"], &[], table) else {
+			continue;
+		};
+		let position = r.integer(entry, "position", what, table);
+		if position != Some(index as u64) {
+			r.shape(
+				&format!("{what}.position"),
+				entry.get("position").unwrap_or(&Value::Null),
+				&format!("{index}, its place in the list"),
+				table,
+			);
+		}
+		let Some(name) = r.string(entry, "name", what, table) else {
+			r.shape(&format!("{what}.name"), &Value::Null, "the name of the part", table);
+			continue;
+		};
+		components.push(RawKeyComponent {
+			name,
+			kind: r.string(entry, "kind", what, table),
+		});
+	}
+	Some(components)
 }
 
 fn normalize_fields(
@@ -1387,5 +1441,105 @@ mod tests {
 			unknown,
 			vec!["db.compatibility", "db.extensions", "db.types", "bucket.presign_nonce"]
 		);
+	}
+
+	/// One table `reading` whose `id` field is `id`, as `INFO … STRUCTURE` returns it.
+	fn id_fields(adapter: Adapter, id: Value) -> (Vec<RawField>, Vec<Diagnostic>) {
+		let db = serde_json::json!({
+			"tables": [{
+				"name": "reading", "drop": false, "schemafull": true, "kind": { "kind": "NORMAL" },
+				"permissions": { "select": true, "create": true, "update": true, "delete": true },
+			}],
+		});
+		let table = serde_json::json!({ "fields": [id] });
+		let tables = [("reading".to_string(), table)];
+		let raw = read(
+			adapter,
+			&StructureInput {
+				db: &db,
+				tables: &tables,
+				db_info: None,
+				tables_info: &[],
+			},
+		);
+		let fields = raw.tables.into_iter().next().expect("the table").fields;
+		(fields, raw.diagnostics)
+	}
+
+	/// What 4.0.0 returns for an `id` field whose `TYPE` names the parts of the key
+	/// (`TYPE [city: string, at: datetime]`): the kind without the names, and `components`.
+	#[test]
+	fn a_named_record_id_is_read_from_components_on_4_0_and_is_an_error_on_3_3() {
+		let id = serde_json::json!({
+			"components": [
+				{ "kind": "string", "name": "city", "position": 0 },
+				{ "kind": "datetime", "name": "at", "position": 1 },
+			],
+			"kind": "[string, datetime]",
+			"name": "id",
+			"permissions": { "create": true, "select": true, "update": true },
+			"readonly": false,
+			"table": "reading",
+		});
+		let (fields, diagnostics) = id_fields(Adapter::Structure40, id.clone());
+		assert!(diagnostics.is_empty(), "{diagnostics:?}");
+		assert_eq!(fields.len(), 1);
+		assert_eq!(fields[0].kind.as_deref(), Some("[string, datetime]"));
+		let component = |name: &str, kind: &str| RawKeyComponent {
+			name: name.into(),
+			kind: Some(kind.into()),
+		};
+		assert_eq!(
+			fields[0].key_components,
+			Some(vec![component("city", "string"), component("at", "datetime")])
+		);
+
+		// 3.3 has no such key: the adapter says so instead of dropping it.
+		let (_, on_33) = id_fields(Adapter::Structure33, id);
+		let unknown: Vec<&str> = on_33
+			.iter()
+			.filter(|d| d.code == codes::STRUCTURE_UNKNOWN_KEY)
+			.map(|d| d.source.as_str())
+			.collect();
+		assert_eq!(unknown, vec!["field.components"]);
+
+		// A field without the key has no components.
+		let (fields, diagnostics) = id_fields(
+			Adapter::Structure40,
+			serde_json::json!({ "kind": "[string, datetime]", "name": "id" }),
+		);
+		assert!(diagnostics.is_empty(), "{diagnostics:?}");
+		assert_eq!(fields[0].key_components, None);
+	}
+
+	/// A `components` list in another shape is an error, never a guess at the names.
+	#[test]
+	fn components_in_another_shape_are_errors() {
+		for (components, sources) in [
+			(serde_json::json!("city"), vec!["field.components: \"city\""]),
+			(serde_json::json!([]), vec!["field.components: []"]),
+			(serde_json::json!(["city"]), vec!["field.components[]: \"city\""]),
+			(
+				serde_json::json!([{ "kind": "string", "name": "city", "position": 1 }]),
+				vec!["field.components[].position: 1"],
+			),
+			(
+				serde_json::json!([{ "kind": "string", "position": 0 }]),
+				vec!["field.components[].name: null"],
+			),
+			(
+				serde_json::json!([{ "name": "city", "position": 0, "order": "asc" }]),
+				vec!["field.components[].order"],
+			),
+		] {
+			let (_, diagnostics) = id_fields(
+				Adapter::Structure40,
+				serde_json::json!({ "components": components, "kind": "[string]", "name": "id" }),
+			);
+			let found: Vec<&str> = diagnostics.iter().map(|d| d.source.as_str()).collect();
+			assert_eq!(found, sources, "{components}");
+			assert!(diagnostics.iter().all(|d| d.code == codes::STRUCTURE_UNKNOWN_KEY));
+			assert!(diagnostics.iter().all(|d| d.severity == Severity::Error));
+		}
 	}
 }

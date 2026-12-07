@@ -8,8 +8,8 @@ filesystem source set described below. Upgrading and running `surrealkit sync`
 on an existing project re-applies nothing and prunes nothing.
 
 Seven things do need attention, 1.0.0-beta.6 adds five more (8 to 12), and
-1.0.0-beta.7 two more (13 and 14), 1.0.0-beta.8 five more (15 to 19), and
-1.0.0-rc.1 three more (20 to 22). 1.0.0-rc.1 needs SurrealDB 4.0 (20); stay on
+1.0.0-beta.7 two more (13 and 14), 1.0.0-beta.8 five more (15 to 19),
+1.0.0-rc.1 three more (20 to 22), and 1.0.0-rc.7 two more (23 and 24). 1.0.0-rc.1 needs SurrealDB 4.0 (20); stay on
 1.0.0-beta.8 while your servers run 3.x.
 Upgrading from 0.7.0 or any 1.0 beta carries existing state forward; CI checks
 that against every published release, written on SurrealDB 3.3 and carried on
@@ -596,6 +596,37 @@ level. Two new commands, also MCP tools (`compat_status`, `compat_raise`):
   for each field whose records do not fit, names the schema file to change and
   the `MIGRATE EXISTING ROWS` clause to add. Raise the level only once every
   node runs 4.0.
+
+### 23. Strict cross-file duplicate definitions (`1.0.0-rc.7`)
+
+Nothing changes by default: duplicate definitions keep emitting the
+`definition-duplicate` warning as before.
+
+Projects that want cross-file redefinitions refused can opt in via
+`surrealkit.toml` or CLI:
+
+```toml
+[definitions]
+strict_duplicates = true
+```
+
+Or pass `--strict-duplicates` to `surrealkit compile`, `surrealkit sync`, or
+`surrealkit typegen`. When enabled, any `table`, `field`, `index`, `event`,
+`function`, or `analyzer` defined across distinct schema files becomes an error
+(`sync` and `typegen` refuse before connecting to a database; `compile` emits
+`severity: "error"` under `definition-duplicate`). Same-file duplicates and
+other kinds stay warnings.
+
+### 24. `StatementRequestError.delivery` and `surrealdb` `^3.0.0-alpha.6` (`1.0.0-rc.7`)
+
+`effect-surrealkit`'s `surrealdb` peer floor is now `^3.0.0-alpha.6`. When a
+request fails and is classified into `StatementRequestError`, `error.delivery`
+carries the SDK's `Delivery` classification (`'never-sent'`,
+`'outcome-unknown'`, or `'answered'`) via `isSurrealError(cause) ?
+deliveryOf(cause) : undefined`. Because `isSurrealError` checks `instanceof`,
+`delivery` is absent (`undefined`) when `cause` is a non-SDK error or comes
+from a second installed copy of `surrealdb` (unlike the shape-based
+`serverKind`).
 
 ## Opting into multiple schema modules
 

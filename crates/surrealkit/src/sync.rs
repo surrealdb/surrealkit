@@ -72,6 +72,9 @@ pub struct SyncOpts {
 	pub typegen_emitters: Vec<crate::typegen::Emitter>,
 	/// `[typegen] acknowledge`: diagnostic codes whose errors do not fail a strict typegen.
 	pub typegen_acknowledge: std::collections::BTreeMap<String, String>,
+	/// `[definitions] strict_duplicates` / `--strict-duplicates`: fail when table,
+	/// field, index, event, function, or analyzer definitions span multiple files.
+	pub strict_duplicates: bool,
 }
 
 /// A schema file embedded into the binary at compile time (via [`embed_schema!`](crate::embed_schema))
@@ -196,6 +199,7 @@ pub struct Sync<'a> {
 	allow_all_statements: bool,
 	dry_run: bool,
 	vars: TemplateVars,
+	strict_duplicates: bool,
 }
 
 impl<'a> Sync<'a> {
@@ -212,6 +216,7 @@ impl<'a> Sync<'a> {
 			allow_all_statements: false,
 			dry_run: false,
 			vars: TemplateVars::default(),
+			strict_duplicates: false,
 		}
 	}
 
@@ -277,6 +282,13 @@ impl<'a> Sync<'a> {
 		self
 	}
 
+	/// Fail when `table`, `field`, `index`, `event`, `function`, or `analyzer`
+	/// definitions span multiple schema files (default: `false`).
+	pub fn strict_duplicates(mut self, strict: bool) -> Self {
+		self.strict_duplicates = strict;
+		self
+	}
+
 	/// Apply the schema to `db`. Idempotent: re-running with unchanged content is a
 	/// no-op.
 	pub async fn run(self, db: &Surreal<Any>) -> Result<()> {
@@ -301,6 +313,7 @@ impl<'a> Sync<'a> {
 			typegen_schema_version: crate::typegen::SchemaVersion::V1,
 			typegen_emitters: Vec::new(),
 			typegen_acknowledge: Default::default(),
+			strict_duplicates: self.strict_duplicates,
 		};
 		sync_embedded(db, self.files, &opts).await
 	}
@@ -372,6 +385,10 @@ async fn run_sync_with_files(
 				.with_context(|| format!("applying template variables in {source}")),
 		}
 	};
+	if opts.strict_duplicates {
+		let file_refs: Vec<&SchemaFile> = files.iter().collect();
+		crate::compile::reject_strict_duplicates(&file_refs, opts.allow_all_statements)?;
+	}
 	let desired_catalog = build_catalog_snapshot(files, opts.allow_all_statements)?;
 	let tracked = migrate_legacy_sync_keys(db, layout, files, opts.dry_run).await?;
 	let mut managed = load_managed_entities(db, layout.module(), Some(layout.folder())).await?;
@@ -1271,5 +1288,38 @@ mod tests {
 		fs::remove_file(&ts_file).unwrap();
 		project.sync(&db).await.expect("idle sync");
 		assert!(ts_file.exists());
+	}
+
+	#[tokio::test]
+	async fn strict_duplicates_rejects_cross_file_before_applying_in_sync() {
+		let db = mem().await;
+		let mut project = Project::new("DEFINE TABLE sample SCHEMAFULL;\n");
+		let second = project.layout.schema_dir().join("second.surql");
+		fs::write(&second, "DEFINE TABLE sample SCHEMAFULL;\n").expect("second file");
+		project.opts.strict_duplicates = true;
+
+		let err = project.sync(&db).await.expect_err("cross-file duplicate must fail");
+		let msg = format!("{err:#}");
+		assert!(msg.contains("table sample"), "{msg}");
+
+		// No user entity applied before failing.
+		let mut response = db.query("INFO FOR DB;").await.expect("db info");
+		let info: Option<serde_json::Value> = response.take(0).expect("take");
+		let tables = info.as_ref().and_then(|v| v.get("tables")).and_then(|v| v.as_object());
+		assert!(
+			tables.and_then(|m| m.get("sample")).is_none(),
+			"sync must fail before applying: {tables:?}"
+		);
+
+		// Same-file duplicate alone stays allowed even with strict_duplicates.
+		fs::remove_file(&second).expect("remove second");
+		project.write("DEFINE TABLE sample SCHEMAFULL;\nDEFINE TABLE sample SCHEMAFULL;\n");
+		project.sync(&db).await.expect("same-file duplicate remains warning-only");
+
+		// Cross-file duplicate succeeds when strict_duplicates is false.
+		fs::write(&second, "DEFINE TABLE sample SCHEMAFULL;\n").expect("second file");
+		project.write("DEFINE TABLE sample SCHEMAFULL;\n");
+		project.opts.strict_duplicates = false;
+		project.sync(&db).await.expect("default sync allows duplicate definitions");
 	}
 }

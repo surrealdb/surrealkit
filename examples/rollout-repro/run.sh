@@ -42,7 +42,7 @@ run_image() {
     if [ "$label" = before ]; then
         export SURREALDB_IMAGE="${BEFORE_SURREALDB_IMAGE:-surrealdb/surrealdb:v3.2.4}"
     else
-        export SURREALDB_IMAGE="${AFTER_SURREALDB_IMAGE:-surrealdb/surrealdb:v4.0.1}"
+        export SURREALDB_IMAGE="${AFTER_SURREALDB_IMAGE:-surrealdb/surrealdb:v4.0.2}"
     fi
     printf '\n=== building the %s image (%s) ===\n' "$label" "$source"
     compose "$source" build kit-root >/dev/null || die "build failed for $label"

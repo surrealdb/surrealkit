@@ -24,7 +24,7 @@ use super::types::{FieldType, SchemaTypes};
 /// The embedded engine's minor, and the version its `introspection/` snapshot was captured
 /// from. A `surrealdb` bump that changes either needs a new capture.
 pub(crate) const EMBEDDED_MINOR: &str = "4.0";
-pub(crate) const EMBEDDED_VERSION: &str = "4.0.0";
+pub(crate) const EMBEDDED_VERSION: &str = "4.0.2";
 
 pub(crate) fn corpus_dir() -> PathBuf {
 	Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/typegen_corpus")
@@ -228,6 +228,12 @@ fn the_corpus_parses_with_no_unknown_kinds_on_3_2_4() {
 fn the_corpus_parses_with_no_unknown_kinds_on_4_0_0() {
 	let (doc, diagnostics) = from_snapshot("4.0.0");
 	assert_strict_clean("4.0.0", &doc, &diagnostics);
+}
+
+#[test]
+fn the_corpus_parses_with_no_unknown_kinds_on_4_0_2() {
+	let (doc, diagnostics) = from_snapshot("4.0.2");
+	assert_strict_clean("4.0.2", &doc, &diagnostics);
 }
 
 #[test]

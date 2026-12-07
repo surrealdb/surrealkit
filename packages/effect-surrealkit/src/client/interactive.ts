@@ -29,7 +29,7 @@ import {
 	type BulkWriteError,
 	StatementConflict,
 	type StatementError,
-	StatementRequestError,
+	type StatementRequestError,
 	StatementScopeError,
 	StatementUnsupported,
 	TransactionOutcomeUnknown,
@@ -39,7 +39,7 @@ import {
 	firstFailure,
 	isDefiniteRejection,
 	isUnsupported,
-	requestErrorText,
+	makeRequestError,
 } from './internal/classify.js';
 import { countOf, decode } from './internal/decode.js';
 import { checkValues, encode } from './internal/encode.js';
@@ -131,11 +131,7 @@ const unsupported = (cause?: unknown): StatementUnsupported =>
 	});
 
 const requestError = (cause: unknown): StatementRequestError =>
-	new StatementRequestError({
-		statement: name,
-		message: requestErrorText(cause),
-		cause,
-	});
+	makeRequestError(name, cause);
 
 const commitUnknown = (cause: unknown): TransactionOutcomeUnknown =>
 	new TransactionOutcomeUnknown({

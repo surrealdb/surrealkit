@@ -89,6 +89,22 @@
 		},
 		"tables": {}
 	},
+	"drawn_from": {
+		"events": {},
+		"fields": {
+			"id": "DEFINE FIELD id ON drawn_from TYPE [uuid, uuid] PERMISSIONS FULL",
+			"in": "DEFINE FIELD in ON drawn_from TYPE record<reading> PERMISSIONS FULL",
+			"out": "DEFINE FIELD out ON drawn_from TYPE record<sample> PERMISSIONS FULL"
+		},
+		"indexes": {},
+		"lives": {},
+		"migrations": {
+			"generation": 1,
+			"guaranteed": [],
+			"migrations": []
+		},
+		"tables": {}
+	},
 	"follows": {
 		"events": {},
 		"fields": {
@@ -417,6 +433,36 @@
 			"in": "DEFINE FIELD in ON rates TYPE record<person> PERMISSIONS FULL",
 			"out": "DEFINE FIELD out ON rates TYPE record<doc> PERMISSIONS FULL",
 			"weight": "DEFINE FIELD weight ON rates TYPE none | float INLINE PERMISSIONS FULL"
+		},
+		"indexes": {},
+		"lives": {},
+		"migrations": {
+			"generation": 2,
+			"guaranteed": [],
+			"migrations": []
+		},
+		"tables": {}
+	},
+	"reading": {
+		"events": {},
+		"fields": {
+			"celsius": "DEFINE FIELD celsius ON reading TYPE float PERMISSIONS FULL",
+			"id": "DEFINE FIELD id ON reading TYPE [city: string, at: datetime] PERMISSIONS FULL"
+		},
+		"indexes": {},
+		"lives": {},
+		"migrations": {
+			"generation": 2,
+			"guaranteed": [],
+			"migrations": []
+		},
+		"tables": {}
+	},
+	"sample": {
+		"events": {},
+		"fields": {
+			"id": "DEFINE FIELD id ON sample TYPE [device: uuid, channel: int, at: datetime] PERMISSIONS FULL",
+			"level": "DEFINE FIELD level ON sample TYPE none | float PERMISSIONS FULL"
 		},
 		"indexes": {},
 		"lives": {},

@@ -332,6 +332,52 @@
 		},
 		"tables": []
 	},
+	"drawn_from": {
+		"events": [],
+		"fields": [
+			{
+				"kind": "[uuid, uuid]",
+				"name": "id",
+				"permissions": {
+					"create": true,
+					"select": true,
+					"update": true
+				},
+				"readonly": false,
+				"table": "drawn_from"
+			},
+			{
+				"kind": "record<reading>",
+				"name": "in",
+				"permissions": {
+					"create": true,
+					"select": true,
+					"update": true
+				},
+				"readonly": false,
+				"table": "drawn_from"
+			},
+			{
+				"kind": "record<sample>",
+				"name": "out",
+				"permissions": {
+					"create": true,
+					"select": true,
+					"update": true
+				},
+				"readonly": false,
+				"table": "drawn_from"
+			}
+		],
+		"indexes": [],
+		"lives": [],
+		"migrations": {
+			"generation": 1,
+			"guaranteed": [],
+			"migrations": []
+		},
+		"tables": []
+	},
 	"follows": {
 		"events": [],
 		"fields": [
@@ -2097,6 +2143,105 @@
 				},
 				"readonly": false,
 				"table": "rates"
+			}
+		],
+		"indexes": [],
+		"lives": [],
+		"migrations": {
+			"generation": 2,
+			"guaranteed": [],
+			"migrations": []
+		},
+		"tables": []
+	},
+	"reading": {
+		"events": [],
+		"fields": [
+			{
+				"kind": "float",
+				"name": "celsius",
+				"permissions": {
+					"create": true,
+					"select": true,
+					"update": true
+				},
+				"readonly": false,
+				"table": "reading"
+			},
+			{
+				"components": [
+					{
+						"kind": "string",
+						"name": "city",
+						"position": 0
+					},
+					{
+						"kind": "datetime",
+						"name": "at",
+						"position": 1
+					}
+				],
+				"kind": "[string, datetime]",
+				"name": "id",
+				"permissions": {
+					"create": true,
+					"select": true,
+					"update": true
+				},
+				"readonly": false,
+				"table": "reading"
+			}
+		],
+		"indexes": [],
+		"lives": [],
+		"migrations": {
+			"generation": 2,
+			"guaranteed": [],
+			"migrations": []
+		},
+		"tables": []
+	},
+	"sample": {
+		"events": [],
+		"fields": [
+			{
+				"components": [
+					{
+						"kind": "uuid",
+						"name": "device",
+						"position": 0
+					},
+					{
+						"kind": "int",
+						"name": "channel",
+						"position": 1
+					},
+					{
+						"kind": "datetime",
+						"name": "at",
+						"position": 2
+					}
+				],
+				"kind": "[uuid, int, datetime]",
+				"name": "id",
+				"permissions": {
+					"create": true,
+					"select": true,
+					"update": true
+				},
+				"readonly": false,
+				"table": "sample"
+			},
+			{
+				"kind": "none | float",
+				"name": "level",
+				"permissions": {
+					"create": true,
+					"select": true,
+					"update": true
+				},
+				"readonly": false,
+				"table": "sample"
 			}
 		],
 		"indexes": [],

@@ -299,6 +299,16 @@ export const Table = Schema.Struct({
 	),
 	permissions: TablePermissions,
 	idKey: Schema.optionalKey(KindSchema),
+	/**
+	 * The names of the parts of the record id, in position order, when
+	 * `DEFINE FIELD id` names them (`TYPE [city: string, at: datetime]`,
+	 * SurrealDB 4.0): `idKey` is then a tuple with one item for each name.
+	 */
+	idKeyNames: Schema.optionalKey(
+		Schema.Array(
+			Schema.String.check(Schema.isPattern(/^[A-Za-z_][A-Za-z0-9_]*$/)),
+		).check(Schema.isMinLength(1)),
+	),
 	comment: Schema.optionalKey(Schema.String),
 	fields: Schema.Array(Field),
 	indexes: Schema.Array(Index),
@@ -524,6 +534,64 @@ export const SchemaDocument = Schema.Struct({
 });
 export type SchemaDocument = typeof SchemaDocument.Type;
 
+/** One named part of a record id: its name, its position and its kind. */
+export interface KeyPart {
+	readonly name: string;
+	readonly position: number;
+	readonly kind: Kind;
+}
+
+/** The field names every record has, which no part of a record id may take. */
+const RESERVED_PART_NAMES: ReadonlyArray<string> = ['id', 'in', 'out'];
+
+/**
+ * Why the named parts of a table's record id (`idKeyNames`) do not fit the
+ * rest of the table, or `undefined`. SurrealDB 4.0 names the parts of a
+ * tuple key only: each name once, none of them `id`, `in` or `out`, none a
+ * stored field's, and never on a relation table or a view.
+ */
+export const keyPartsProblem = (table: Table): string | undefined => {
+	const names = table.idKeyNames;
+	if (names === undefined) return undefined;
+	const key = table.idKey;
+	if (key === undefined || key.kind !== 'tuple')
+		return 'names the parts of a record id whose kind (idKey) is not a tuple';
+	if (key.items.length !== names.length)
+		return `names ${names.length} part(s) of a record id that has ${key.items.length}`;
+	const repeated = names.find((name, index) => names.indexOf(name) < index);
+	if (repeated !== undefined) return `names the part \`${repeated}\` twice`;
+	const reserved = names.find((name) => RESERVED_PART_NAMES.includes(name));
+	if (reserved !== undefined)
+		return `names a part \`${reserved}\`, which every record already has`;
+	const stored = names.find((name) =>
+		table.fields.some((field) => field.path[0] === name),
+	);
+	if (stored !== undefined)
+		return `names the part \`${stored}\`, which is also a stored field`;
+	if (table.type.kind === 'relation')
+		return 'names the parts of the record id of a relation table';
+	if (table.view !== undefined)
+		return 'names the parts of the record id of a view';
+	return undefined;
+};
+
+/**
+ * The named parts of a table's record id, in position order: each is a
+ * derived, read-only field of the table's rows whose kind is the key's item
+ * at that position. `undefined` when the id names no part.
+ */
+export const keyParts = (table: Table): ReadonlyArray<KeyPart> | undefined => {
+	const names = table.idKeyNames;
+	const key = table.idKey;
+	if (names === undefined || key === undefined || key.kind !== 'tuple')
+		return undefined;
+	return names.map((name, position) => ({
+		name,
+		position,
+		kind: key.items[position] as Kind,
+	}));
+};
+
 /**
  * The SurrealQL text of a kind, printed from the document's structure:
  * `string`, `record<person | team>`, `option<int>`, `array<string, 3>`, …
@@ -647,6 +715,10 @@ const rejectsNone = (table: Table, field: Field): boolean => {
  * each function the kind texts of its arguments, in order (`option<K>`
  * for an optional one). An id key has no optional flag. A field or key
  * the document gives no kind has none.
+ *
+ * The named parts of a record id (`idKeyNames`) are fields too: each has
+ * the kind of its position in the key, and the engine refuses NONE
+ * assigned to it, as it refuses any value that is not the id's.
  */
 export const declaredNames = (document: SchemaDocument): DeclaredNames => ({
 	tables: [...new Set(document.tables.map((table) => table.name))].sort(),
@@ -660,22 +732,35 @@ export const declaredNames = (document: SchemaDocument): DeclaredNames => ({
 				.map((table) => [
 					table.name,
 					{
-						fields: Object.fromEntries(
-							table.fields.map((field) => [
-								field.path.join('.'),
-								{
-									...(field.kind !== undefined && {
-										kind: optionalKindText(
-											field.kind,
-											field.optional,
-										),
-									}),
-									...(rejectsNone(table, field) && {
-										rejectsNone: true as const,
-									}),
-								},
-							]),
-						),
+						fields: Object.fromEntries([
+							...(keyParts(table) ?? []).map(
+								(part) =>
+									[
+										part.name,
+										{
+											kind: kindText(part.kind),
+											rejectsNone: true as const,
+										},
+									] as const,
+							),
+							...table.fields.map(
+								(field) =>
+									[
+										field.path.join('.'),
+										{
+											...(field.kind !== undefined && {
+												kind: optionalKindText(
+													field.kind,
+													field.optional,
+												),
+											}),
+											...(rejectsNone(table, field) && {
+												rejectsNone: true as const,
+											}),
+										},
+									] as const,
+							),
+						]),
 						// A view's fields come from its SELECT, not from
 						// declarations, so it accepts any name, SCHEMAFULL or not.
 						acceptsUndeclared:
@@ -710,7 +795,8 @@ const formatter = SchemaIssue.makeFormatterDefault();
 
 /**
  * Decodes an unknown value (parsed JSON) as a schema document v2, rejecting
- * unknown properties anywhere in the tree.
+ * unknown properties anywhere in the tree, and a table whose named id parts
+ * (`idKeyNames`) do not fit its id kind or its fields.
  */
 export const decodeDocument = (
 	input: unknown,
@@ -725,4 +811,19 @@ export const decodeDocument = (
 					message: `not a valid schema document v2:\n${formatter(error.issue)}`,
 				}),
 		),
+		Effect.flatMap((document) => {
+			const problems = document.tables.flatMap((table) => {
+				const problem = keyPartsProblem(table);
+				return problem === undefined
+					? []
+					: [`table \`${table.name}\` ${problem}`];
+			});
+			return problems.length === 0
+				? Effect.succeed(document)
+				: Effect.fail(
+						new DocumentError({
+							message: `not a valid schema document v2:\n${problems.join('\n')}`,
+						}),
+					);
+		}),
 	);

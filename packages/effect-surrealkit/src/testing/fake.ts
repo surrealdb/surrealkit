@@ -46,7 +46,11 @@ export type Reply =
 			/** The last result, as the SDK would return it (NONE is `undefined`). */
 			readonly value: unknown;
 	  }
-	| { readonly [ReplyTypeId]: 'throw'; readonly message: string }
+	| {
+			readonly [ReplyTypeId]: 'throw';
+			readonly message: string;
+			readonly events?: ReadonlyArray<string>;
+	  }
 	| { readonly [ReplyTypeId]: 'conflict' }
 	| { readonly [ReplyTypeId]: 'duplicate'; readonly index: string }
 	| { readonly [ReplyTypeId]: 'exists' }
@@ -63,10 +67,21 @@ export const result = (value: unknown): Reply => ({
 	value,
 });
 
-/** The statement raises `THROW message`, as the engine reports it. */
-export const thrown = (message: string): Reply => ({
+/**
+ * The statement raises `THROW message`, as the engine reports it. With
+ * `events`, the message is thrown inside an event that a write of the
+ * statement fired, as SurrealDB 4.0 reports that: an `Internal` error that
+ * names each event the failure passed through, outermost first, in front of
+ * the message.
+ */
+export const thrown = (
+	message: string,
+	options: { readonly events?: ReadonlyArray<string> } = {},
+): Reply => ({
 	[ReplyTypeId]: 'throw',
 	message,
+	...(options.events !== undefined &&
+		options.events.length > 0 && { events: options.events }),
 });
 
 /** The request conflicts with another transaction. */
@@ -163,10 +178,23 @@ const server = (message: string) => ({
 const rejection = (reply: Reply): Error | undefined => {
 	switch (reply[ReplyTypeId]) {
 		case 'throw':
-			return new SurrealThrownError({
-				...server(`An error occurred: ${reply.message}`),
-				details: undefined,
-			});
+			return reply.events === undefined
+				? new SurrealThrownError({
+						...server(`An error occurred: ${reply.message}`),
+						details: undefined,
+					})
+				: new SurrealServerInternalError({
+						...server(
+							`${reply.events
+								.map(
+									(event) =>
+										`Error while processing event ${event}: `,
+								)
+								.join('')}An error occurred: ${reply.message}`,
+						),
+						kind: 'Internal',
+						details: undefined,
+					});
 		case 'conflict':
 			return new SurrealQueryError({
 				...server(

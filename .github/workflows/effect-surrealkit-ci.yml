@@ -238,11 +238,11 @@ jobs:
             fail-fast: false
             matrix:
                 # `surrealkit test --exec` needs SurrealDB 4.0 from 1.0.0-rc.1, and the
-                # 3.0 JS SDK this package is developed on supports it. 4.0.1 is the
+                # 3.0 JS SDK this package is developed on supports it. 4.0.2 is the
                 # latest 4.x release. The suites read the transport goldens named by
-                # this exact version (test/golden/transports/4.0.1-ws.json and
+                # this exact version (test/golden/transports/4.0.2-ws.json and
                 # -http.json); test/ci.test.ts fails when they are missing.
-                surrealdb: ["v4.0.1"]
+                surrealdb: ["v4.0.2"]
         services:
             surrealdb:
                 image: surrealdb/surrealdb:${{ matrix.surrealdb }}
@@ -292,7 +292,7 @@ jobs:
             # schemas, and the statement and conformance suites. test:skips fails
             # when the suite does, or when the skipped tests differ from the
             # committed lists test/skips/remote-4.0.txt and remote-4.0-http.txt,
-            # which are pinned against the server version above (v4.0.1).
+            # which are pinned against the server version above (v4.0.2).
             - name: Engine, field-presence, statement and conformance suites
               env:
                   SURREAL_URL: ws://127.0.0.1:8000/rpc

@@ -619,6 +619,14 @@ impl SurrealKitMcp {
 
 				let typegen_ts_out = ctx.typegen.typescript_path()?;
 				let typegen_json_out = ctx.typegen.json_path()?;
+				if ctx.project.definitions.strict_duplicates {
+					let all_files: Vec<&crate::schema_state::SchemaFile> =
+						sources.iter().flat_map(|(_, _, files)| files.iter()).collect();
+					crate::compile::reject_strict_duplicates(
+						&all_files,
+						input.allow_all_statements,
+					)?;
+				}
 				let (db, target) = connect_single(&selection).await?;
 				let mut modules = Vec::new();
 				// Modules arrive in dependency order, so a failure stops the rest:
@@ -644,6 +652,7 @@ impl SurrealKitMcp {
 						typegen_schema_version: ctx.typegen.schema_version()?,
 						typegen_emitters: ctx.typegen.emitters()?,
 						typegen_acknowledge: ctx.typegen.acknowledgements()?,
+						strict_duplicates: ctx.project.definitions.strict_duplicates,
 					};
 					crate::sync::run_sync_with_filesystem_sources(&db, opts, layout, files)
 						.await
@@ -897,6 +906,22 @@ impl SurrealKitMcp {
 				let ctx = server.context(&input.work)?;
 				let selection = ctx.selection(&input.work)?;
 				let target = selection.typegen_target(!input.work.schema.is_empty())?;
+				if ctx.project.definitions.strict_duplicates {
+					let mut all_files = Vec::new();
+					for module in selection.modules_for(target) {
+						let layout = ctx.layout(&module);
+						let schema_dir = layout.schema_dir();
+						if schema_dir.exists() {
+							all_files.extend(crate::schema_state::collect_schema_files_at(
+								layout.folder(),
+								&schema_dir,
+							)?);
+						}
+					}
+					let file_refs: Vec<&crate::schema_state::SchemaFile> =
+						all_files.iter().collect();
+					crate::compile::reject_strict_duplicates(&file_refs, false)?;
+				}
 				let db = connect(target.cfg())
 					.await
 					.with_context(|| format!("connecting to target {:?}", target.name()))?;

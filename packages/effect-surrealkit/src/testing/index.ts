@@ -30,8 +30,21 @@ export {
 	type SchemaDifference,
 	schemaDrift,
 } from './drift.js';
-export { IndexExpectationError, TestingError } from './errors.js';
-export { expectIndex, expectNoIndex, explain, indexesOf } from './explain.js';
+export {
+	IndexExpectationError,
+	KeyRangeExpectationError,
+	TestingError,
+} from './errors.js';
+export {
+	type Explained,
+	expectIndex,
+	expectKeyRange,
+	expectNoIndex,
+	explain,
+	indexesOf,
+	type KeyRange,
+	keyRangesOf,
+} from './explain.js';
 export {
 	type Call,
 	conflict,

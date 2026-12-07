@@ -1,6 +1,6 @@
 {
-	"sdk": "3.0.0-alpha.5",
-	"engine": "4.0.1",
+	"sdk": "3.0.0-alpha.6",
+	"engine": "4.0.2",
 	"transport": "ws",
 	"signedZero": {
 		"checkedBinding": "refused before dispatch",
