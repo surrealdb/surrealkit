@@ -10,15 +10,23 @@
 import { Data, Effect } from 'effect';
 
 import { semanticDigest } from './canonical.js';
-import { compare, IdRegistry, ModuleScope, profileFor } from './context.js';
+import {
+	compare,
+	IdRegistry,
+	idProfile,
+	ModuleScope,
+	profileFor,
+} from './context.js';
 import {
 	type DocumentError,
 	decodeDocument,
+	keyParts,
+	keyPartsProblem,
 	type SchemaDocument,
 	type SurrealFunction,
 	type Table,
 } from './document.js';
-import { printKind } from './kinds.js';
+import { printKind, unarySchema } from './kinds.js';
 import { functionIdentifier, propertyKey } from './names.js';
 import {
 	decodeOptions,
@@ -177,9 +185,75 @@ const checkNames = (
 	return exports;
 };
 
+/**
+ * The diagnostic code of an entry of the `fields` option that names nothing
+ * in the schema document: an error, unless the options acknowledge it.
+ */
+const FIELD_UNKNOWN = 'option-field-unknown';
+
+/**
+ * Checks the keys of the `fields` option against the document. An entry is
+ * keyed `<table>.<path>` for a declared field or one of its parents,
+ * `<table>.id` for a record id, or a function's name. One that names
+ * nothing changes nothing, which is how a misspelt key goes unnoticed, so
+ * it fails generation; acknowledged (`option-field-unknown`), it is a
+ * warning. A named part of a record id takes no settings at all: it is the
+ * id's part, with the id's schema.
+ */
+const checkFieldOptions = (
+	document: SchemaDocument,
+	options: EmitterOptions,
+	warnings: string[],
+): void => {
+	const keys = Object.keys(options.fields ?? {});
+	if (keys.length === 0) return;
+	const known = new Set<string>(document.functions.map((fn) => fn.name));
+	const parts = new Map<string, string>();
+	for (const table of document.tables) {
+		known.add(`${table.name}.id`);
+		for (const field of table.fields) {
+			for (let depth = 1; depth <= field.path.length; depth++) {
+				known.add(
+					`${table.name}.${field.path.slice(0, depth).join('.')}`,
+				);
+			}
+		}
+		for (const part of keyParts(table) ?? []) {
+			parts.set(`${table.name}.${part.name}`, table.name);
+		}
+	}
+	const derived = keys.filter((key) => parts.has(key)).sort(compare);
+	if (derived.length > 0) {
+		fail(
+			`the emitter options (fields) hold settings for a named part of a record id. A part takes none: it is the id's part in every row, with the id's schema, and no write takes it. Its integer profile is the one set for the id, and its datetimes are SDK values, as in every key:\n${derived
+				.map(
+					(key) =>
+						`  ${json(key)} (a part of ${json(`${parts.get(key)}.id`)})`,
+				)
+				.join('\n')}`,
+		);
+	}
+	const unknown = keys.filter((key) => !known.has(key)).sort(compare);
+	if (unknown.length === 0) return;
+	const listed = unknown.map((key) => `  ${json(key)}`).join('\n');
+	const reason = options.acknowledge?.[FIELD_UNKNOWN];
+	if (reason === undefined) {
+		fail(
+			`the emitter options (fields) hold ${unknown.length === 1 ? 'an entry that names' : 'entries that name'} nothing in the schema document, so ${unknown.length === 1 ? 'its' : 'their'} settings apply to nothing; an entry is keyed \`<table>.<path>\` for a declared field, \`<table>.id\` for a record id, or a function's name. Correct or remove ${unknown.length === 1 ? 'it' : 'them'}, or acknowledge \`${FIELD_UNKNOWN}\` with a reason in the emitter options (acknowledge):\n${listed}`,
+		);
+	}
+	for (const key of unknown) {
+		warnings.push(
+			`options: ${FIELD_UNKNOWN} (${key}): the entry names nothing in the schema document and applies to nothing (acknowledged: ${reason})`,
+		);
+	}
+};
+
 interface IdExpression {
 	readonly code: string;
 	readonly dependencies: ReadonlySet<string>;
+	/** The names of the key's parts, when the id names them. */
+	readonly parts?: ReadonlyArray<string>;
 }
 
 /** Print keys first so references used only in keys participate in name checks. */
@@ -190,20 +264,20 @@ const printIdKeys = (
 	warnings: string[],
 ): ReadonlyMap<string, IdExpression> => {
 	const keys = new Map<string, IdExpression>();
-	for (const { name, idKey } of tables) {
+	for (const table of tables) {
+		const { name, idKey } = table;
 		if (idKey === undefined) continue;
 		const scope = new ModuleScope(registry, warnings);
 		const location = `${name}.id`;
-		// A key is checked against the SDK value it decodes from (`sameKey`), so
-		// datetimes in it stay SDK values whatever the datetime profile: the
-		// lossy Effect DateTime would differ from every valid key.
-		const profile = {
-			...profileFor(options, location),
-			datetime: 'sdk' as const,
-		};
+		const parts = keyParts(table)?.map((part) => part.name);
 		keys.set(name, {
-			code: printKind(idKey, { scope, profile, location }),
+			code: printKind(idKey, {
+				scope,
+				profile: idProfile(options, name),
+				location,
+			}),
 			dependencies: scope.ids,
+			...(parts !== undefined && { parts }),
 		});
 	}
 	return keys;
@@ -273,9 +347,16 @@ const printIds = (
 	for (const [table, name] of registry.tables) {
 		const idKey = keys.get(table);
 		const brand = `Schema.brand(${json(`${options.store}/${table}`)})`;
-		const key = idKey === undefined ? '' : `, { key: ${idKey.code} }`;
+		const key =
+			idKey === undefined
+				? ''
+				: idKey.parts === undefined
+					? `, { key: ${idKey.code} }`
+					: `, { key: ${idKey.code}, parts: ${jsonList(idKey.parts)} }`;
 		const note = registry.isDefined(table)
-			? ''
+			? idKey?.parts === undefined
+				? ''
+				: `, whose key names its parts: ${idKey.parts.map((part) => `\`${part}\``).join(', ')}`
 			: ' (referenced, not defined in this schema)';
 		declarations.set(name, {
 			code: [
@@ -323,9 +404,11 @@ const printFunction = (
 	const args = fn.args.map((arg) => {
 		const code = printKind(arg.kind, ctx(`${fn.name}($${arg.name})`));
 		if (!arg.optional) return code;
-		return arg.omittable
-			? `Schema.optional(${code})`
-			: `Schema.UndefinedOr(${code})`;
+		return unarySchema(
+			arg.omittable ? 'Schema.optional' : 'Schema.UndefinedOr',
+			code,
+			profileFor(options, fn.name).pipeable,
+		);
 	});
 	const returns =
 		fn.returns === undefined
@@ -479,6 +562,14 @@ export const emit = (
 	hooks: GenerateHooks = {},
 ): GenerateResult => {
 	gateDiagnostics(document, options);
+	for (const table of document.tables) {
+		const problem = keyPartsProblem(table);
+		if (problem !== undefined) {
+			fail(
+				`the schema document is not consistent: table \`${table.name}\` ${problem}`,
+			);
+		}
+	}
 	if (hooks.sha256 !== undefined) {
 		const actual = semanticDigest(
 			document as unknown as Record<string, unknown>,
@@ -502,6 +593,7 @@ export const emit = (
 			return `document: ${d.code}${where === '' ? '' : ` (${where})`}: ${d.reason}`;
 		});
 	const tables = [...document.tables].sort((a, b) => compare(a.name, b.name));
+	checkFieldOptions(document, options, warnings);
 
 	const relationsOf = (name: string) => {
 		const ins: string[] = [];

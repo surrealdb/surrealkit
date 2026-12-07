@@ -10,6 +10,7 @@ import {
 	Tracer,
 } from 'effect';
 import { TestClock } from 'effect/testing';
+import { SurrealQueryError } from 'surrealdb';
 import { expect, it } from 'vitest';
 
 import { bind, makeWith } from '../src/client/client.js';
@@ -129,8 +130,11 @@ it('measures each phase on the Effect clock and reports the last conflict attemp
 			yield* first.started;
 			yield* TestClock.adjust('5 millis');
 			yield* first.fail(
-				Object.assign(new Error('conflict'), {
-					isTransactionConflict: true,
+				new SurrealQueryError({
+					code: -32000,
+					message: 'conflict',
+					statement: undefined,
+					details: { kind: 'TransactionConflict' },
 				}),
 			);
 			yield* last.started;

@@ -95,9 +95,12 @@ fn assert_no_errors(label: &str, doc: &SchemaDocument) {
 
 #[test]
 fn the_corpus_reads_cleanly_through_every_structure_adapter() {
-	for (version, adapter) in
-		[("3.2.4", "structure-3.2"), ("3.3.0", "structure-3.3"), ("4.0.0", "structure-4.0")]
-	{
+	for (version, adapter) in [
+		("3.2.4", "structure-3.2"),
+		("3.3.0", "structure-3.3"),
+		("4.0.0", "structure-4.0"),
+		("4.0.2", "structure-4.0"),
+	] {
 		let doc = fixture_document(version);
 		assert_no_errors(version, &doc);
 		assert_eq!(doc.provenance.adapter, adapter);
@@ -463,6 +466,10 @@ async fn a_live_engine_agrees_with_its_snapshot_v2() {
 		crate::test_db::fresh_experimental("typegen_corpus_v2").await
 	};
 	let exact = apply_corpus(&db, experimental).await;
+	if !remote && std::env::var_os("SURREALKIT_BLESS").is_some() {
+		let captured = super::introspect_v2::capture(&db).await.expect("capture");
+		bless_snapshot(&exact, &captured);
+	}
 	let doc = super::introspect_v2::introspect(&db, EngineMode::Remote).await.expect("introspect");
 	assert_no_errors(&format!("live {exact}"), &doc);
 	if !corpus_dir().join("introspection").join(&exact).is_dir() || !experimental {
@@ -472,6 +479,80 @@ async fn a_live_engine_agrees_with_its_snapshot_v2() {
 	let snapshot = fixture_document(&exact);
 	assert_eq!(semantic(&doc), semantic(&snapshot), "live {exact} differs from its snapshot");
 	assert_eq!(doc.semantic_digest, snapshot.semantic_digest);
+}
+
+/// `SURREALKIT_BLESS=1` on the embedded engine: rewrite `introspection/<version>/` with what
+/// the engine reports once the corpus is applied, in the files' form (keys sorted, tab
+/// indentation). Review the diff: a change to the corpus should move only what it defines.
+///
+/// A bucket's `presign_nonce` is random for every definition and never read, so the captured
+/// ones are kept. The two `apply-report.json` files are counted by hand.
+fn bless_snapshot(exact: &str, captured: &Snapshot) {
+	let dir = corpus_dir().join("introspection").join(exact);
+	let tables =
+		|pairs: &[(String, Value)]| -> Value { Value::Object(pairs.iter().cloned().collect()) };
+	let mut db_structure = captured.db_structure.clone().expect("a STRUCTURE reply");
+	let kept = read_json(&dir.join("db.structure.json"));
+	let nonce_of = |name: &Value| -> Option<Value> {
+		kept["buckets"]
+			.as_array()?
+			.iter()
+			.find(|bucket| &bucket["name"] == name)
+			.map(|bucket| bucket["presign_nonce"].clone())
+	};
+	for bucket in db_structure["buckets"].as_array_mut().into_iter().flatten() {
+		if let Some(nonce) = nonce_of(&bucket["name"]) {
+			bucket["presign_nonce"] = nonce;
+		}
+	}
+	for (file, value) in [
+		("db.info.json", captured.db_info.clone()),
+		("db.structure.json", db_structure),
+		("tables.info.json", tables(&captured.tables_info)),
+		("tables.structure.json", tables(&captured.tables_structure)),
+	] {
+		std::fs::write(dir.join(file), snapshot_text(&value)).expect("bless");
+	}
+}
+
+/// `value` as a snapshot file holds it: object keys sorted, tab indentation, a final newline.
+fn snapshot_text(value: &Value) -> String {
+	use serde::Serialize;
+	fn sorted(value: &Value) -> Value {
+		match value {
+			Value::Object(map) => {
+				let mut keys: Vec<&String> = map.keys().collect();
+				keys.sort();
+				Value::Object(keys.into_iter().map(|k| (k.clone(), sorted(&map[k]))).collect())
+			}
+			Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
+			other => other.clone(),
+		}
+	}
+	let mut out = Vec::new();
+	let formatter = serde_json::ser::PrettyFormatter::with_indent(b"\t");
+	let mut serializer = serde_json::Serializer::with_formatter(&mut out, formatter);
+	sorted(value).serialize(&mut serializer).expect("json");
+	out.push(b'\n');
+	String::from_utf8(out).expect("utf-8")
+}
+
+/// The snapshot files are written in one form, so a re-capture (`SURREALKIT_BLESS=1`) moves
+/// only what the engine reports differently.
+#[test]
+fn the_snapshot_files_are_in_the_form_a_capture_writes() {
+	for version in ["4.0.0", "4.0.2"] {
+		let dir = corpus_dir().join("introspection").join(version);
+		for file in
+			["db.info.json", "db.structure.json", "tables.info.json", "tables.structure.json"]
+		{
+			let text = std::fs::read_to_string(dir.join(file)).expect(file);
+			assert!(
+				text == snapshot_text(&read_json(&dir.join(file))),
+				"{version}/{file} is in another form"
+			);
+		}
+	}
 }
 
 /// Authentication policy is semantic content, including when it is a RETURN statement.
@@ -531,4 +612,183 @@ async fn access_authenticate_changes_the_semantic_digest() {
 		digests.push(document.semantic_digest);
 	}
 	assert_ne!(digests[0], digests[1]);
+}
+
+/// What the generator relies on from SurrealDB 4.0 for a record id that names its parts
+/// (`DEFINE FIELD id ON reading TYPE [city: string, at: datetime]`), on a live engine:
+///
+/// - `INFO … STRUCTURE` writes the id's kind without the names and lists them, in order,
+///   under `components`, each with its `position` and `kind`; plain `INFO` writes them in
+///   the `TYPE` text. Both readers give the same table: the plain tuple as `idKey` and the
+///   names as `idKeyNames`. An unnamed tuple id has no `components`.
+/// - The parts are not listed as fields, and every row carries them: `SELECT *` and the
+///   rows `CREATE` and `UPDATE` return have one top-level key for each part, holding the
+///   part of the id at its position. A row decoder that refuses unknown keys must know them.
+/// - A write may repeat a part's value and may not change it, and a part's name may not be
+///   defined as a stored field. A relation table and a view refuse named parts, a name on
+///   only some parts is a parse error, and a part's kind is one of seven.
+#[tokio::test]
+async fn a_named_record_id_reports_its_components_and_every_row_carries_the_parts() {
+	use super::document::Kind;
+	use super::introspect_v2::{capture, query_json};
+	let db = crate::test_db::fresh("typegen_named_ids").await;
+	if db.version().await.expect("engine version").major < 4 {
+		return;
+	}
+	db.query(
+		"DEFINE TABLE reading SCHEMAFULL; \
+		 DEFINE FIELD id ON reading TYPE [city: string, at: datetime]; \
+		 DEFINE FIELD celsius ON reading TYPE float; \
+		 DEFINE TABLE plain SCHEMAFULL; DEFINE FIELD id ON plain TYPE [string, datetime]; \
+		 DEFINE TABLE every SCHEMAFULL; \
+		 DEFINE FIELD id ON every TYPE [a: duration, b: bool, c: record<reading>, d: uuid, \
+		 e: int, f: string, g: datetime];",
+	)
+	.await
+	.and_then(|r| r.check())
+	.expect("the schema");
+
+	// STRUCTURE: the kind without the names, and `components` beside it.
+	let fields = |table: &'static str| {
+		let db = db.clone();
+		async move {
+			let info = query_json(&db, &format!("INFO FOR TABLE {table} STRUCTURE;"))
+				.await
+				.expect("structure");
+			info["fields"].as_array().expect("fields").clone()
+		}
+	};
+	let reading = fields("reading").await;
+	let names: Vec<&str> = reading.iter().map(|f| f["name"].as_str().expect("name")).collect();
+	assert_eq!(names, ["celsius", "id"], "the parts are not listed as fields");
+	assert_eq!(reading[1]["kind"], "[string, datetime]");
+	assert_eq!(
+		reading[1]["components"],
+		serde_json::json!([
+			{ "kind": "string", "name": "city", "position": 0 },
+			{ "kind": "datetime", "name": "at", "position": 1 },
+		])
+	);
+	let every = fields("every").await;
+	assert_eq!(every[0]["kind"], "[duration, bool, record<reading>, uuid, int, string, datetime]");
+	let kinds: Vec<&str> = every[0]["components"]
+		.as_array()
+		.expect("components")
+		.iter()
+		.map(|c| c["kind"].as_str().expect("kind"))
+		.collect();
+	assert_eq!(kinds, ["duration", "bool", "record<reading>", "uuid", "int", "string", "datetime"]);
+	let plain = fields("plain").await;
+	assert_eq!(plain[0]["kind"], "[string, datetime]");
+	assert!(plain[0].get("components").is_none(), "an unnamed tuple has no components");
+
+	// Plain INFO: the names are in the TYPE text.
+	let info = query_json(&db, "INFO FOR TABLE reading;").await.expect("info");
+	assert_eq!(
+		info["fields"]["id"],
+		"DEFINE FIELD id ON reading TYPE [city: string, at: datetime] PERMISSIONS FULL"
+	);
+
+	// Both readers: the plain tuple, and the names beside it.
+	let snapshot = capture(&db).await.expect("capture");
+	let structured = assemble(&snapshot, introspect_origin()).expect("structure");
+	let fallback = assemble_from_info(&snapshot).expect("info");
+	assert_no_errors("named ids", &structured);
+	for doc in [&structured, &fallback] {
+		let table = |name: &str| doc.tables.iter().find(|t| t.name == name).expect("the table");
+		let reading = table("reading");
+		assert_eq!(
+			reading.id_key,
+			Some(Kind::Tuple {
+				items: vec![Kind::String, Kind::Datetime]
+			})
+		);
+		assert_eq!(reading.id_key_names, Some(vec!["city".to_string(), "at".to_string()]));
+		let paths: Vec<String> = reading.fields.iter().map(|f| f.path.join(".")).collect();
+		assert_eq!(paths, ["celsius"], "the parts are not fields of the document");
+		assert_eq!(
+			table("every").id_key_names.as_deref().map(|names| names.join(",")),
+			Some("a,b,c,d,e,f,g".to_string())
+		);
+		assert_eq!(table("plain").id_key, reading.id_key);
+		assert_eq!(table("plain").id_key_names, None);
+	}
+	assert_eq!(semantic(&fallback), semantic(&structured));
+
+	// Rows: one top-level key for each part, in what every statement returns.
+	let rows = |sql: &'static str| {
+		let db = db.clone();
+		async move { query_json(&db, sql).await.unwrap_or_else(|err| panic!("{sql}: {err}")) }
+	};
+	let london = serde_json::json!({
+		"at": "2026-01-01T00:00:00Z",
+		"celsius": 4.5,
+		"city": "London",
+		"id": "reading:['London', d'2026-01-01T00:00:00Z']",
+	});
+	let keys =
+		|row: &Value| -> Vec<String> { row.as_object().expect("a row").keys().cloned().collect() };
+	for sql in [
+		"CREATE reading:['London', d'2026-01-01T00:00:00Z'] SET celsius = 4.5;",
+		"SELECT * FROM reading;",
+		"UPDATE reading:['London', d'2026-01-01T00:00:00Z'] MERGE { celsius: 4.5 };",
+		"UPDATE reading:['London', d'2026-01-01T00:00:00Z'] CONTENT { celsius: 4.5 };",
+		// A part may be written when it is the id's.
+		"UPDATE reading:['London', d'2026-01-01T00:00:00Z'] SET city = 'London';",
+	] {
+		let found = rows(sql).await;
+		assert_eq!(keys(&found[0]), ["at", "celsius", "city", "id"], "{sql}: {found}");
+		assert_eq!(found[0]["city"], london["city"], "{sql}");
+		assert_eq!(found[0]["celsius"], london["celsius"], "{sql}");
+	}
+	let parts = rows("SELECT city, at, id[0] AS first, id[1] AS second FROM reading;").await;
+	assert_eq!(parts[0]["city"], parts[0]["first"]);
+	assert_eq!(parts[0]["at"], parts[0]["second"]);
+
+	// Refusals.
+	let refused = |sql: &'static str| {
+		let db = db.clone();
+		async move { db.query(sql).await.and_then(|r| r.check()).expect_err(sql).to_string() }
+	};
+	for (sql, reason) in [
+		(
+			"UPDATE reading:['London', d'2026-01-01T00:00:00Z'] SET city = 'Oslo'",
+			"Found 'Oslo' for the `city` field, but it is part of the record id of `reading` and \
+			 does not match it",
+		),
+		(
+			"UPDATE reading:['London', d'2026-01-01T00:00:00Z'] MERGE { at: d'2027-01-01T00:00:00Z' }",
+			"for the `at` field, but it is part of the record id of `reading` and does not match it",
+		),
+		(
+			"DEFINE FIELD city ON reading TYPE string",
+			"Cannot define the field `city` on `reading`: `city` is part of the record id of \
+			 `reading`",
+		),
+		(
+			"DEFINE TABLE edge TYPE RELATION; DEFINE FIELD id ON edge TYPE [a: uuid, b: uuid]",
+			"Cannot name the parts of the record id of `edge`: it is a relation table",
+		),
+		(
+			"DEFINE TABLE seen AS SELECT * FROM reading; \
+			 DEFINE FIELD id ON seen TYPE [a: string, b: datetime]",
+			"Cannot name the parts of the record id of `seen`: it is a view",
+		),
+		(
+			"DEFINE TABLE half SCHEMAFULL; DEFINE FIELD id ON half TYPE [a: uuid, uuid]",
+			"expected a component name",
+		),
+		(
+			"DEFINE TABLE other SCHEMAFULL; DEFINE FIELD part ON other TYPE [a: string, b: int]",
+			"expected a kind name",
+		),
+		(
+			"DEFINE TABLE real SCHEMAFULL; DEFINE FIELD id ON real TYPE [a: float]",
+			"The record id component `a` of `real` cannot have the type `float`: only string, \
+			 int, datetime, uuid, duration, bool and record components keep their order in storage",
+		),
+	] {
+		let error = refused(sql).await;
+		assert!(error.contains(reason), "{sql}: {error}");
+	}
 }

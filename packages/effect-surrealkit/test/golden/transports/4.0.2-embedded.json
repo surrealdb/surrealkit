@@ -1,7 +1,7 @@
 {
-	"sdk": "2.2.2",
-	"engine": "4.0.0",
-	"transport": "ws",
+	"sdk": "3.0.0-alpha.6",
+	"engine": "4.0.2",
+	"transport": "embedded",
 	"signedZero": {
 		"checkedBinding": "refused before dispatch",
 		"unsafeBinding": "returned -0",
@@ -31,7 +31,7 @@
 		"stream": {
 			"supported": true,
 			"requests": 1,
-			"serverTiming": true
+			"serverTiming": false
 		},
 		"withTransaction": {
 			"supported": true,

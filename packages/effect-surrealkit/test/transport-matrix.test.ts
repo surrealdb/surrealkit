@@ -16,8 +16,6 @@ import {
 	Duration,
 	GeometryPoint,
 	RecordId,
-	UnavailableFeatureError,
-	UnsupportedFeatureError,
 	Uuid,
 } from 'surrealdb';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -32,6 +30,7 @@ import {
 	StatementUnsupported,
 	timed,
 } from '../src/client/index.js';
+import { isUnsupported } from '../src/client/internal/classify.js';
 import {
 	type SlotAnswer,
 	sdkTransport,
@@ -190,11 +189,7 @@ const observe = (engine: Engine) => {
 							};
 						} catch (cause) {
 							// The SDK detects missing interactive support locally, before sending begin.
-							if (
-								cause instanceof UnsupportedFeatureError ||
-								cause instanceof UnavailableFeatureError
-							)
-								counts.requests--;
+							if (isUnsupported(cause)) counts.requests--;
 							throw cause;
 						}
 					},
@@ -513,7 +508,7 @@ it('README transport table matches every committed golden', () => {
 	);
 	expect(files).toEqual(
 		expect.arrayContaining([
-			'4.0.1-embedded.json',
+			'4.0.2-embedded.json',
 			'3.3.4-ws.json',
 			'3.3.4-http.json',
 		]),

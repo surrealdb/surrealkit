@@ -439,6 +439,35 @@ export const rejectedRecordIds = () => {
 	recordId(Corpus.IdObjectTable, { n: 'one', region: 'eu' });
 	// @ts-expect-error [record/other-table] a team id is not a subject of `person`
 	select(PersonTable, recordId(TeamTable, 'core'));
+	// A record id that names its parts takes every one of them by name.
+	// @ts-expect-error [record/named-missing-part] a `reading` key also needs `at`
+	recordId(Corpus.ReadingTable, { city: 'London' });
+	// @ts-expect-error [record/named-extra-part] `day` is no part of a `reading` key
+	recordId(Corpus.ReadingTable, {
+		city: 'London',
+		at: param('at', SurrealSchema.DateTime),
+		day: 1,
+	});
+	// @ts-expect-error [record/named-wrong-part] `channel` of a `sample` key is an int
+	recordId(Corpus.SampleTable, {
+		device: param('device', SurrealSchema.Uuid),
+		channel: 'three',
+		at: param('at', SurrealSchema.DateTime),
+	});
+	// @ts-expect-error [record/unnamed-by-name] an `id_array` key names no part
+	recordId(Corpus.IdArrayTable, {
+		city: 'London',
+		at: param('at', SurrealSchema.DateTime),
+	});
+	// A part is no input of a write.
+	create(
+		Corpus.ReadingTable,
+		recordId(Corpus.ReadingTable, [
+			'London',
+			param('at', SurrealSchema.DateTime),
+		]),
+		// @ts-expect-error [record/named-part-written] `city` is derived from the id
+	).content({ celsius: 1, city: 'London' });
 };
 
 export const rejectedRanges = () => {
@@ -452,6 +481,8 @@ export const rejectedRanges = () => {
 	select(PersonTable, idRange(TeamTable, {}));
 	// @ts-expect-error [range/not-a-record] UPDATE takes a record id, not a range
 	update(Corpus.IdIntTable, idRange(Corpus.IdIntTable, {}));
+	// @ts-expect-error [range/named-missing-part] a bound is a whole key of `reading`
+	idRange(Corpus.ReadingTable, { from: { city: 'London' } });
 };
 
 // UPSERT, INSERT and RETURN modes.

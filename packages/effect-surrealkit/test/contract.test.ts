@@ -1,4 +1,4 @@
-import { Surreal } from 'surrealdb';
+import { Effect } from 'effect';
 import { describe, expect, it } from 'vitest';
 
 import * as client from '../src/client/index.js';
@@ -19,7 +19,8 @@ describe('statement execution contract', () => {
 	});
 
 	it('assembles every execution method on the client', () => {
-		expect(client.make(new Surreal())).toMatchObject({
+		const db = { runEffect: () => Effect.runPromise(Effect.never) };
+		expect(client.make(db)).toMatchObject({
 			pipeline: expect.any(Function),
 			withTransaction: expect.any(Function),
 			bulk: expect.any(Function),

@@ -1,9 +1,4 @@
 import { Effect, Queue, Schema, Stream } from 'effect';
-import {
-	ConfigurationError,
-	UnavailableFeatureError,
-	UnsupportedFeatureError,
-} from 'surrealdb';
 
 import { codecIssueText } from '../internal/codecIssue.js';
 import type { LiveStatement } from '../statement/live.js';
@@ -18,11 +13,11 @@ import {
 	LiveQueryClosed,
 	StatementDecodeError,
 	type StatementEncodeError,
-	StatementRequestError,
+	type StatementRequestError,
 	type StatementScopeError,
 	StatementUnsupported,
 } from './errors.js';
-import { requestErrorText } from './internal/classify.js';
+import { isUnsupported, makeRequestError } from './internal/classify.js';
 import { checkValues, encode } from './internal/encode.js';
 import { requestPart } from './internal/join.js';
 import { withClientSpan } from './internal/span.js';
@@ -53,15 +48,9 @@ const unsupported = (statement: string, cause?: unknown) =>
 	});
 
 const requestError = (statement: string, cause: unknown) =>
-	cause instanceof UnsupportedFeatureError ||
-	cause instanceof UnavailableFeatureError ||
-	(cause instanceof ConfigurationError && cause.isLiveQueryNotSupported)
+	isUnsupported(cause)
 		? unsupported(statement, cause)
-		: new StatementRequestError({
-				statement,
-				message: requestErrorText(cause),
-				cause,
-			});
+		: makeRequestError(statement, cause);
 
 const closed = (statement: string, reason: LiveQueryClosed['reason']) =>
 	new LiveQueryClosed({

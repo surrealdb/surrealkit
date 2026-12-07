@@ -58,8 +58,10 @@ SurrealKit treats a module as desired state and applies every non-sequence `DEFI
 differ only when the selected modules define the same entity more than once — for
 example `DEFINE FIELD OVERWRITE f …` followed by `DEFINE FIELD IF NOT EXISTS f …`, which
 raw SurrealQL ignores and SurrealKit applies. Such a module is ambiguous and gets warning
-`definition-duplicate`; the document then describes what `sync` would deploy, so a
-compile and an introspection of a synced database agree.
+`definition-duplicate`; when `[definitions] strict_duplicates = true` or
+`--strict-duplicates` is enabled, cross-file duplicates of `table`, `field`, `index`,
+`event`, `function`, or `analyzer` become `severity: "error"`. Otherwise the document then
+describes what `sync` would deploy, so a compile and an introspection of a synced database agree.
 
 Measured against the golden corpus (section 17), when SurrealKit's embedded engine was 3.3.0:
 applying the golden corpus to that engine and to a `surrealdb/surrealdb:v3.3.0` server produces
@@ -76,7 +78,12 @@ know MUST produce the error diagnostic `structure-unknown-key` rather than being
 dropped. Supported today: SurrealDB **3.2.x**, **3.3.x** and **4.0.x**.
 
 Plain `INFO` (the `DEFINE …` strings) MAY be captured as evidence in `define`
-properties. It is never the source of a semantic value when STRUCTURE provides one.
+properties. When SurrealDB 3.3 reports both a generated wildcard and its explicit
+definition, plain `INFO` can corroborate the effective STRUCTURE entry. The
+adapter only resolves a pair with the same quoted wildcard path and parent
+element kind when the other entry has only generated defaults. A conflict
+without that evidence is `field-path-ambiguous`. Semantic values still come from
+the STRUCTURE entry.
 
 For an engine minor without an adapter, SurrealKit still produces a document, read from
 plain `INFO` by a fallback reader that splits each engine-rendered `DEFINE` into its
@@ -84,7 +91,8 @@ clauses, with `provenance.adapter` set to `info` and the `structure-unsupported-
 error recorded: a strict consumer refuses it, a lenient one gets the best available
 description. The fallback reader and the STRUCTURE adapters feed the same assembly, and
 SurrealKit's test suite holds them to the same `semanticDigest` on the corpus snapshots of
-every supported minor (`info_and_structure_agree_on_3_2_4`, `…_3_3_0`).
+every supported minor (`info_and_structure_agree_on_3_2_4`, `…_3_3_0`), and on a live 4.0
+engine for a record id that names its parts, which the two write differently (section 5).
 
 ## 2. Document shape
 
@@ -149,7 +157,7 @@ returns (`"none | array<record<team>>"`) into this tree.
 | `geometry`, `geometry<point \| polygon>` | `{ "kind": "geometry", "types": [...] }` — empty = any of the 7 kinds |
 | `array`, `array<T>`, `array<T, N>` | `{ "kind": "array", "item": T, "length"?: N }` — bare `array` has item `any` |
 | `set`, `set<T>`, `set<T, N>` | `{ "kind": "set", "item": T, "length"?: N }` |
-| `[A, B, C]` | `{ "kind": "tuple", "items": [A, B, C] }` |
+| `[A, B, C]` | `{ "kind": "tuple", "items": [A, B, C] }` — a tuple kind holds no names; the names SurrealDB 4.0 gives the parts of a record id are the table's `idKeyNames` (section 5) |
 | `{ a: int, b: option<string> }` | `{ "kind": "objectLiteral", "fields": [{ "name": "a", "kind": …, "optional": false }, …] }` |
 | `'draft'`, `-5`, `1.5f`, `10dec`, `true`, `1d` | `{ "kind": "literal", "type": "string"\|"int"\|"float"\|"decimal"\|"bool"\|"duration", "value": … }` |
 | `none \| T` in a nested position | `{ "kind": "option", "item": T }` |
@@ -195,6 +203,7 @@ Normalisation rules (each MUST be applied):
   "changefeed": { "expiry": "1d", "includeOriginal": true },                       // when declared
   "permissions": { "select": true, "create": "$auth.id = id", "update": "$auth.id = id", "delete": false },
   "idKey": { "kind": "objectLiteral", "fields": [ … ] },                           // when `id` is declared
+  "idKeyNames": ["city", "at"],                                                    // when `id` names its parts
   "comment": "…",
   "fields": [ … ], "indexes": [ … ], "events": [ … ],
   "define": "DEFINE TABLE …"                                                       // evidence, optional
@@ -224,6 +233,26 @@ Normalisation rules (each MUST be applied):
   are ignored with warning `field-id-clauses-ignored`. Without `TYPE`, `idKey` is `any`
   (info `field-kind-undeclared`). `record<…>` is not a valid key kind;
   the engine rejects it (`rejected/id-record-kind.surql`).
+- `idKeyNames` is present when `DEFINE FIELD id` names the parts of a tuple key, which
+  SurrealDB 4.0 allows: `DEFINE FIELD id ON reading TYPE [city: string, at: datetime]` gives
+  `"idKey": { "kind": "tuple", "items": [{ "kind": "string" }, { "kind": "datetime" }] }` and
+  `"idKeyNames": ["city", "at"]`. The names are in position order, one for each item of the
+  tuple: plain identifiers (`[A-Za-z_][A-Za-z0-9_]*`), each once, never `id`, `in` or `out`.
+  The kind stays the plain tuple, as the engine keeps it: `INFO … STRUCTURE` writes the kind
+  without the names and lists them under `components` (`[{ "name", "position", "kind" }]`),
+  and plain `INFO` writes them in the `TYPE` text. The property is omitted, never empty,
+  when the id names no part, so a document without named ids is unchanged byte for byte.
+  Only the outermost tuple of an `id` may name its items; the engine refuses a name in
+  any other kind, on a relation table and on a view.
+
+  **Each name is a derived field of the table's rows.** It is not listed in `fields`, and
+  a consumer MUST add it: the engine returns it in every row (`SELECT *` and the rows a
+  write returns hold one top-level key for each part, whose value is the id's item at that
+  position), refuses a stored field of the same name, and refuses a write that gives it any
+  value but the id's (`Found 'Oslo' for the `city` field, but it is part of the record id
+  of `reading` and does not match it`; NONE is refused the same way). Its kind is
+  `idKey.items[position]`; its presence is in section 7. Evidence, on a live engine:
+  `a_named_record_id_reports_its_components_and_every_row_carries_the_parts`.
 
 ## 6. Fields
 
@@ -311,6 +340,7 @@ Presence vocabulary:
 | `VALUE e` reading `$value` | as declared | as declared (required unless optional/default) | optional (omission keeps the stored value) | as declared (required unless optional/default always) |
 | `VALUE e` ignoring `$value` | as declared | optional (a supplied value is silently replaced) | optional | optional (recomputed) |
 | `id` | the table's id schema | via the operation's id argument | excluded | excluded (a different id is rejected) |
+| named part of the `id` (`idKeyNames`, section 5; SurrealDB 4.0) | required, with the kind of the key's item at its position | **excluded** (it comes from the id; any other value is rejected) | **excluded** | **excluded** |
 | relation `in` / `out` | endpoint id unions | via `relate(from, to)` | excluded (silently ignored) | excluded (omission keeps them) |
 | `FLEXIBLE` object | open record over the declared children | same | same | same |
 
@@ -352,6 +382,11 @@ Further rules:
   expression that reads the input.
 - **Merge is never `Partial<Create>`.** Readonly, computed, id and endpoint fields are
   excluded, and NONE is only accepted where the matrix says removable or resettable.
+- **Named parts of a record id.** The parts are not in `fields`, so the derivation above
+  does not reach them: a generator adds each as a required key of the select schema, with
+  the schema it gives the key's item at that position (the same representation, so the id
+  and the row cannot disagree), and to no write schema. A row decoder that refuses unknown
+  keys fails on every row of such a table unless it knows them.
 - **Select schemas describe full stored rows** as a privileged reader sees them.
   Projections, `FETCH`, graph traversals and permission-filtered reads need their own
   result schemas.
@@ -508,6 +543,17 @@ parity; regenerate it from its authored schema or catalog before using its
 digest to compare that policy. Digest comparison does not replace exact source
 or access-catalog comparison for clauses the document does not carry.
 
+A table's optional `idKeyNames` (section 5) is the second additive v2 extension, and it is
+included in this projection too: naming the parts of a record id, renaming one or dropping
+the names changes the digest. It needs no version step. A document that does not use the
+feature is the same bytes with the same digest as before, because the property is absent
+there; a document that does use it could not be produced before at all (the 4.0 adapter
+reported `components` as `structure-unknown-key`, an error); and a reader that predates the
+property cannot misread it, because both published readers refuse a property they do not
+know (SurrealKit's own `deny_unknown_fields`, and a strict decode in `effect-surrealkit`),
+as the JSON Schema's `additionalProperties: false` requires of any other. Such a reader
+fails on the document instead of generating row types without the derived fields.
+
 Values that never enter the document at all, so they cannot disturb the digest: timestamps,
 physical namespace and database names, internal table ids, sequence allocation state,
 secrets, and engine-filled defaults that STRUCTURE does not report.
@@ -545,18 +591,21 @@ reason, in its configuration. Codes are stable identifiers; reasons are not.
 | --- | --- | --- |
 | `structure-unsupported-engine` | error | The engine minor has no adapter. |
 | `structure-unknown-key` | error | STRUCTURE returned a key the adapter does not map. |
+| `field-path-ambiguous` | error | STRUCTURE returned repeated definitions without a provable effective field. |
 | `kind-unrecognized` | error | A kind string could not be parsed; the kind becomes `unknown`. |
 | `param-value-nondeterministic` | error | `surrealkit compile`: a `DEFINE PARAM` stored a different value when defined again (`time::now()`, `rand::*`), so the document would change on every run. |
 | `compile-engine-mismatch` | error | `surrealkit compile`: `[typegen] engine` names an engine minor other than the embedded one, so the document describes the embedded engine's behaviour. |
 | `field-reference-unrecognized` | error | A `REFERENCE` `ON DELETE` action is none of the known ones; `onDelete` is recorded as `ignore`. |
+| `field-id-components-mismatch` | error | The named parts an engine reports for a record id do not fit the kind of `id` (another count, a kind that is not a tuple, a component of another kind, a name no part can have, or `components` on another field). `idKeyNames` is left out. |
 | `object-without-fields` | error | On a SCHEMAFULL table, an `object` field (also under `option`/`\| null`, or the element of an `array`/`set`) that is not FLEXIBLE and has no declared fields. SurrealDB 3.2 and 3.3 refuse every undeclared key of it, so it holds only `{}` (evidence: `semantics/objects.surql`). A FLEXIBLE array opens its elements. |
 | `field-name-run-together` | warning | A top-level field name is an object field's name run straight into a lowercase word (`envelopealgorithm` beside `envelope`): perhaps a child path missing its dot. Heuristic. |
 | `definition-unsupported` | warning | INFO returned an entry in a category this contract does not model (e.g. models). |
 | `field-id-clauses-ignored` | warning | `DEFINE FIELD id` carries clauses other than `TYPE`. |
+| `field-id-components-ignored` | warning | Schema version 1 only: `DEFINE FIELD id` names the parts of the record id, which version 1 has no place for. The id is its plain tuple there; version 2 carries the names (`idKeyNames`). |
 | `field-computed-kind-undeclared` | warning | `COMPUTED` without `TYPE`. |
 | `field-value-input-conditional` | warning | `VALUE` reads `$value`/`$input` and has a fallback; conservative contract applied. |
 | `function-optional-arg-not-trailing` | warning | An optional argument precedes a required one. |
-| `definition-duplicate` | warning | The selected modules define the same entity more than once (section 1). |
+| `definition-duplicate` | warning (or error under `strict_duplicates` for cross-file `table`/`field`/`index`/`event`/`function`/`analyzer`) | The selected modules define the same entity more than once (section 1). |
 | `field-kind-undeclared` | info | A non-computed field has no `TYPE`. |
 | `field-parent-implicit` | info | A nested field's parent path is not declared. |
 | `assert-unrecognized` | info | `ASSERT` is outside the recognised subset. |
@@ -597,11 +646,12 @@ What 4.0.0 changes, relative to 3.3.0 (`structure-4.0`):
 | `compatibility` | the database's compatibility level | never copied |
 | Bucket `presign_nonce` | random for every definition | never copied |
 | Table `migrations` | `generation` counter, `guaranteed` and `migrations` lists | never copied |
+| Record id with named parts (`DEFINE FIELD id … TYPE [city: string, at: datetime]`; a parse error on 3.x) | the `id` field's `kind` is the tuple without the names (`[string, datetime]`) and its `components` lists them: `[{ "kind": "string", "name": "city", "position": 0 }, …]`, in position order. The parts are not listed as fields. Plain `INFO` writes the names in the `TYPE` text | `idKey` is the tuple and `idKeyNames` the names (section 5). A `components` list in another shape (an entry without a name, positions out of order, an unknown key) is `structure-unknown-key`; names that do not fit the kind are `field-id-components-mismatch`. On 3.x the key itself is `structure-unknown-key` |
 | Nested field whose parent is not declared | refused (`the field … it is nested in is not defined`), and so is a nested field in a field of type `any` | the `field-parent-implicit` diagnostic arises on 3.x only; the corpus declares the parent in `schema/05_declared_parent.v4.0.surql` |
 | Experimental capabilities | only `surrealism` is gated; `DEFINE BUCKET` needs none | none |
 
 Identical on both versions, and therefore not adapter concerns: field and table STRUCTURE
-keys, `option<T>` rendered as `none | T`, `IN` rendered as `INSIDE`, `[*]` rendered as
+keys (but for `components`, above), `option<T>` rendered as `none | T`, `IN` rendered as `INSIDE`, `[*]` rendered as
 `.*`, `{}` rendered as `{  }`, `0.0` as `0f`, `sequence::nextval` rendered as
 `` `sequence`::nextval ``, duration normalisation, element-field synthesis, event `what`
 (not `table`), field `table`, function names without `fn::`, analyzer function names
@@ -644,6 +694,7 @@ are never applied by the corpus.
 | `schema-gated/20_experimental_files.surql` | Buckets and bucket-bound file fields; needs `--allow-experimental=files` before 4.0. |
 | `schema-gated/30_relations.v3.3.surql` | `LIGHTWEIGHT` and `INLINE`; 3.3 and later. |
 | `schema-gated/31_module.v3.2.surql`, `31_module.v3.3.surql`, `31_module.v4.0.surql` | A Surrealism module in each version's spelling; needs `--allow-experimental=surrealism`. |
+| `schema-gated/32_named_ids.v4.0.surql` | Record ids whose parts are named: `reading` (`[city: string, at: datetime]`), `sample` (`[device: uuid, channel: int, at: datetime]`), and the relation `drawn_from` between them, whose tuple key (`[uuid, uuid]`) is unnamed because a relation refuses names; 4.0 only. |
 | `corpus.json` | The module list with each entry's engine and capability requirements. |
 | `rejected/` | Statements the engines reject, and the two hazards above. |
 | `semantics/` | Statement-by-statement behaviour evidence with `-- expect:` annotations (`expect[3.2]:` / `expect[3.3]:` for version-specific outcomes). |
@@ -652,14 +703,16 @@ are never applied by the corpus.
 
 Apply order: 3.2.x — `schema/01`…`10`, `schema-gated/05`, `20`, `31_module.v3.2`; 3.3.x —
 `schema/01`…`10`, `schema-gated/05`, `20`, `30`, `31_module.v3.3`; 4.0.x — `schema/01`…`10`
-(with `05_declared_parent.v4.0`), `schema-gated/20`, `30`, `31_module.v4.0`. Each statement is
-sent on its own to a fresh `corpus`/`corpus` database as root.
+(with `05_declared_parent.v4.0`), `schema-gated/20`, `30`, `31_module.v4.0`,
+`32_named_ids.v4.0`. Each statement is sent on its own to a fresh `corpus`/`corpus`
+database as root.
 
 Gated modules live outside `schema/` on purpose: SurrealKit's own suite
 (`schema_state::tests::splitting_and_preparing_agree_with_surrealdb`) applies every file
 under a `schema/` directory in the repository, alone, to a default-capability engine on
-every CI lane (embedded 4.0.0 and servers 3.2.4, 3.3.0 and 4.0.0), and checks that splitting
-and `OVERWRITE` preparation agree with SurrealDB. Every `schema/` file therefore has to be
+every CI lane (embedded 4.0.2 and a 4.0.2 server), and checks that splitting
+and `OVERWRITE` preparation agree with SurrealDB (and `32_named_ids.v4.0.surql` with them,
+by name, since every lane is a 4.0 engine). Every `schema/` file therefore has to be
 portable and free of duplicate definitions; the typegen corpus's files are applied after the
 files before them, because 4.0 refuses a nested field whose parent is not declared yet. The repository-wide splitter-parity test
 (`entity_keys_and_hashes_match_the_old_pipeline`) also compares the current splitter with
@@ -672,14 +725,18 @@ Snapshots were captured from `surreal` 3.2.4 (`surrealdb-3.2.4+20260803.93ab219`
 `--allow-experimental=files,surrealism`, and repeated with default capabilities for the
 `default-capabilities` reports. The 4.0.0 snapshot was captured from the embedded engine,
 SurrealKit's own `surrealdb` 4.0.0 dependency with `kv-mem`, and the embedded check applies
-the same files again.
+the same files again. `SURREALKIT_BLESS=1` on that check
+(`a_live_engine_agrees_with_its_snapshot_v2`) rewrites the snapshot of the embedded
+engine's version from what it reports, keeping each bucket's random `presign_nonce`, so a
+new module moves only the tables it defines; the two apply reports are counted by hand.
 
 Coverage of `INFO … STRUCTURE` against the corpus: every field property the contract uses
 (`kind`, `flexible`, `readonly`, `inline`, `default`, `default_always`, `value`,
 `computed`, `assert`, `reference`, `permissions`, `comment`) appears in the 3.3.0
 snapshot, as do the table properties `schemafull`, `kind` (normal, any, relation with and
 without endpoints, lightweight), `view`, `changefeed`, `drop`, `permissions` (all three
-forms), `comment`, and every database category except `models`.
+forms), `comment`, and every database category except `models`. The 4.0-only field
+property `components` appears in the 4.0.0 snapshot, on `reading` and `sample`.
 
 ## 18. Design rationale
 

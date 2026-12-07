@@ -16,7 +16,6 @@ test/live-engine.test.ts > live query engine behavior > exposes an unconfirmed c
 test/live-engine.test.ts > live query engine behavior > keeps two live queries on one connection isolated by query ID
 test/live-engine.test.ts > live query engine behavior > kills the query after interruption while a consumer is waiting
 test/live-engine.test.ts > live query engine behavior > kills the server registration if SDK attachment fails
-test/live-engine.test.ts > live query engine behavior > removes the registration when the SDK subscription kill rejects
 test/live-engine.test.ts > live query engine behavior > reports server KILLED even when the table is removed before the first pull
 test/live-engine.test.ts > live query engine behavior > uses parameterized WHERE and does not notify when an update stops matching
 test/live-engine.test.ts > live query engine behavior > uses the record user permissions and decodes the readAs row for CREATE and DELETE
@@ -44,4 +43,3 @@ test/watch-query-engine.test.ts > watchQuery on a disposable engine > marks a We
 test/watch-query-engine.test.ts > watchQuery on a disposable engine > publishes the authorized top result and refreshes when its winner exits
 test/watch-query-engine.test.ts > watchQuery on a disposable engine > reconciles permission loss and clears the old identity on invalidate
 test/watch-query-engine.test.ts > watchQuery on a disposable engine > refreshes for an edge-only change and releases every registration
-test/watch-query-engine.test.ts > watchQuery on a disposable engine > rejects a mismatched session owner before registering or reading

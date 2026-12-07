@@ -457,3 +457,50 @@ fn compile_passes_acknowledged_error_codes() {
 	let json = fs::read_to_string(tmp.path().join("out/schema.json")).expect("schema.json");
 	assert!(json.contains("param-value-nondeterministic"), "{json}");
 }
+
+#[test]
+fn compile_and_sync_and_typegen_honor_strict_duplicates_before_connecting() {
+	let tmp = tempfile::TempDir::new().expect("tempdir");
+	write(
+		&tmp.path().join("database/modules/core/schema/001_core.surql"),
+		"DEFINE TABLE reading SCHEMAFULL;\nDEFINE FIELD level ON reading TYPE int;\n",
+	);
+	write(
+		&tmp.path().join("database/modules/extra/schema/001_extra.surql"),
+		"DEFINE FIELD level ON reading TYPE int;\n",
+	);
+	write(
+		&tmp.path().join("surrealkit.toml"),
+		"[schema.core]\n[schema.extra]\ndepends_on = [\"core\"]\n[typegen]\nschema_version = 2\njson = \"out/schema.json\"\n",
+	);
+
+	// Default compiles without error.
+	let (code, text) = surrealkit(tmp.path(), &["compile"]);
+	assert_eq!(code, Some(0), "{text}");
+
+	// `--strict-duplicates` fails compile, sync (before connecting), and typegen (before connecting).
+	let (code, text) = surrealkit(tmp.path(), &["compile", "--strict-duplicates"]);
+	assert_eq!(code, Some(1), "{text}");
+	assert!(text.contains("definition-duplicate"), "{text}");
+
+	let (code, text) = surrealkit(tmp.path(), &["sync", "--strict-duplicates"]);
+	assert_ne!(code, Some(0), "{text}");
+	assert!(text.contains("field level ON reading"), "{text}");
+	assert!(!text.contains("127.0.0.1:1"), "must fail before connecting: {text}");
+
+	let (code, text) = surrealkit(tmp.path(), &["typegen", "--strict-duplicates"]);
+	assert_ne!(code, Some(0), "{text}");
+	assert!(text.contains("field level ON reading"), "{text}");
+	assert!(!text.contains("127.0.0.1:1"), "must fail before connecting: {text}");
+
+	// `[definitions] strict_duplicates = true` enforces the same without CLI flags.
+	write(
+		&tmp.path().join("surrealkit.toml"),
+		"[definitions]\nstrict_duplicates = true\n[schema.core]\n[schema.extra]\ndepends_on = [\"core\"]\n[typegen]\nschema_version = 2\njson = \"out/schema.json\"\n",
+	);
+	for args in [&["compile"][..], &["sync"][..], &["typegen"][..]] {
+		let (code, text) = surrealkit(tmp.path(), args);
+		assert_ne!(code, Some(0), "{args:?}: {text}");
+		assert!(!text.contains("127.0.0.1:1"), "{args:?} must fail before connecting: {text}");
+	}
+}

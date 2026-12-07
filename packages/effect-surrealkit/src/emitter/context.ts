@@ -145,6 +145,19 @@ export const profileFor = (options: EmitterOptions, key: string): Profile => {
 	};
 };
 
+/**
+ * The profile a table's record-id key is printed with, and with it every
+ * named part of the key as a field of the table's rows: the integer profile
+ * set for `<table>.id`, and SDK datetimes whatever the datetime profile.
+ * A key is checked against the SDK value it decodes from (`sameKey`), so
+ * the lossy Effect DateTime would differ from every valid key; and a part
+ * is the same value in the id and in the row, so both use one schema.
+ */
+export const idProfile = (options: EmitterOptions, table: string): Profile => ({
+	...profileFor(options, `${table}.id`),
+	datetime: 'sdk',
+});
+
 /** True when a kind admits NONE on its own (`any`, or no TYPE at all). */
 export const admitsNoneKind = (kind: Kind | undefined): boolean =>
 	kind === undefined || kind.kind === 'any' || kind.kind === 'none';

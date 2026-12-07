@@ -212,6 +212,10 @@ enum Commands {
 		/// only file-level hashes are tracked.
 		#[arg(long)]
 		allow_all_statements: bool,
+		/// Fail when table, field, index, event, function, or analyzer definitions
+		/// span multiple schema files. Same as `[definitions] strict_duplicates`.
+		#[arg(long)]
+		strict_duplicates: bool,
 	},
 	/// Plan, run and roll back reviewed schema migrations.
 	#[command(arg_required_else_help = true)]
@@ -344,6 +348,10 @@ enum Commands {
 		/// `compile`) instead of a database. Nothing connects.
 		#[arg(long, value_name = "SCHEMA_JSON")]
 		from: Option<PathBuf>,
+		/// Fail when table, field, index, event, function, or analyzer definitions
+		/// span multiple schema files. Same as `[definitions] strict_duplicates`.
+		#[arg(long)]
+		strict_duplicates: bool,
 	},
 	/// Compile the schema modules to schema document v2 without a database.
 	///
@@ -374,6 +382,10 @@ enum Commands {
 		/// `[typegen] experimental`: surrealism, and files and gql, which change nothing.
 		#[arg(long = "allow-experimental", value_name = "FEATURE", value_delimiter = ',')]
 		allow_experimental: Vec<String>,
+		/// Fail when table, field, index, event, function, or analyzer definitions
+		/// span multiple schema files. Same as `[definitions] strict_duplicates`.
+		#[arg(long)]
+		strict_duplicates: bool,
 	},
 }
 
@@ -533,6 +545,7 @@ async fn run_offline(args: &Cli) -> Result<bool> {
 			check,
 			lenient,
 			allow_experimental,
+			strict_duplicates,
 		} => {
 			warn_unused_connection_flags("compile", args);
 			let project = ProjectConfig::load(None)?;
@@ -566,6 +579,7 @@ async fn run_offline(args: &Cli) -> Result<bool> {
 						vars: build_project_vars(&raw_vars, None)?,
 					},
 					expected_engine: typegen_cfg.engine.clone(),
+					strict_duplicates: *strict_duplicates || project.definitions.strict_duplicates,
 				},
 				&TypegenOpts {
 					out: out.clone().or(typegen_cfg.json_path()?),
@@ -595,6 +609,7 @@ async fn run_offline(args: &Cli) -> Result<bool> {
 			strict,
 			no_generated_at,
 			from: Some(from),
+			strict_duplicates: _,
 		} => {
 			warn_unused_connection_flags("typegen --from", args);
 			let mut typegen_cfg = surrealkit::variables::load_typegen_config(None)?;
@@ -973,7 +988,9 @@ async fn run(args: Cli) -> Result<i32> {
 			allow_shared_prune,
 			allow_empty_prune,
 			allow_all_statements,
+			strict_duplicates,
 		} => {
+			let strict_duplicates = strict_duplicates || project.definitions.strict_duplicates;
 			let typegen_cfg = surrealkit::variables::load_typegen_config(None)?;
 			let typegen_ts_out = typegen_cfg.typescript_path()?;
 			let typegen_json_out = typegen_cfg.json_path()?;
@@ -1015,6 +1032,11 @@ async fn run(args: Cli) -> Result<i32> {
 					}
 				}
 			}
+			if strict_duplicates {
+				let all_files: Vec<&surrealkit::schema_state::SchemaFile> =
+					filesystem_sources.values().flat_map(|(_, files)| files.iter()).collect();
+				surrealkit::compile::reject_strict_duplicates(&all_files, allow_all_statements)?;
+			}
 
 			let mut results: Vec<PairResult> = Vec::new();
 			'targets: for target in selection.targets() {
@@ -1054,6 +1076,7 @@ async fn run(args: Cli) -> Result<i32> {
 						typegen_schema_version,
 						typegen_emitters: typegen_emitters.clone(),
 						typegen_acknowledge: typegen_acknowledge.clone(),
+						strict_duplicates,
 					};
 					let outcome =
 						sync::run_sync_with_filesystem_sources(&db, opts, layout, files).await;
@@ -1355,7 +1378,9 @@ async fn run(args: Cli) -> Result<i32> {
 			strict,
 			no_generated_at,
 			from: _,
+			strict_duplicates,
 		} => {
+			let strict_duplicates = strict_duplicates || project.definitions.strict_duplicates;
 			let mut typegen_cfg = surrealkit::variables::load_typegen_config(None)?;
 			if let Some(typescript) = typescript {
 				// A file on the command line wins outright; a directory still takes
@@ -1368,6 +1393,22 @@ async fn run(args: Cli) -> Result<i32> {
 			let ts_out = typegen_cfg.typescript_path()?;
 			let json_out = typegen_cfg.json_path()?;
 			let target = selection.typegen_target(schema_selection_used)?;
+			if strict_duplicates {
+				let mut all_files = Vec::new();
+				for module in selection.modules_for(target) {
+					let layout = project.layout_for(&folder, &module);
+					let schema_dir = layout.schema_dir();
+					if schema_dir.exists() {
+						all_files.extend(surrealkit::schema_state::collect_schema_files_at(
+							layout.folder(),
+							&schema_dir,
+						)?);
+					}
+				}
+				let file_refs: Vec<&surrealkit::schema_state::SchemaFile> =
+					all_files.iter().collect();
+				surrealkit::compile::reject_strict_duplicates(&file_refs, false)?;
+			}
 			let db = connect(target.cfg()).await?;
 			if json {
 				// The schema document is this command's data, so under --json it

@@ -13,11 +13,16 @@ import {
 } from 'effect';
 import { TestClock } from 'effect/testing';
 import {
+	type BoundQuery,
 	DateTime,
-	ExpressionError,
 	GeometryCollection,
 	GeometryPoint,
 	RecordId,
+	Surreal,
+	SurrealAlreadyExistsError,
+	SurrealQueryError,
+	SurrealServerInternalError,
+	SurrealThrownError,
 } from 'surrealdb';
 import { describe, expect, it } from 'vitest';
 
@@ -104,65 +109,72 @@ const transactionRefusal = (sql: string): string | undefined => {
 	return undefined;
 };
 
-/** An SDK stand-in that records each request and answers with `answer`. */
+/**
+ * An SDK stand-in that records each request and answers with `answer`: a
+ * Promise client whose `runEffect` runs the client's Effect on a `Surreal`
+ * service of `query`, `queryAnswers` and `transaction`.
+ */
 const fake = (answer: (call: Call) => Promise<unknown>) => {
 	const calls: Array<Call> = [];
-	const db = {
-		query: (sql: string, bindings: Record<string, unknown> = {}) => {
-			let signal: AbortSignal | undefined;
-			let retry: unknown;
-			const request = {
-				signal(value: AbortSignal | undefined) {
-					signal = value;
-					return request;
-				},
-				retry(value: unknown) {
-					retry = value;
-					return request;
-				},
-				// biome-ignore lint/suspicious/noThenProperty: the SDK's query is a thenable
-				then(
-					resolve: (value: unknown) => unknown,
-					reject: (reason: unknown) => unknown,
-				) {
-					const call = {
-						sql,
-						bindings,
-						atomic: false,
-						retry,
-						signal,
-					};
-					calls.push(call);
-					return answer(call).then(resolve, reject);
-				},
-			};
-			return request;
-		},
-		transaction: (
-			queries: ReadonlyArray<{
-				readonly query: string;
-				readonly bindings: Record<string, unknown>;
-			}>,
-			options?: {
-				readonly retry?: unknown;
-				readonly signal?: AbortSignal;
+	let signal: AbortSignal | undefined;
+	const sent = (call: Call) =>
+		Effect.tryPromise({
+			try: () => {
+				calls.push(call);
+				return answer(call);
 			},
-		) => {
+			catch: (error) => error,
+		});
+	const service = {
+		query: (query: BoundQuery) =>
+			sent({
+				sql: query.query,
+				bindings: query.bindings as Record<string, unknown>,
+				atomic: false,
+				retry: undefined,
+				signal,
+			}),
+		queryAnswers: (query: BoundQuery) =>
+			sent({
+				sql: query.query,
+				bindings: query.bindings as Record<string, unknown>,
+				atomic: false,
+				retry: undefined,
+				signal,
+			}).pipe(
+				Effect.map((values) =>
+					(values as ReadonlyArray<unknown>).map((value) => ({
+						ok: true,
+						value,
+					})),
+				),
+			),
+		transaction: (queries: ReadonlyArray<BoundQuery>) => {
 			const [first] = queries;
 			const refusal = transactionRefusal(first?.query ?? '');
-			if (refusal !== undefined) {
-				return Promise.reject(new ExpressionError(refusal));
-			}
-			const call = {
+			if (refusal !== undefined) return Effect.fail(new Error(refusal));
+			return sent({
 				sql: first?.query ?? '',
-				bindings: first?.bindings ?? {},
+				bindings: (first?.bindings ?? {}) as Record<string, unknown>,
 				atomic: true,
-				retry: options?.retry,
-				signal: options?.signal,
+				retry: undefined,
+				signal,
 				request: first,
-			};
-			calls.push(call);
-			return answer(call);
+			});
+		},
+	};
+	const db = {
+		runEffect: <A, E>(
+			program: Effect.Effect<A, E, Surreal>,
+			options?: { readonly signal?: AbortSignal | undefined },
+		) => {
+			signal = options?.signal;
+			return Effect.runPromise(
+				Effect.provideService(program, Surreal, service as never),
+				options?.signal === undefined
+					? undefined
+					: { signal: options.signal },
+			);
 		},
 	};
 	return { calls, client: makeClient(db as unknown as Queryable), db };
@@ -171,8 +183,35 @@ const fake = (answer: (call: Call) => Promise<unknown>) => {
 const failure = <A, E>(effect: Effect.Effect<A, E>): Promise<E> =>
 	Effect.runPromise(Effect.flip(effect));
 
-const serverError = (message: string, fields: Record<string, unknown>) =>
-	Object.assign(new Error(message), fields);
+/** A server's error, as the SDK reports it. */
+const serverError = (message: string, fields: Record<string, unknown>) => {
+	const base = { code: -32000, message, statement: undefined };
+	if (fields.isTransactionConflict === true)
+		return new SurrealQueryError({
+			...base,
+			details: { kind: 'TransactionConflict' },
+		});
+	switch (fields.kind) {
+		case 'Thrown':
+			return new SurrealThrownError({ ...base, details: undefined });
+		case 'AlreadyExists':
+			return new SurrealAlreadyExistsError({
+				...base,
+				details: fields.details as never,
+			});
+		case 'Query':
+			return new SurrealQueryError({
+				...base,
+				details: fields.details as never,
+			});
+		default:
+			return new SurrealServerInternalError({
+				...base,
+				kind: String(fields.kind ?? 'Internal'),
+				details: undefined,
+			});
+	}
+};
 
 const add = make({
 	name: 'add',
@@ -354,6 +393,176 @@ describe('run', () => {
 		);
 		// Not a request failure: the request ran, and the text threw.
 		expect(error).not.toBeInstanceOf(StatementRequestError);
+	});
+
+	it('reads a THROW an event raised: the reason alone, matched against the declared messages, with the events it passed through', async () => {
+		// As SurrealDB 4.0 reports it (test/conformance.test.ts, "a THROW
+		// inside an event"): Internal, the event named in front.
+		const inEvent = (message: string) =>
+			serverError(message, { kind: 'Internal' });
+		const one = await failure(
+			fake(() =>
+				Promise.reject(
+					inEvent(
+						'Error while processing event guard: An error occurred: Not the owner',
+					),
+				),
+			).client.run(guarded, { boundOwner: 'x' }),
+		);
+		expect(one).toBeInstanceOf(StatementThrown);
+		expect(one).toMatchObject({
+			statement: 'guarded',
+			reason: 'Not the owner',
+			message: 'Not the owner',
+			event: 'guard',
+			events: ['guard'],
+		});
+
+		// An event whose write fired another: the innermost reason is the
+		// one matched, and the first event is the statement's own.
+		const nested = new Error('query failed', {
+			cause: inEvent(
+				'Error while processing event accept: Error while processing event forward: Error while processing event guard: An error occurred: Not the owner',
+			),
+		});
+		expect(
+			await failure(
+				fake(() => Promise.reject(nested)).client.run(guarded, {
+					boundOwner: 'x',
+				}),
+			),
+		).toMatchObject({
+			_tag: 'StatementThrown',
+			reason: 'Not the owner',
+			event: 'accept',
+			events: ['accept', 'forward', 'guard'],
+		});
+
+		// A THROW of the statement itself carries no event.
+		const own = await failure(
+			fake(() =>
+				Promise.reject(
+					serverError('An error occurred: Not the owner', {
+						kind: 'Thrown',
+					}),
+				),
+			).client.run(guarded, { boundOwner: 'x' }),
+		);
+		expect('event' in own).toBe(false);
+		expect('events' in own).toBe(false);
+	});
+
+	it('maps an undeclared THROW an event raised to its own error, unwrapped, with the event', async () => {
+		const other = serverError(
+			'Error while processing event forward: Error while processing event guard: An error occurred: item_empty',
+			{ kind: 'Internal' },
+		);
+		const error = await failure(
+			fake(() => Promise.reject(other)).client.run(guarded, {
+				boundOwner: 'x',
+			}),
+		);
+		expect(error).toBeInstanceOf(StatementUnexpectedThrow);
+		expect(error).toMatchObject({
+			statement: 'guarded',
+			reason: 'item_empty',
+			event: 'forward',
+			events: ['forward', 'guard'],
+			cause: other,
+		});
+		// The display stays the statement and the fixed message.
+		expect(JSON.parse(JSON.stringify(error))).toStrictEqual({
+			_tag: 'StatementUnexpectedThrow',
+			statement: 'guarded',
+			message: '`guarded` threw a message it does not declare',
+		});
+	});
+
+	it('reads an event’s message from the left, so a reason keeps text of its own that looks like a prefix', async () => {
+		const classified = async (message: string, kind = 'Internal') =>
+			failure(
+				fake(() =>
+					Promise.reject(serverError(message, { kind })),
+				).client.run(guarded, { boundOwner: 'x' }),
+			);
+		// The reason contains the THROW prefix.
+		expect(
+			await classified(
+				'Error while processing event guard: An error occurred: seen: An error occurred: Not the owner',
+			),
+		).toMatchObject({
+			_tag: 'StatementUnexpectedThrow',
+			reason: 'seen: An error occurred: Not the owner',
+			events: ['guard'],
+		});
+		// The reason looks like another event's report.
+		expect(
+			await classified(
+				'Error while processing event guard: An error occurred: Error while processing event x: An error occurred: Not the owner',
+			),
+		).toMatchObject({
+			_tag: 'StatementUnexpectedThrow',
+			reason: 'Error while processing event x: An error occurred: Not the owner',
+			events: ['guard'],
+		});
+		// A name with a colon and no space after it is a name.
+		expect(
+			await classified(
+				'Error while processing event odd:name: An error occurred: Not the owner',
+			),
+		).toMatchObject({
+			_tag: 'StatementThrown',
+			reason: 'Not the owner',
+			event: 'odd:name',
+		});
+		// A statement's own THROW of such a text is not an event's.
+		const own = await classified(
+			'An error occurred: Error while processing event guard: An error occurred: Not the owner',
+			'Thrown',
+		);
+		expect(own).toMatchObject({
+			_tag: 'StatementUnexpectedThrow',
+			reason: 'Error while processing event guard: An error occurred: Not the owner',
+		});
+		expect('event' in own).toBe(false);
+	});
+
+	it('leaves an event failure that is not a THROW, and a message the server did not report, a request error', async () => {
+		for (const error of [
+			// A duplicate on a unique index, raised by a write of the event.
+			serverError(
+				"Error while processing event copy: Database index `uq_email` already contains 'k@x.io', with record `audit:1`",
+				{ kind: 'Internal' },
+			),
+			// A failed cast in the event's body.
+			serverError(
+				"Error while processing event raises: Could not cast into `int` using input `'x'`",
+				{ kind: 'Internal' },
+			),
+			// A value the failure quotes cannot make it a THROW, declared
+			// or not: only what follows the event's name is read.
+			serverError(
+				"Error while processing event copy: Database index `uq_email` already contains 'x: An error occurred: Not the owner",
+				{ kind: 'Internal' },
+			),
+			// Nor can an event name the engine writes unescaped.
+			serverError(
+				'Error while processing event odd: name: An error occurred: Not the owner',
+				{ kind: 'Internal' },
+			),
+			// The same text from something other than the server.
+			new Error(
+				'Error while processing event guard: An error occurred: Not the owner',
+			),
+		]) {
+			const classified = await failure(
+				fake(() => Promise.reject(error)).client.run(guarded, {
+					boundOwner: 'x',
+				}),
+			);
+			expect(classified).toBeInstanceOf(StatementRequestError);
+			expect(classified).toMatchObject({ cause: error });
+		}
 	});
 
 	it('says where a declared THROW comes from when its part records it', async () => {

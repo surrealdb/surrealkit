@@ -21,7 +21,7 @@ import {
 	schemaProblems,
 } from '../src/analyze/index.js';
 import { declaredNames, decodeDocument } from '../src/emitter/index.js';
-import { readJson } from './documents.js';
+import { compiledPath, readJson } from './documents.js';
 
 const bindsDocument = join(import.meta.dirname, 'fixtures', 'binds.v2.json');
 const declared = async (): Promise<DeclaredNames> =>
@@ -84,6 +84,49 @@ describe('schemaProblems', () => {
 		).toEqual([
 			'q:1: compares `statoin` of `gauge`, which declares no such field (undeclaredField)',
 			'q:2: passes argument 2 to `fn::scaled`, which takes 1 argument (extraArgument)',
+		]);
+	});
+
+	it('knows the named parts of a record id as fields of its table', async () => {
+		// `DEFINE FIELD id ON reading TYPE [city: string, at: datetime]` on a
+		// SCHEMAFULL table: SurrealDB answers `city` and `at` in every row.
+		const names = declaredNames(
+			await Effect.runPromise(
+				decodeDocument(readJson(compiledPath('corpus'))),
+			),
+		);
+		expect(names.detail?.tables.reading).toEqual({
+			fields: {
+				city: { kind: 'string', rejectsNone: true },
+				at: { kind: 'datetime', rejectsNone: true },
+				celsius: { kind: 'float', rejectsNone: true },
+			},
+			acceptsUndeclared: false,
+			idKey: '[string, datetime]',
+		});
+		expect(Object.keys(names.detail?.tables.sample?.fields ?? {})).toEqual([
+			'device',
+			'channel',
+			'at',
+			'level',
+		]);
+		// An unnamed tuple key gives its table no such field.
+		expect(names.detail?.tables.id_array?.fields).toEqual({});
+		expect(
+			texts(
+				schemaProblems(
+					[
+						{
+							name: 'q',
+							sql: 'SELECT city, at, celsius FROM reading WHERE city = $city AND at >= $start;\nSELECT town FROM reading;\nSELECT city FROM id_array;',
+						},
+					],
+					names,
+				),
+			),
+		).toEqual([
+			'q:2: selects `town` of `reading`, which declares no such field (undeclaredField)',
+			'q:3: selects `city` of `id_array`, which declares no such field (undeclaredField)',
 		]);
 	});
 

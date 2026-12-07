@@ -9,30 +9,26 @@
  * version and asserts both, so a run on either engine fails when the engine
  * stops behaving as recorded here.
  */
-import {
-	DateTime,
-	Decimal,
-	Duration,
-	Features,
-	RecordId,
-	type Surreal,
-	type SurrealSession,
-	Table,
-	UnsupportedFeatureError,
-} from 'surrealdb';
+import { DateTime, Decimal, Duration, RecordId, Table } from 'surrealdb';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
 	conflictingIndex,
+	eventThrow,
+	isConflict,
 	isRecordExists,
+	serverKind,
+	UnsupportedCapability,
 } from '../src/client/internal/classify.js';
 import * as S from '../src/index.js';
 import { idRange, param, select } from '../src/statement/index.js';
 import {
+	type Db,
 	type Engine,
 	engineConfigured,
 	engineSkipReason,
 	interactiveTransactions,
+	type Session,
 	startEngine,
 	within,
 } from './engine.js';
@@ -47,15 +43,15 @@ if (!engineConfigured) {
 
 describe.skipIf(!engineConfigured)('engine conformance', () => {
 	let engine: Engine;
-	let db: Surreal;
+	let db: Db;
 
 	/** The results of one request, one entry per SurrealQL statement. */
 	const query = (
 		sql: string,
 		bindings?: Record<string, unknown>,
-		session: Pick<SurrealSession, 'query'> = db,
+		session: Pick<Db, 'query'> = db,
 	): Promise<unknown[]> =>
-		within(Promise.resolve(session.query<unknown[]>(sql, bindings)));
+		within(Promise.resolve(session.query(sql, bindings)));
 
 	beforeAll(async () => {
 		engine = await startEngine();
@@ -148,7 +144,7 @@ describe.skipIf(!engineConfigured)('engine conformance', () => {
 					]),
 				),
 			).rejects.toMatchObject({
-				kind: 'Thrown',
+				_tag: 'SurrealThrownError',
 				message: 'An error occurred: stop here',
 			});
 			expect(await query('SELECT * FROM tx:two;')).toStrictEqual([[]]);
@@ -156,20 +152,22 @@ describe.skipIf(!engineConfigured)('engine conformance', () => {
 
 		it('a THROW outside a transaction carries the same message', async () => {
 			await expect(query("THROW 'plain';")).rejects.toMatchObject({
-				kind: 'Thrown',
+				_tag: 'SurrealThrownError',
 				message: 'An error occurred: plain',
 			});
 		});
 
 		it('the SDK refuses a RETURN that another statement follows, before sending', async () => {
-			const refused =
-				/RETURN statement which is followed by another statement/;
+			const refused = {
+				_tag: 'SurrealEncodeError',
+				cause: { reason: 'return-before-end', index: 0 },
+			};
 			await expect(
 				within(db.transaction(['RETURN 1;', '2;'])),
-			).rejects.toThrow(refused);
+			).rejects.toMatchObject(refused);
 			await expect(
 				within(db.transaction(['RETURN 1; 2;'])),
-			).rejects.toThrow(refused);
+			).rejects.toMatchObject(refused);
 		});
 
 		it('accepts a RETURN as the last statement', async () => {
@@ -190,7 +188,7 @@ describe.skipIf(!engineConfigured)('engine conformance', () => {
 
 		it('a protected name cannot be bound or defined', async () => {
 			const refused = {
-				kind: 'Validation',
+				_tag: 'SurrealValidationError',
 				message: "'auth' is a protected variable and cannot be set",
 			};
 			await expect(
@@ -219,7 +217,7 @@ describe.skipIf(!engineConfigured)('engine conformance', () => {
 
 		it('reading a table that does not exist is an error', async () => {
 			const missing = {
-				kind: 'NotFound',
+				_tag: 'SurrealNotFoundError',
 				message: "The table 'no_such_table' does not exist",
 			};
 			await expect(
@@ -995,11 +993,10 @@ describe.skipIf(!engineConfigured)('engine conformance', () => {
 		}
 		const shapeOf = (error: unknown): Shape => {
 			if (!(error instanceof Error)) throw error;
-			const { kind, details } = error as Error & {
-				readonly kind?: unknown;
+			const { details } = error as Error & {
 				readonly details?: unknown;
 			};
-			return { kind, details, message: error.message };
+			return { kind: serverKind(error), details, message: error.message };
 		};
 		/** The error of a request that must fail, as the engine reports it. */
 		const failureOf = async (
@@ -1261,6 +1258,164 @@ describe.skipIf(!engineConfigured)('engine conformance', () => {
 				kind: 'Query',
 				details: { kind: 'NotExecuted' },
 			});
+		});
+	});
+
+	describe('a THROW inside an event', () => {
+		/** The kind and message of a request that must fail. */
+		const failureOf = async (
+			sql: string,
+		): Promise<{ readonly kind: unknown; readonly message: string }> => {
+			try {
+				await query(sql);
+			} catch (error) {
+				if (!(error instanceof Error)) throw error;
+				return { kind: serverKind(error), message: error.message };
+			}
+			throw new Error(`expected \`${sql}\` to fail`);
+		};
+
+		beforeAll(async () => {
+			await query(`
+				DEFINE TABLE ev_entry SCHEMAFULL;
+				DEFINE FIELD n ON ev_entry TYPE int;
+				DEFINE EVENT guard ON ev_entry WHEN $event = 'CREATE' THEN { IF $after.n < 0 { THROW 'entry_negative' } };
+				DEFINE TABLE ev_post SCHEMAFULL;
+				DEFINE FIELD n ON ev_post TYPE int;
+				DEFINE EVENT forward ON ev_post WHEN $event = 'CREATE' THEN { CREATE ev_entry SET n = $after.n };
+				DEFINE TABLE ev_request SCHEMAFULL;
+				DEFINE FIELD n ON ev_request TYPE int;
+				DEFINE EVENT accept ON ev_request WHEN $event = 'CREATE' THEN { CREATE ev_post SET n = $after.n };
+				DEFINE FUNCTION fn::ev_refuse() { THROW 'refused_by_function' };
+				DEFINE TABLE ev_call SCHEMAFULL;
+				DEFINE EVENT via_function ON ev_call THEN { fn::ev_refuse() };
+				DEFINE TABLE ev_quoted SCHEMAFULL;
+				DEFINE EVENT \`odd: name\` ON ev_quoted THEN { THROW 'quoted_name' };
+				DEFINE TABLE ev_value SCHEMAFULL;
+				DEFINE EVENT object_value ON ev_value THEN { THROW { code: 'x', n: 1 } };
+				DEFINE TABLE ev_text SCHEMAFULL;
+				DEFINE EVENT prefix_text ON ev_text THEN { THROW 'seen: An error occurred: inner' };
+			`);
+		});
+
+		it('is an Internal error that names the event in front of the THROW message, where a THROW of the statement itself is Thrown', async () => {
+			const inEvent = await failureOf('CREATE ev_entry:1 SET n = -1;');
+			expect(inEvent).toStrictEqual({
+				kind: 'Internal',
+				message:
+					'Error while processing event guard: An error occurred: entry_negative',
+			});
+			expect(eventThrow(inEvent.message)).toStrictEqual({
+				events: ['guard'],
+				reason: 'entry_negative',
+			});
+			const own = await failureOf("THROW 'entry_negative';");
+			expect(own).toStrictEqual({
+				kind: 'Thrown',
+				message: 'An error occurred: entry_negative',
+			});
+			expect(eventThrow(own.message)).toBeUndefined();
+			// The write the event refused is not there.
+			expect(await query('SELECT * FROM ev_entry;')).toStrictEqual([[]]);
+		});
+
+		it('names every event the failure passes through, outermost first, when an event’s write fires another event', async () => {
+			const two = await failureOf('CREATE ev_post:1 SET n = -1;');
+			expect(two).toStrictEqual({
+				kind: 'Internal',
+				message:
+					'Error while processing event forward: Error while processing event guard: An error occurred: entry_negative',
+			});
+			expect(eventThrow(two.message)).toStrictEqual({
+				events: ['forward', 'guard'],
+				reason: 'entry_negative',
+			});
+			const three = await failureOf('CREATE ev_request:1 SET n = -1;');
+			expect(three).toStrictEqual({
+				kind: 'Internal',
+				message:
+					'Error while processing event accept: Error while processing event forward: Error while processing event guard: An error occurred: entry_negative',
+			});
+			expect(eventThrow(three.message)).toStrictEqual({
+				events: ['accept', 'forward', 'guard'],
+				reason: 'entry_negative',
+			});
+			// Nothing any of the events wrote remains, nor the first write.
+			expect(
+				await query(
+					'SELECT * FROM ev_request; SELECT * FROM ev_post; SELECT * FROM ev_entry;',
+				),
+			).toStrictEqual([[], [], []]);
+		});
+
+		it('reports a THROW of a function the event calls as the event’s own', async () => {
+			const shape = await failureOf('CREATE ev_call:1;');
+			expect(shape).toStrictEqual({
+				kind: 'Internal',
+				message:
+					'Error while processing event via_function: An error occurred: refused_by_function',
+			});
+			expect(eventThrow(shape.message)).toStrictEqual({
+				events: ['via_function'],
+				reason: 'refused_by_function',
+			});
+		});
+
+		it('writes an event name that needs quoting as it is, and a thrown value that is not a string as SurrealQL', async () => {
+			const quoted = await failureOf('CREATE ev_quoted:1;');
+			expect(quoted.message).toBe(
+				'Error while processing event odd: name: An error occurred: quoted_name',
+			);
+			// Nothing marks where such a name ends, so it is not read.
+			expect(eventThrow(quoted.message)).toBeUndefined();
+			const value = await failureOf('CREATE ev_value:1;');
+			expect(eventThrow(value.message)?.events).toStrictEqual([
+				'object_value',
+			]);
+			// How a thrown object is written is pinned on SurrealDB 4 only.
+			if (engine.majorVersion >= 4) {
+				expect(value.message).toBe(
+					"Error while processing event object_value: An error occurred: { code: 'x', n: 1 }",
+				);
+				expect(eventThrow(value.message)?.reason).toBe(
+					"{ code: 'x', n: 1 }",
+				);
+			}
+		});
+
+		it('keeps a thrown text that itself contains the THROW prefix whole', async () => {
+			const shape = await failureOf('CREATE ev_text:1;');
+			expect(shape.message).toBe(
+				'Error while processing event prefix_text: An error occurred: seen: An error occurred: inner',
+			);
+			expect(eventThrow(shape.message)).toStrictEqual({
+				events: ['prefix_text'],
+				reason: 'seen: An error occurred: inner',
+			});
+		});
+
+		it('in a transaction the event’s failure is the result of the statement whose write fired it', async () => {
+			const responses = await within(
+				db
+					.query(
+						'BEGIN; CREATE ev_entry:2 SET n = 1; CREATE ev_entry:3 SET n = -1; COMMIT;',
+					)
+					.responses(),
+			);
+			const errors = responses.map((response) =>
+				response.success || !(response.error instanceof Error)
+					? undefined
+					: {
+							kind: serverKind(response.error),
+							message: response.error.message,
+						},
+			);
+			expect(errors[2]).toStrictEqual({
+				kind: 'Internal',
+				message:
+					'Error while processing event guard: An error occurred: entry_negative',
+			});
+			expect(await query('SELECT * FROM ev_entry;')).toStrictEqual([[]]);
 		});
 	});
 
@@ -1575,7 +1730,7 @@ describe.skipIf(!engineConfigured)('engine conformance', () => {
 	});
 
 	describe('permissions, as a record user', () => {
-		let user: SurrealSession;
+		let user: Session;
 		const asUser = (sql: string) => query(sql, undefined, user);
 
 		beforeAll(async () => {
@@ -2013,7 +2168,7 @@ describe.skipIf(!engineConfigured)('engine conformance', () => {
 					].join('\n'),
 				).catch((error: unknown) => error),
 			).toMatchObject({
-				kind: 'Thrown',
+				_tag: 'SurrealThrownError',
 				message: 'An error occurred: never',
 			});
 			expect(
@@ -2041,7 +2196,7 @@ describe.skipIf(!engineConfigured)('engine conformance', () => {
 				query(
 					"IF true { THROW 'stop' }; CREATE after_throw:one SET n = 1;",
 				),
-			).rejects.toMatchObject({ kind: 'Thrown' });
+			).rejects.toMatchObject({ _tag: 'SurrealThrownError' });
 			expect(
 				await query('SELECT VALUE id FROM after_throw;'),
 			).toStrictEqual([[new RecordId('after_throw', 'one')]]);
@@ -2054,7 +2209,7 @@ describe.skipIf(!engineConfigured)('engine conformance', () => {
 					"{ CREATE in_block:a SET n = 1; IF true { THROW 'stop' }; CREATE in_block:b SET n = 1; 7 }; CREATE in_block:c SET n = 1;",
 				),
 			).rejects.toMatchObject({
-				kind: 'Thrown',
+				_tag: 'SurrealThrownError',
 				message: 'An error occurred: stop',
 			});
 			expect(await query('SELECT VALUE id FROM in_block;')).toStrictEqual(
@@ -2133,7 +2288,7 @@ describe.skipIf(!engineConfigured)('engine conformance', () => {
 			const shadowed = query('IF true { LET $value = 1; $value };');
 			if (engine.majorVersion >= 4) {
 				await expect(shadowed).rejects.toMatchObject({
-					kind: 'Validation',
+					_tag: 'SurrealValidationError',
 					message:
 						"'value' is a protected variable and cannot be set",
 				});
@@ -2173,10 +2328,7 @@ describe.skipIf(!engineConfigured)('engine conformance', () => {
 			if (!interactiveTransactions) {
 				await expect(
 					within(db.beginTransaction()),
-				).rejects.toMatchObject({
-					constructor: UnsupportedFeatureError,
-					feature: Features.Transactions,
-				});
+				).rejects.toBeInstanceOf(UnsupportedCapability);
 				return;
 			}
 			await query(
@@ -2199,10 +2351,7 @@ describe.skipIf(!engineConfigured)('engine conformance', () => {
 					await within(tx.commit());
 					return 'committed';
 				} catch (error) {
-					return (error as { isTransactionConflict?: boolean })
-						.isTransactionConflict === true
-						? 'conflict'
-						: error;
+					return isConflict(error) ? 'conflict' : error;
 				}
 			};
 			expect(await attempt('', 'held:a')).toBe('committed');
@@ -2507,7 +2656,7 @@ describe.skipIf(!engineConfigured)('engine conformance', () => {
 	});
 
 	describe('record links, graph steps, FETCH and recursive paths', () => {
-		let user: SurrealSession;
+		let user: Session;
 		const asUser = (sql: string) => query(sql, undefined, user);
 		/** Record ids as text, sorted: the engine does not promise an order. */
 		const ids = (value: unknown): unknown =>

@@ -15,7 +15,7 @@
 
 use super::canonical::canonical_of;
 use super::document::{Kind, LiteralType, LiteralValue, ObjectLiteralField};
-use super::type_parser::{KindProblem, parse_type_checked};
+use super::type_parser::{KindProblem, parse_id_type_checked, parse_type_checked};
 use super::types::{FieldType, LiteralType as V1LiteralType, PrimitiveType};
 
 /// A kind parsed from engine text, at a top-level position.
@@ -37,6 +37,29 @@ pub(super) fn parse_top(text: &str) -> ParsedKind {
 		optional,
 		problems,
 	}
+}
+
+/// Parse `text` as the kind of a record id (`DEFINE FIELD id … TYPE`), in a top-level
+/// position. Its outermost tuple may name its parts (`[city: string, at: datetime]`): the
+/// kind is the plain tuple, and the names come beside it, in position order.
+pub(super) fn parse_id_top(text: &str) -> (ParsedKind, Option<Vec<String>>) {
+	let (parsed, names, problems) = parse_id_type_checked(text);
+	let (kind, optional) = top(&parsed);
+	(
+		ParsedKind {
+			kind,
+			optional,
+			problems,
+		},
+		names,
+	)
+}
+
+/// Parse `text` as a kind in a nested position, as an item of a tuple is: a `none` variant
+/// becomes `option`.
+pub(super) fn parse_nested(text: &str) -> (Kind, Vec<KindProblem>) {
+	let (parsed, problems) = parse_type_checked(text);
+	(nested(&parsed), problems)
 }
 
 /// Lower a kind in a top-level position.

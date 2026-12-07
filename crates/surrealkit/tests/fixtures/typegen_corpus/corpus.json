@@ -17,7 +17,8 @@
 		{ "path": "schema-gated/30_relations.v3.3.surql", "engines": ["3.3", "4.0"] },
 		{ "path": "schema-gated/31_module.v3.2.surql", "engines": ["3.2"], "experimental": ["surrealism"] },
 		{ "path": "schema-gated/31_module.v3.3.surql", "engines": ["3.3"], "experimental": ["surrealism"] },
-		{ "path": "schema-gated/31_module.v4.0.surql", "engines": ["4.0"], "experimental": ["surrealism"] }
+		{ "path": "schema-gated/31_module.v4.0.surql", "engines": ["4.0"], "experimental": ["surrealism"] },
+		{ "path": "schema-gated/32_named_ids.v4.0.surql", "engines": ["4.0"] }
 	],
 	"introspection": {
 		"3.2.4": "introspection/3.2.4",

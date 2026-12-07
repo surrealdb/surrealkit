@@ -20,9 +20,10 @@ use super::document::{
 	Kind, ModuleDef, OnDelete, Param, Permission, Provenance, Reference, SCHEMA_DOCUMENT_VERSION,
 	SchemaDocument, Sequence, Table, TablePermissions, TableType, User, ValueClause, Vector, View,
 };
-use super::kind_v2::{ParsedKind, parse_top};
+use super::kind_v2::{ParsedKind, parse_id_top, parse_nested, parse_top};
 use super::refine::{has_fallback, reads_input, recognize};
 use super::scan::{field_path, tokenize};
+use super::type_parser::is_key_part_name;
 
 /// A table as an adapter read it.
 #[derive(Debug, Clone, PartialEq)]
@@ -62,6 +63,18 @@ pub(super) struct RawField {
 	pub permissions: FieldPermissions,
 	pub comment: Option<String>,
 	pub define: Option<String>,
+	/// The named parts `INFO … STRUCTURE` lists for a record id (`components`), in position
+	/// order. `None` when it lists none, and always from plain `INFO`, where the names are in
+	/// the `TYPE` text instead.
+	pub key_components: Option<Vec<RawKeyComponent>>,
+}
+
+/// One named part of a record id as `INFO … STRUCTURE` lists it.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct RawKeyComponent {
+	pub name: String,
+	/// The part's kind text, when the engine gives one.
+	pub kind: Option<String>,
 }
 
 /// An index as an adapter read it.
@@ -247,12 +260,28 @@ fn build_table(raw: RawTable, diagnostics: &mut Vec<Diagnostic>) -> Table {
 	}
 
 	let mut id_key = None;
+	let mut id_key_names = None;
 	let mut fields = Vec::new();
 	for raw_field in raw.fields {
 		let path = field_path(&raw_field.name);
 		if path == ["id"] {
-			id_key = build_id_key(&name, raw_field, diagnostics);
+			(id_key, id_key_names) = build_id_key(&name, raw_field, diagnostics);
 			continue;
+		}
+		if raw_field.key_components.is_some() {
+			// Only the `id` field has a key; anything else is a shape this reader does not
+			// know, and is said rather than dropped.
+			diagnostics.push(
+				Diagnostic::new(
+					Severity::Error,
+					codes::FIELD_ID_COMPONENTS_MISMATCH,
+					raw_field.name.clone(),
+					"The engine lists record id components on a field other than `id`; they \
+					 are not read.",
+				)
+				.on_table(&name)
+				.on_field(path.clone()),
+			);
 		}
 		fields.push(build_field(&name, path, raw_field, diagnostics));
 	}
@@ -279,6 +308,7 @@ fn build_table(raw: RawTable, diagnostics: &mut Vec<Diagnostic>) -> Table {
 		changefeed: raw.changefeed,
 		permissions: raw.permissions,
 		id_key,
+		id_key_names,
 		comment: raw.comment,
 		fields,
 		indexes,
@@ -287,9 +317,21 @@ fn build_table(raw: RawTable, diagnostics: &mut Vec<Diagnostic>) -> Table {
 	}
 }
 
-/// The key kind declared by `DEFINE FIELD id`. Clauses other than `TYPE` are ignored with a
-/// warning. Without `TYPE` the key is `any`, with the info `field-kind-undeclared`.
-fn build_id_key(table: &str, raw: RawField, diagnostics: &mut Vec<Diagnostic>) -> Option<Kind> {
+/// The key kind declared by `DEFINE FIELD id`, and the names of its parts when the type names
+/// them. Clauses other than `TYPE` are ignored with a warning. Without `TYPE` the key is
+/// `any`, with the info `field-kind-undeclared`.
+///
+/// SurrealDB 4.0 lets the type name the parts of the key (`TYPE [city: string, at: datetime]`).
+/// The names reach this function in one of two ways: `INFO … STRUCTURE` writes the kind
+/// without them and lists them beside it (`key_components`), and plain `INFO` writes them in
+/// the `TYPE` text. Either way the kind is the plain tuple and the names are returned in
+/// position order, one for each item; names that do not fit the kind are an error
+/// (`field-id-components-mismatch`) and are not returned.
+fn build_id_key(
+	table: &str,
+	raw: RawField,
+	diagnostics: &mut Vec<Diagnostic>,
+) -> (Option<Kind>, Option<Vec<String>>) {
 	let extra = raw.flexible
 		|| raw.readonly
 		|| raw.inline
@@ -313,23 +355,107 @@ fn build_id_key(table: &str, raw: RawField, diagnostics: &mut Vec<Diagnostic>) -
 			diagnostics.push(at(Diagnostic::new(
 				Severity::Warning,
 				codes::FIELD_ID_CLAUSES_IGNORED,
-				source,
+				source.clone(),
 				"`DEFINE FIELD id` carries clauses besides TYPE; only the key kind is used.",
 			)));
 		}
-		return Some(Kind::Any);
+		if raw.key_components.is_some() {
+			diagnostics.push(at(components_mismatch(
+				source,
+				"the `id` field has record id components and no kind",
+			)));
+		}
+		return (Some(Kind::Any), None);
 	};
-	let parsed = parse_top(&text);
+	let (parsed, text_names) = parse_id_top(&text);
 	kind_problems(&parsed, &text, at, diagnostics);
 	if extra || parsed.optional {
 		diagnostics.push(at(Diagnostic::new(
 			Severity::Warning,
 			codes::FIELD_ID_CLAUSES_IGNORED,
-			source,
+			source.clone(),
 			"`DEFINE FIELD id` carries clauses besides TYPE; only the key kind is used.",
 		)));
 	}
-	Some(parsed.kind)
+	let names = match id_key_names(&parsed.kind, raw.key_components, text_names) {
+		Ok(names) => names,
+		Err(reason) => {
+			diagnostics.push(at(components_mismatch(source, &reason)));
+			None
+		}
+	};
+	(Some(parsed.kind), names)
+}
+
+fn components_mismatch(source: String, reason: &str) -> Diagnostic {
+	Diagnostic::new(
+		Severity::Error,
+		codes::FIELD_ID_COMPONENTS_MISMATCH,
+		source,
+		format!(
+			"The named parts of the record id do not fit its kind: {reason}. The names are not \
+			 used, so the rows' derived fields are missing from the document."
+		),
+	)
+}
+
+/// The names of the parts of a record id whose kind is `kind`: those `INFO … STRUCTURE`
+/// listed (`components`), or those the `TYPE` text held (`text_names`). `Err` says why names
+/// were given that do not fit the kind: it is not a tuple, it has another number of items,
+/// the two sources disagree, or a component's own kind is not the item's.
+fn id_key_names(
+	kind: &Kind,
+	components: Option<Vec<RawKeyComponent>>,
+	text_names: Option<Vec<String>>,
+) -> Result<Option<Vec<String>>, String> {
+	let listed: Option<Vec<String>> =
+		components.as_ref().map(|all| all.iter().map(|c| c.name.clone()).collect());
+	let names = match (listed, text_names) {
+		(None, None) => return Ok(None),
+		(Some(listed), Some(written)) if listed != written => {
+			return Err(format!(
+				"the engine lists the components [{}] and the type names [{}]",
+				listed.join(", "),
+				written.join(", ")
+			));
+		}
+		(Some(names), _) | (None, Some(names)) => names,
+	};
+	if let Some(name) = names.iter().find(|name| !is_key_part_name(name)) {
+		return Err(format!("`{name}` is not a name a part of a record id can have"));
+	}
+	if let Some(name) =
+		names.iter().enumerate().find_map(|(at, name)| names[..at].contains(name).then_some(name))
+	{
+		return Err(format!("the part `{name}` is named twice"));
+	}
+	let Kind::Tuple {
+		items,
+	} = kind
+	else {
+		return Err(format!("the components [{}] belong to a tuple", names.join(", ")));
+	};
+	if items.len() != names.len() {
+		return Err(format!(
+			"the tuple has {} item(s) and there are {} component(s) [{}]",
+			items.len(),
+			names.len(),
+			names.join(", ")
+		));
+	}
+	for (position, component) in components.iter().flatten().enumerate() {
+		let Some(text) = &component.kind else {
+			continue;
+		};
+		let (own, problems) = parse_nested(text);
+		if !problems.is_empty() || Some(&own) != items.get(position) {
+			return Err(format!(
+				"the component `{}` has the kind `{text}`, which is not the kind of item {position}",
+				component.name
+			));
+		}
+	}
+	Ok(Some(names))
 }
 
 fn build_field(
@@ -777,6 +903,7 @@ mod tests {
 			permissions: FieldPermissions::full(),
 			comment: None,
 			define: Some(format!("DEFINE FIELD {name} ON t")),
+			key_components: None,
 		}
 	}
 
@@ -824,10 +951,108 @@ mod tests {
 		}
 	}
 
+	fn components(parts: &[(&str, Option<&str>)]) -> Option<Vec<RawKeyComponent>> {
+		Some(
+			parts
+				.iter()
+				.map(|(name, kind)| RawKeyComponent {
+					name: (*name).to_string(),
+					kind: kind.map(str::to_string),
+				})
+				.collect(),
+		)
+	}
+
+	fn tuple_of(items: Vec<Kind>) -> Kind {
+		Kind::Tuple {
+			items,
+		}
+	}
+
+	#[test]
+	fn a_named_id_is_its_plain_tuple_with_the_names_beside_it_from_either_reader() {
+		let want = (
+			Some(tuple_of(vec![Kind::String, Kind::Datetime])),
+			Some(vec!["city".to_string(), "at".to_string()]),
+		);
+		// INFO … STRUCTURE: the kind has no names, and `components` lists them.
+		let mut structured = raw("id", Some("[string, datetime]"));
+		structured.key_components =
+			components(&[("city", Some("string")), ("at", Some("datetime"))]);
+		let mut diagnostics = Vec::new();
+		assert_eq!(build_id_key("t", structured, &mut diagnostics), want);
+		assert!(diagnostics.is_empty(), "{diagnostics:?}");
+		// Plain INFO: the names are in the TYPE text.
+		let mut diagnostics = Vec::new();
+		assert_eq!(
+			build_id_key("t", raw("id", Some("[city: string, at: datetime]")), &mut diagnostics),
+			want
+		);
+		assert!(diagnostics.is_empty(), "{diagnostics:?}");
+		// Both at once, agreeing, and a component the engine gives no kind for.
+		let mut both = raw("id", Some("[city: string, at: datetime]"));
+		both.key_components = components(&[("city", None), ("at", Some("datetime"))]);
+		let mut diagnostics = Vec::new();
+		assert_eq!(build_id_key("t", both, &mut diagnostics), want);
+		assert!(diagnostics.is_empty(), "{diagnostics:?}");
+		// An id that names nothing has no names, tuple or not.
+		for kind in ["[string, datetime]", "int", "{ region: string, n: int }"] {
+			let mut diagnostics = Vec::new();
+			let (_, names) = build_id_key("t", raw("id", Some(kind)), &mut diagnostics);
+			assert_eq!(names, None, "{kind}");
+			assert!(diagnostics.is_empty(), "{kind}: {diagnostics:?}");
+		}
+	}
+
+	#[test]
+	fn components_that_do_not_fit_the_kind_are_an_error_and_are_not_used() {
+		for (kind, parts, reason) in [
+			("[string, datetime]", vec![("city", Some("string"))], "2 item(s)"),
+			("string", vec![("city", Some("string"))], "belong to a tuple"),
+			(
+				"[string, datetime]",
+				vec![("city", Some("string")), ("at", Some("int"))],
+				"the component `at` has the kind `int`",
+			),
+			(
+				"[a: string, b: datetime]",
+				vec![("city", Some("string")), ("at", Some("datetime"))],
+				"the engine lists the components [city, at] and the type names [a, b]",
+			),
+			(
+				"[string, datetime]",
+				vec![("city", Some("string")), ("city", Some("datetime"))],
+				"the part `city` is named twice",
+			),
+			(
+				"[string, datetime]",
+				vec![("city", Some("string")), ("id", Some("datetime"))],
+				"`id` is not a name a part of a record id can have",
+			),
+			(
+				"[string]",
+				vec![("my city", Some("string"))],
+				"`my city` is not a name a part of a record id can have",
+			),
+		] {
+			let mut field = raw("id", Some(kind));
+			field.key_components = components(&parts);
+			let mut diagnostics = Vec::new();
+			let (key, names) = build_id_key("t", field, &mut diagnostics);
+			assert!(key.is_some(), "{kind}");
+			assert_eq!(names, None, "{kind}");
+			assert_eq!(diagnostics.len(), 1, "{kind}: {diagnostics:?}");
+			assert_eq!(diagnostics[0].code, codes::FIELD_ID_COMPONENTS_MISMATCH);
+			assert_eq!(diagnostics[0].severity, Severity::Error);
+			assert!(diagnostics[0].reason.contains(reason), "{kind}: {}", diagnostics[0].reason);
+			assert_eq!(diagnostics[0].field.as_deref(), Some(&["id".to_string()][..]));
+		}
+	}
+
 	#[test]
 	fn an_untyped_id_field_is_an_any_key_with_a_diagnostic() {
 		let mut diagnostics = Vec::new();
-		assert_eq!(build_id_key("t", raw("id", None), &mut diagnostics), Some(Kind::Any));
+		assert_eq!(build_id_key("t", raw("id", None), &mut diagnostics), (Some(Kind::Any), None));
 		assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
 		assert_eq!(diagnostics[0].code, codes::FIELD_KIND_UNDECLARED);
 		assert_eq!(diagnostics[0].field.as_deref(), Some(&["id".to_string()][..]));
@@ -835,7 +1060,7 @@ mod tests {
 		let mut with_clause = raw("id", None);
 		with_clause.assert = Some("$value != NONE".into());
 		let mut diagnostics = Vec::new();
-		assert_eq!(build_id_key("t", with_clause, &mut diagnostics), Some(Kind::Any));
+		assert_eq!(build_id_key("t", with_clause, &mut diagnostics), (Some(Kind::Any), None));
 		let codes: Vec<&str> = diagnostics.iter().map(|d| d.code.as_str()).collect();
 		assert_eq!(codes, [codes::FIELD_KIND_UNDECLARED, codes::FIELD_ID_CLAUSES_IGNORED]);
 	}

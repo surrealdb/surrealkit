@@ -4,10 +4,8 @@
  * stores them (`INFO … STRUCTURE`), from which a schema document is derived.
  */
 import { readFileSync } from 'node:fs';
-
-import type { Surreal } from 'surrealdb';
-
 import { corpusPath } from '../documents.js';
+import type { Db } from '../engine.js';
 
 /** Every `DEFINE …;` statement of the evidence file, in order. */
 export const presenceDefinitions = (): string[] =>
@@ -19,7 +17,7 @@ type Json = Record<string, unknown>;
 
 /** `INFO FOR DB STRUCTURE` plus `INFO FOR TABLE <t> STRUCTURE` for every table. */
 export const captureStructure = async (
-	db: Surreal,
+	db: Db,
 ): Promise<{ db: Json; tables: Json }> => {
 	const [info] = await db.query<[Json]>('INFO FOR DB STRUCTURE');
 	const tables: Json = {};

@@ -11,11 +11,9 @@ import {
 } from 'effect';
 import { TestClock } from 'effect/testing';
 import {
-	CallTerminatedError,
-	Features,
-	QueryError,
 	Surreal,
-	UnsupportedFeatureError,
+	SurrealCallTerminatedError,
+	SurrealQueryError,
 } from 'surrealdb';
 import { describe, expect, it } from 'vitest';
 
@@ -34,6 +32,7 @@ import {
 	timed,
 	withTransaction,
 } from '../src/client/index.js';
+import { UnsupportedCapability } from '../src/client/internal/classify.js';
 import type { TransactionHandle } from '../src/client/internal/transport.js';
 import { LiveStatementTypeId, make } from '../src/statement/index.js';
 import { scriptedTransport } from '../src/testing/fake.js';
@@ -432,9 +431,11 @@ describe('interactive transactions', () => {
 	it('maps responding server rejections separately from a lost commit reply', async () => {
 		let cancels = 0;
 		let attempts = 0;
-		const rejection = new QueryError({
-			kind: 'Query',
+		const rejection = new SurrealQueryError({
+			code: -32000,
 			message: 'commit refused',
+			statement: undefined,
+			details: undefined,
 		});
 		const rejected = usingHandle({
 			send: async () => [],
@@ -454,7 +455,10 @@ describe('interactive transactions', () => {
 		expect(error).toMatchObject({ cause: rejection });
 		expect(cancels).toBe(1);
 
-		const lost = new CallTerminatedError();
+		const lost = new SurrealCallTerminatedError({
+			method: 'query',
+			reason: 'disconnected',
+		});
 		const ambiguous = usingHandle({
 			send: async () => [],
 			commit: async () => {
@@ -542,10 +546,12 @@ describe('interactive transactions', () => {
 	});
 
 	it('rejects an unavailable interactive transaction before starting the body', async () => {
-		const sdk = new Surreal();
+		// A connection whose layer provides no interactive transactions.
 		const missing = makeClient({
-			query: sdk.query.bind(sdk),
-			transaction: sdk.transaction.bind(sdk),
+			runEffect: (program) =>
+				Effect.runPromise(
+					Effect.provideService(program, Surreal, {} as never),
+				),
 		});
 		const unavailable = fake({
 			begin: unsupported('interactive transaction'),
@@ -558,7 +564,7 @@ describe('interactive transactions', () => {
 		expect(refused).toBeInstanceOf(StatementUnsupported);
 		expect(refused).toMatchObject({
 			feature: 'interactive transaction',
-			cause: new UnsupportedFeatureError(Features.Transactions),
+			cause: new UnsupportedCapability('transactions'),
 		});
 	});
 

@@ -406,6 +406,13 @@
 					"description": "Kind of the record-id key, from `DEFINE FIELD id`. Absent = any key kind.",
 					"$ref": "#/$defs/kind"
 				},
+				"idKeyNames": {
+					"description": "Names of the parts of the record-id key, in position order, when `DEFINE FIELD id` names them (`TYPE [city: string, at: datetime]`, SurrealDB 4.0). `idKey` is then a tuple with one item per name, and each name is a derived, read-only field of the rows. Absent = the key names no part.",
+					"type": "array",
+					"minItems": 1,
+					"uniqueItems": true,
+					"items": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" }
+				},
 				"comment": { "type": "string" },
 				"fields": { "type": "array", "items": { "$ref": "#/$defs/field" } },
 				"indexes": { "type": "array", "items": { "$ref": "#/$defs/index" } },

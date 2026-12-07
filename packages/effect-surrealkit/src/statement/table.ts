@@ -40,6 +40,8 @@ export interface PureTable {
 	readonly name: string;
 	readonly schemafull?: boolean;
 	readonly id: Codec;
+	/** The names of the parts of the record id, in order, when it names them. */
+	readonly idParts?: ReadonlyArray<string>;
 	readonly select: RowCodecIn;
 	/** The row as a session reads it when field permissions may hide fields. */
 	readonly visible?: RowCodecIn;

@@ -9,12 +9,12 @@ import {
 	Stream,
 } from 'effect';
 import {
-	CallTerminatedError,
 	CborCodec,
-	ConnectionUnavailableError,
-	ExpressionError,
-	Surreal,
+	Database,
+	Namespace,
+	SurrealCallTerminatedError,
 } from 'surrealdb';
+import { SurrealClient as SdkClient } from 'surrealdb/promise';
 import { describe, expect, it } from 'vitest';
 
 import { makeWith } from '../src/client/client.js';
@@ -69,29 +69,48 @@ const input = { rows: values, label: 'all' };
 const cborResponse = (body: unknown) =>
 	new Response(Uint8Array.from(CborCodec.DEFAULT.encode(body)));
 
-const httpClient = async (reply: (id: string) => Response) => {
+type RpcId = string | number;
+
+const rpcBody = (body: unknown): Uint8Array => {
+	if (body instanceof Uint8Array) return body;
+	if (body instanceof ArrayBuffer) return new Uint8Array(body);
+	throw new Error('expected an HTTP RPC body');
+};
+
+/**
+ * A client over HTTP whose server is `reply`. The start sends `version`
+ * alone (the namespace and database travel as headers); every query after
+ * it is recorded and answered by `reply`. A `version` reply refuses the start.
+ */
+const httpClient = async (
+	reply: (id: RpcId) => Response,
+	options: { readonly version?: () => Response } = {},
+) => {
 	const queries: Array<string> = [];
-	const db = new Surreal({
-		fetchImpl: async (_url, init) => {
-			if (!(init?.body instanceof Uint8Array))
-				throw new Error('expected an HTTP RPC body');
-			const rpc = CborCodec.DEFAULT.decode<{
-				id: string;
-				method: string;
-				params: [string];
-			}>(init.body);
-			if (rpc.method === 'version') {
-				return cborResponse({ id: rpc.id, result: 'surrealdb-3.3.4' });
-			}
-			expect(rpc.method).toBe('query');
-			queries.push(rpc.params[0]);
-			return reply(rpc.id);
+	const db = await SdkClient.connect('http://surreal.invalid/rpc', {
+		namespace: Namespace('bulk'),
+		database: Database('bulk'),
+		...(options.version === undefined
+			? {}
+			: { startup: 'background' as const }),
+		transport: {
+			fetch: async (_url, init) => {
+				const rpc = CborCodec.DEFAULT.decode<{
+					id: RpcId;
+					method: string;
+					params: [string];
+				}>(rpcBody(init.body));
+				if (rpc.method === 'version') {
+					return (
+						options.version?.() ??
+						cborResponse({ id: rpc.id, result: 'surrealdb-3.3.4' })
+					);
+				}
+				expect(rpc.method).toBe('query');
+				queries.push(rpc.params[0]);
+				return reply(rpc.id);
+			},
 		},
-	});
-	await db.connect('http://surreal.invalid/rpc', {
-		namespace: 'bulk',
-		database: 'bulk',
-		reconnect: false,
 	});
 	return { client: makeClient(db), queries, close: () => db.close() };
 };
@@ -556,7 +575,11 @@ describe('bulk writes', () => {
 				collect: async (request, signal) => {
 					sent.push(request);
 					if (sent.length === 3) {
-						if (lost) throw new CallTerminatedError();
+						if (lost)
+							throw new SurrealCallTerminatedError({
+								method: 'query',
+								reason: 'disconnected',
+							});
 						return [false];
 					}
 					return transport.collect(request, signal);
@@ -576,7 +599,7 @@ describe('bulk writes', () => {
 				chunksCommitted: 2,
 				rowsCommitted: 4,
 				cause: lost
-					? { cause: expect.any(CallTerminatedError) }
+					? { cause: expect.any(SurrealCallTerminatedError) }
 					: expect.any(StatementWriteOutcomeError),
 			});
 			expect(sent).toHaveLength(3);
@@ -589,7 +612,10 @@ describe('bulk writes', () => {
 	});
 
 	it('reports unknown interactive and atomic-batch commits without replay', async () => {
-		const lost = new CallTerminatedError();
+		const lost = new SurrealCallTerminatedError({
+			method: 'query',
+			reason: 'disconnected',
+		});
 		const lifecycle: Array<string> = [];
 		let batches = 0;
 		const scripted = scriptedTransport({ numbers: collectRows }).transport;
@@ -688,7 +714,15 @@ describe('bulk writes', () => {
 				expect.stringMatching(/^BEGIN;[\s\S]+COMMIT;$/u),
 			]);
 			expect(error).toBeInstanceOf(TransactionOutcomeUnknown);
-			expect(error).toMatchObject({ cause });
+			// The SDK ends a call whose fetch or body failed as terminated,
+			// sent: the network error itself is not kept.
+			expect(error).toMatchObject({
+				cause: expect.objectContaining({
+					_tag: 'SurrealCallTerminatedError',
+					method: 'query',
+					reason: 'disconnected',
+				}),
+			});
 		} finally {
 			await close();
 		}
@@ -719,7 +753,9 @@ describe('bulk writes', () => {
 					expect(preflight).toMatchObject({
 						cause: {
 							_tag: 'StatementRequestError',
-							cause: expect.any(ExpressionError),
+							cause: expect.objectContaining({
+								_tag: 'SurrealEncodeError',
+							}),
 							message: expect.stringContaining(
 								`contains a ${keyword} statement`,
 							),
@@ -733,7 +769,12 @@ describe('bulk writes', () => {
 				client.bulk(multiSlot, input, { over: 'rows' }),
 			);
 			expect(rejected).toBeInstanceOf(StatementRequestError);
-			expect(rejected).toMatchObject({ cause: { kind: 'NotAllowed' } });
+			expect(rejected).toMatchObject({
+				cause: expect.objectContaining({
+					_tag: 'SurrealNotAllowedError',
+					message: 'query denied',
+				}),
+			});
 			expect(queries).toHaveLength(1);
 		} finally {
 			await close();
@@ -741,17 +782,39 @@ describe('bulk writes', () => {
 	});
 
 	it('keeps an SDK refusal before connecting distinct from an unknown atomic outcome', async () => {
-		const client = makeClient(new Surreal());
-		const rejected = await flip(
-			client.bulk(multiSlot, input, { over: 'rows', atomic: false }),
-		);
-		expect(rejected).toBeInstanceOf(BulkWriteError);
-		expect(rejected).toMatchObject({
-			cause: {
-				_tag: 'StatementRequestError',
-				cause: expect.any(ConnectionUnavailableError),
+		const { client, queries, close } = await httpClient(
+			() => {
+				throw new Error('no query is sent after a failed start');
 			},
-		});
+			{ version: () => new Response('unavailable', { status: 503 }) },
+		);
+		try {
+			const unavailable = {
+				_tag: 'StatementRequestError',
+				cause: expect.objectContaining({
+					_tag: 'SurrealConnectionUnavailableError',
+					reason: 'startup-failed',
+				}),
+			};
+			const chunked = await flip(
+				client.bulk(multiSlot, input, { over: 'rows', atomic: false }),
+			);
+			expect(chunked).toBeInstanceOf(BulkWriteError);
+			expect(chunked).toMatchObject({
+				chunksCommitted: 0,
+				rowsCommitted: 0,
+				cause: unavailable,
+			});
+			// Not sent, so not an unknown outcome even when atomic.
+			const atomic = await flip(
+				client.bulk(multiSlot, input, { over: 'rows', atomic: true }),
+			);
+			expect(atomic).toBeInstanceOf(StatementRequestError);
+			expect(atomic).toMatchObject(unavailable);
+			expect(queries).toHaveLength(0);
+		} finally {
+			await close();
+		}
 	});
 
 	it('uses the current transaction for tx.bulk without another lifecycle or chunk retry', async () => {

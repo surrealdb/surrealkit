@@ -1,11 +1,20 @@
 import { inspect } from 'node:util';
 
 import { Effect, Schema, Stream } from 'effect';
-import { Features, UnavailableFeatureError } from 'surrealdb';
+import {
+	SurrealCallTerminatedError,
+	SurrealConnectionUnavailableError,
+	SurrealQueryError,
+	SurrealThrownError,
+	SurrealTimeoutError,
+	SurrealUnsupportedFeatureError,
+} from 'surrealdb';
 import { describe, expect, it } from 'vitest';
 
 import { makeWith } from '../src/client/client.js';
 import {
+	bind,
+	bindLive,
 	StatementConflict,
 	StatementEncodeError,
 	StatementIndexConflict,
@@ -16,7 +25,8 @@ import {
 	StatementUnsupported,
 	TransactionOutcomeUnknown,
 } from '../src/client/index.js';
-import { make } from '../src/statement/index.js';
+import { RecordIdFor } from '../src/index.js';
+import { live, make } from '../src/statement/index.js';
 import { scriptedTransport } from '../src/testing/fake.js';
 import {
 	failure,
@@ -89,12 +99,12 @@ it('keeps undeclared THROW text for deliberate access and displays declared text
 });
 
 it('renders a transaction conflict without exposing the engine message', async () => {
-	const cause = Object.assign(
-		new Error(`Transaction conflict on ${marker}`),
-		{
-			isTransactionConflict: true,
-		},
-	);
+	const cause = new SurrealQueryError({
+		code: -32000,
+		message: `Transaction conflict on ${marker}`,
+		statement: undefined,
+		details: { kind: 'TransactionConflict' },
+	});
 	const client = makeWith({
 		...scriptedTransport({}).transport,
 		collect: async () => {
@@ -108,7 +118,10 @@ it('renders a transaction conflict without exposing the engine message', async (
 });
 
 it('renders unavailable streaming without exposing the reported SDK version', async () => {
-	const cause = new UnavailableFeatureError(Features.QueryStreaming, marker);
+	const cause = new SurrealUnsupportedFeatureError({
+		feature: 'query-streaming',
+		version: marker,
+	});
 	const client = makeWith({
 		...scriptedTransport({}).transport,
 		stream: () => {
@@ -321,7 +334,12 @@ describe('constraint errors', () => {
 	it('a THROW of the same text is a thrown message, not a conflict', async () => {
 		const error = await rejected(
 			failingWith(
-				Object.assign(duplicate('person_email'), { kind: 'Thrown' }),
+				new SurrealThrownError({
+					code: -32000,
+					message: duplicate('person_email').message,
+					statement: undefined,
+					details: undefined,
+				}),
 			).run(write, { entry: marker }),
 		);
 		expect(error).toBeInstanceOf(StatementUnexpectedThrow);
@@ -383,5 +401,159 @@ describe('declaring unique indexes', () => {
 		expect(() =>
 			make({ ...read, writes: true, uniqueIndexes: [''] }),
 		).toThrow('statement `read` declares a unique index with no name');
+	});
+});
+
+describe('StatementRequestError delivery classification', () => {
+	const failingClient = (cause: unknown) =>
+		makeWith({
+			...scriptedTransport({}).transport,
+			collect: async () => {
+				throw cause;
+			},
+			send: async () => {
+				throw cause;
+			},
+			begin: async () => {
+				throw cause;
+			},
+			live: async () => {
+				throw cause;
+			},
+			watch: (notify) => {
+				notify('connected');
+				return () => {};
+			},
+			verifyWatchOwner: async () => {
+				throw cause;
+			},
+		});
+
+	it('records never-sent, outcome-unknown, and answered from SDK errors and hides cause in toJSON', async () => {
+		const cases = [
+			{
+				label: 'never-sent',
+				cause: new SurrealConnectionUnavailableError({
+					reason: 'closed',
+				}),
+				expected: 'never-sent' as const,
+			},
+			{
+				label: 'outcome-unknown',
+				cause: new SurrealCallTerminatedError({
+					method: 'query',
+					reason: 'disconnected',
+				}),
+				expected: 'outcome-unknown' as const,
+			},
+			{
+				label: 'answered',
+				cause: new SurrealQueryError({
+					code: 0,
+					message: `internal ${marker}`,
+					details: { kind: 'NotExecuted' },
+					statement: 0,
+				}),
+				expected: 'answered' as const,
+			},
+			{
+				label: 'timeout not sent',
+				cause: new SurrealTimeoutError({ sent: false }),
+				expected: 'never-sent' as const,
+			},
+			{
+				label: 'timeout sent',
+				cause: new SurrealTimeoutError({ sent: true }),
+				expected: 'outcome-unknown' as const,
+			},
+		];
+
+		for (const item of cases) {
+			const error = await rejected(
+				failingClient(item.cause).run(read, { entry: marker }),
+			);
+			expect(error, item.label).toBeInstanceOf(StatementRequestError);
+			if (!(error instanceof StatementRequestError)) continue;
+			expect(error.delivery, item.label).toBe(item.expected);
+			expect(JSON.parse(JSON.stringify(error)), item.label).toStrictEqual(
+				{
+					_tag: 'StatementRequestError',
+					statement: 'read',
+					message: 'SurrealDB request failed',
+					delivery: item.expected,
+				},
+			);
+			expectSafeDisplay(error);
+		}
+	});
+
+	it('leaves delivery undefined for plain Errors and look-alike objects', async () => {
+		for (const cause of [
+			new Error(`plain ${marker}`),
+			{ _tag: 'SurrealTimeoutError', sent: true, message: marker },
+		]) {
+			const error = await rejected(
+				failingClient(cause).run(read, { entry: marker }),
+			);
+			expect(error).toBeInstanceOf(StatementRequestError);
+			if (!(error instanceof StatementRequestError)) continue;
+			expect(error.delivery).toBeUndefined();
+			expect(
+				'delivery' in error ? error.delivery : undefined,
+			).toBeUndefined();
+			expect(JSON.parse(JSON.stringify(error))).toStrictEqual({
+				_tag: 'StatementRequestError',
+				statement: 'read',
+				message: 'SurrealDB request failed',
+			});
+			expectSafeDisplay(error);
+		}
+	});
+
+	it('propagates delivery across pipeline, watchQuery, live, and interactive', async () => {
+		const timeoutSent = new SurrealTimeoutError({ sent: true });
+		const client = failingClient(timeoutSent);
+
+		const pipeErr = await rejected(
+			client.pipeline([bind(read, { entry: 0 })]),
+		);
+		expect(pipeErr).toBeInstanceOf(StatementRequestError);
+		if (pipeErr instanceof StatementRequestError) {
+			expect(pipeErr.delivery).toBe('outcome-unknown');
+		}
+
+		const txErr = await rejected(client.withTransaction(() => Effect.void));
+		expect(txErr).toBeInstanceOf(StatementRequestError);
+		if (txErr instanceof StatementRequestError) {
+			expect(txErr.delivery).toBe('outcome-unknown');
+		}
+
+		const ReadingId = RecordIdFor('reading');
+		const liveStmt = live({
+			name: 'reading',
+			id: ReadingId,
+			select: Schema.Struct({ id: ReadingId }),
+		}).build('liveRead');
+		const liveErr = await rejected(
+			Stream.runCollect(client.live(liveStmt)),
+		);
+		expect(liveErr).toBeInstanceOf(StatementRequestError);
+		if (liveErr instanceof StatementRequestError) {
+			expect(liveErr.delivery).toBe('outcome-unknown');
+		}
+
+		const watchErr = await rejected(
+			Stream.runCollect(
+				client.watchQuery(
+					read,
+					{ sources: [bindLive(liveStmt)] },
+					{ entry: 0 },
+				),
+			),
+		);
+		expect(watchErr).toBeInstanceOf(StatementRequestError);
+		if (watchErr instanceof StatementRequestError) {
+			expect(watchErr.delivery).toBe('outcome-unknown');
+		}
 	});
 });

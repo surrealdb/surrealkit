@@ -1,12 +1,4 @@
 import { Context, Duration, Effect, Exit, type Schedule, Stream } from 'effect';
-import {
-	ConnectionUnavailableError,
-	InvalidSessionError,
-	MissingNamespaceDatabaseError,
-	ServerError,
-	UnavailableFeatureError,
-	UnsupportedFeatureError,
-} from 'surrealdb';
 
 import type { ElementOf } from '../statement/expr.js';
 import type {
@@ -37,7 +29,7 @@ import {
 	type BulkWriteError,
 	StatementConflict,
 	type StatementError,
-	StatementRequestError,
+	type StatementRequestError,
 	StatementScopeError,
 	StatementUnsupported,
 	TransactionOutcomeUnknown,
@@ -45,7 +37,9 @@ import {
 import {
 	classify,
 	firstFailure,
-	requestErrorText,
+	isDefiniteRejection,
+	isUnsupported,
+	makeRequestError,
 } from './internal/classify.js';
 import { countOf, decode } from './internal/decode.js';
 import { checkValues, encode } from './internal/encode.js';
@@ -137,11 +131,7 @@ const unsupported = (cause?: unknown): StatementUnsupported =>
 	});
 
 const requestError = (cause: unknown): StatementRequestError =>
-	new StatementRequestError({
-		statement: name,
-		message: requestErrorText(cause),
-		cause,
-	});
+	makeRequestError(name, cause);
 
 const commitUnknown = (cause: unknown): TransactionOutcomeUnknown =>
 	new TransactionOutcomeUnknown({
@@ -154,15 +144,7 @@ const commitError = (cause: unknown): TransactionError => {
 	const classified = classify(name, [], cause);
 	if (classified instanceof StatementConflict) return classified;
 	// The server answered, or the SDK refused to send the request.
-	if (
-		cause instanceof ServerError ||
-		cause instanceof ConnectionUnavailableError ||
-		cause instanceof InvalidSessionError ||
-		cause instanceof MissingNamespaceDatabaseError ||
-		cause instanceof UnsupportedFeatureError ||
-		cause instanceof UnavailableFeatureError
-	)
-		return requestError(cause);
+	if (isDefiniteRejection(cause)) return requestError(cause);
 	return commitUnknown(cause);
 };
 
@@ -369,10 +351,7 @@ const beginTransaction = (begin: NonNullable<Transport['begin']>) =>
 		Effect.tryPromise({
 			try: (signal) => begin(signal),
 			catch: (cause) =>
-				cause instanceof UnsupportedFeatureError ||
-				cause instanceof UnavailableFeatureError
-					? unsupported(cause)
-					: requestError(cause),
+				isUnsupported(cause) ? unsupported(cause) : requestError(cause),
 		}),
 	);
 

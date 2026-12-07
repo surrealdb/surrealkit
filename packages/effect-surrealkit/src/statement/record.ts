@@ -3,7 +3,10 @@
  *
  * `recordId(table, key)` is `type::record("table", key)`, the key a single
  * part, an array of parts (an array key) or an object of parts (an object
- * key), every part a binding or a constant. `idRange(table, bounds)` is
+ * key), every part a binding or a constant. A table whose record id names
+ * its parts (`idParts`, SurrealDB 4.0's `TYPE [city: string, at: datetime]`)
+ * takes the object form too: the parts by name, written as the array key
+ * in their declared order. `idRange(table, bounds)` is
  * `type::record("table", from..=to)`: the rows whose ids fall between two
  * keys, either of which may be left open. SurrealDB 3.3 and 4.0 parse no
  * binding as a scalar key in a record id or range literal (`t:$k`,
@@ -37,6 +40,32 @@ type KeyCodecOf<T extends PureTable> = T['id'] extends {
 
 /** The stored (encoded) key of a record of `T`. */
 export type RecordKeyOf<T extends PureTable> = KeyCodecOf<T>['Encoded'];
+
+/** The names of the parts of the key of `T`, when its record id names them. */
+type PartNamesOf<T extends PureTable> = T extends {
+	readonly idParts: infer N extends ReadonlyArray<string>;
+}
+	? N
+	: never;
+
+type NamedParts<N extends ReadonlyArray<string>, KA> = {
+	readonly [I in Extract<keyof N, `${number}`> as N[I] & string]: ElementAt<
+		KA,
+		I
+	>;
+};
+
+/**
+ * The stored key of a record of `T` as an object of its named parts: each
+ * name with what the key holds at its position. `never` when the record id
+ * of `T` names no part.
+ */
+export type NamedKeyOf<T extends PureTable> = [PartNamesOf<T>] extends [never]
+	? never
+	: NamedParts<
+			PartNamesOf<T>,
+			Extract<RecordKeyOf<T>, ReadonlyArray<unknown>>
+		>;
 
 /** One part of a key: an expression, or a constant to inline. */
 export type KeyPart = Expr | Primitive;
@@ -130,6 +159,8 @@ type CheckObject<KO, V, Table extends string> = [KO] extends [never]
 /**
  * `V`, the key of a record of `T` as its parts, when every part is what the
  * table's key holds there; otherwise a message naming what does not fit.
+ * An object of parts is an object key, or, for a table whose record id
+ * names its parts, those parts by name.
  */
 export type CheckedKey<T extends PureTable, V> =
 	IsPart<V> extends true
@@ -142,11 +173,13 @@ export type CheckedKey<T extends PureTable, V> =
 					V,
 					T['name']
 				>
-			: CheckObject<
-					Extract<RecordKeyOf<T>, Record<string, unknown>>,
-					V,
-					T['name']
-				>;
+			: [PartNamesOf<T>] extends [never]
+				? CheckObject<
+						Extract<RecordKeyOf<T>, Record<string, unknown>>,
+						V,
+						T['name']
+					>
+				: CheckObject<NamedKeyOf<T>, V, T['name']>;
 
 /** The bindings the parts of a key read. */
 export type KeyParams<V> = [V] extends [never]
@@ -169,8 +202,34 @@ const part = (value: unknown): Expr => {
 	return literal(value as Primitive);
 };
 
-/** The text and bindings of a key built from its parts. */
+/**
+ * The parts of a key given by name, in the order the record id of `table`
+ * declares them: the array key SurrealDB stores.
+ */
+const namedParts = (
+	table: PureTable,
+	names: ReadonlyArray<string>,
+	key: { readonly [part: string]: KeyPart },
+): ReadonlyArray<KeyPart> => {
+	const unknown = Object.keys(key).find((name) => !names.includes(name));
+	if (unknown !== undefined) {
+		throw new RangeError(
+			`\`${unknown}\` is not part of a key of \`${table.name}\`, whose parts are ${names.join(', ')}`,
+		);
+	}
+	return names.map((name) => {
+		if (!Object.hasOwn(key, name) || key[name] === undefined) {
+			throw new RangeError(
+				`a key of \`${table.name}\` also needs \`${name}\``,
+			);
+		}
+		return key[name] as KeyPart;
+	});
+};
+
+/** The text and bindings of a key of `table` built from its parts. */
 const keyOf = (
+	table: PureTable,
 	key: KeyParts,
 ): {
 	readonly sql: string;
@@ -180,6 +239,16 @@ const keyOf = (
 	if (isExpr(key) || typeof key !== 'object' || key === null) {
 		const value = part(key);
 		return { sql: operand(value), params: paramsOf(value), parts: [value] };
+	}
+	if (!Array.isArray(key) && table.idParts !== undefined) {
+		return keyOf(
+			table,
+			namedParts(
+				table,
+				table.idParts,
+				key as { readonly [part: string]: KeyPart },
+			) as unknown as KeyParts,
+		);
 	}
 	if (Array.isArray(key)) {
 		if (key.length === 0) {
@@ -222,18 +291,30 @@ const typeRecord = (table: PureTable, inner: string): string =>
  * is the subject `select`, `create`, `update` and `deleteFrom` take, and a
  * `relate` endpoint.
  *
+ * A table whose record id names its parts (`idParts`) also takes them by
+ * name, every one of them: the key is written as the array it is, in the
+ * order the id declares.
+ *
  * @example
  * const reading = select(ReadingTable, recordId(ReadingTable, [
  *   param('city', SurrealSchema.String),
  *   param('at', SurrealSchema.DateTime),
  * ])).only().build();
  * // SELECT * FROM ONLY type::record(s"reading", [$city, $at]);
+ *
+ * @example
+ * // `DEFINE FIELD id ON reading TYPE [city: string, at: datetime]`
+ * const reading = select(ReadingTable, recordId(ReadingTable, {
+ *   at: param('at', SurrealSchema.DateTime),
+ *   city: param('city', SurrealSchema.String),
+ * })).only().build();
+ * // SELECT * FROM ONLY type::record(s"reading", [$city, $at]);
  */
 export const recordId = <T extends PureTable, const V extends KeyParts>(
 	table: T,
 	key: CheckedKey<T, V>,
 ): Expr<T['id'], KeyParams<V>> => {
-	const built = keyOf(key as KeyParts);
+	const built = keyOf(table, key as KeyParts);
 	const id = derive(
 		table.id,
 		typeRecord(table, built.sql),
@@ -341,7 +422,8 @@ export type RangeParams<R> = KeyParams<BoundOf<R, 'from'>> &
  * subject that reads many rows: `{ from, through }` is `from..=through`,
  * `{ from, to }` is `from..to`, `{ after }` is `after>..`, and a side left
  * out is open. Each bound is a key of the table as its parts, as
- * {@link recordId} takes it.
+ * {@link recordId} takes it: for a table whose record id names its parts,
+ * positionally or by name.
  *
  * @example
  * const week = select(ReadingTable, idRange(ReadingTable, {
@@ -367,8 +449,8 @@ export const idRange = <T extends PureTable, const R extends RangeBounds>(
 	}
 	const start = given.from ?? given.after;
 	const end = given.to ?? given.through;
-	const low = start === undefined ? undefined : keyOf(start);
-	const high = end === undefined ? undefined : keyOf(end);
+	const low = start === undefined ? undefined : keyOf(table, start);
+	const high = end === undefined ? undefined : keyOf(table, end);
 	const sql = `${low?.sql ?? ''}${given.after === undefined ? '' : '>'}..${
 		given.through === undefined ? '' : '='
 	}${high?.sql ?? ''}`;

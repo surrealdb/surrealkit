@@ -76,6 +76,16 @@ pub struct TargetConfig {
 	pub primary: bool,
 }
 
+/// `[definitions]` settings in `surrealkit.toml`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DefinitionsConfig {
+	/// Fail when `table`, `field`, `index`, `event`, `function`, or `analyzer`
+	/// definitions span multiple schema files.
+	#[serde(default)]
+	pub strict_duplicates: bool,
+}
+
 /// A parsed `surrealkit.toml`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,6 +94,8 @@ pub struct ProjectConfig {
 	pub variables: HashMap<String, String>,
 	#[serde(default)]
 	pub typegen: crate::variables::TypegenConfig,
+	#[serde(default)]
+	pub definitions: DefinitionsConfig,
 	/// Declared schema modules, keyed by name.
 	#[serde(default)]
 	pub schema: BTreeMap<String, SchemaModuleConfig>,
@@ -553,5 +565,16 @@ primary = true
 	fn discover_returns_none_when_absent() {
 		let tmp = tempfile::TempDir::new().unwrap();
 		assert_eq!(ProjectConfig::discover(tmp.path()), None);
+	}
+
+	#[test]
+	fn parses_definitions_strict_duplicates() {
+		let default_cfg = cfg("");
+		assert!(!default_cfg.definitions.strict_duplicates);
+
+		let strict_cfg = cfg("[definitions]\nstrict_duplicates = true\n");
+		assert!(strict_cfg.definitions.strict_duplicates);
+
+		assert!(ProjectConfig::parse("[definitions]\nunknown_key = true\n").is_err());
 	}
 }

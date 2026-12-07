@@ -16,7 +16,11 @@
  * table, and `enforced`), and each index's `cols` (field paths as SurrealQL spells
  * them, `tags.*`, `` `odd.name` ``) and `index` (empty for a standard index,
  * otherwise its definition, starting with its kind: `UNIQUE`, `COUNT`,
- * `FULLTEXT`, `HNSW`, `DISKANN`).
+ * `FULLTEXT`, `HNSW`, `DISKANN`). SurrealDB 4.0 also lists, on the `id`
+ * field of a table whose record id names its parts (`TYPE [city: string,
+ * at: datetime]`), its `components`, each with its `name`, in position
+ * order (`test/statement-engine.test.ts` pins it); a table whose id names
+ * nothing has none.
  */
 import { Effect } from 'effect';
 
@@ -31,6 +35,8 @@ export interface DeclaredTable {
 	readonly name: string;
 	/** `normal`, `any` or `relation`, as the emitter writes it. */
 	readonly type?: string;
+	/** The names of the parts of the record id, in order, when it names them. */
+	readonly idParts?: ReadonlyArray<string>;
 	readonly edge?: {
 		readonly in: ReadonlyArray<unknown>;
 		readonly out: ReadonlyArray<unknown>;
@@ -56,6 +62,7 @@ export interface SchemaDifference {
 		| 'table-kind'
 		| 'relation-enforced'
 		| 'relation-endpoints'
+		| 'id-parts'
 		| 'missing-index'
 		| 'index-kind'
 		| 'index-fields';
@@ -96,6 +103,21 @@ interface LiveIndex {
 	readonly cols?: ReadonlyArray<string>;
 	readonly index?: string;
 }
+
+interface LiveField {
+	readonly name?: string;
+	/** The named parts of a record id, on the `id` field (SurrealDB 4.0). */
+	readonly components?: ReadonlyArray<{ readonly name?: string }>;
+}
+
+/** The names of the parts of the record id `fields` define, in order. */
+const liveIdParts = (fields: ReadonlyArray<LiveField>): ReadonlyArray<string> =>
+	(fields.find((field) => field.name === 'id')?.components ?? []).map(
+		(component) => component.name ?? '',
+	);
+
+const partsText = (parts: ReadonlyArray<string>): string =>
+	parts.length === 0 ? '(none)' : `[${parts.join(', ')}]`;
 
 const messageOf = (cause: unknown): string =>
 	cause instanceof Error ? cause.message : String(cause);
@@ -180,6 +202,7 @@ const compareTable = (
 	declared: DeclaredTable,
 	live: LiveTable,
 	indexes: ReadonlyArray<LiveIndex>,
+	fields: ReadonlyArray<LiveField>,
 ): ReadonlyArray<SchemaDifference> => {
 	const table = declared.name;
 	const differences: Array<SchemaDifference> = [];
@@ -217,6 +240,19 @@ const compareTable = (
 				});
 			}
 		}
+	}
+	// Every row of a table whose id names its parts carries them as fields,
+	// so a row schema generated for other names, or for none, refuses it.
+	const wantParts = partsText(declared.idParts ?? []);
+	const haveParts = partsText(liveIdParts(fields));
+	if (wantParts !== haveParts) {
+		differences.push({
+			kind: 'id-parts',
+			table,
+			declared: wantParts,
+			live: haveParts,
+			message: `the record id of \`${table}\` is declared with the named parts ${wantParts} and defined with ${haveParts}`,
+		});
 	}
 	const byName = new Map(indexes.map((index) => [index.name, index]));
 	for (const [name, index] of Object.entries(declared.indexes ?? {})) {
@@ -262,9 +298,10 @@ const compareTable = (
  * The differences between what `store` declares and what the
  * {@link TestDatabase} in context defines, in the store's table order: a
  * declared table the database lacks, a table of another kind, a relation
- * whose `ENFORCED` flag or endpoint tables differ, and a declared index
- * that is missing, of another kind or over other fields. Definitions the
- * store does not declare are not differences. An empty list is a match.
+ * whose `ENFORCED` flag or endpoint tables differ, a record id whose named
+ * parts differ, and a declared index that is missing, of another kind or
+ * over other fields. Definitions the store does not declare are not
+ * differences. An empty list is a match.
  *
  * @example
  * const differences = yield* schemaDrift(store);
@@ -295,11 +332,17 @@ export const schemaDrift = (
 			}
 			const structure = yield* info<{
 				readonly indexes?: ReadonlyArray<LiveIndex>;
+				readonly fields?: ReadonlyArray<LiveField>;
 			}>(
 				`INFO FOR TABLE ${tableName(declared as unknown as PureTable)} STRUCTURE;`,
 			);
 			differences.push(
-				...compareTable(declared, live, structure?.indexes ?? []),
+				...compareTable(
+					declared,
+					live,
+					structure?.indexes ?? [],
+					structure?.fields ?? [],
+				),
 			);
 		}
 		return differences;

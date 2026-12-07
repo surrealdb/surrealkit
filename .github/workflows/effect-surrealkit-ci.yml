@@ -54,7 +54,8 @@ jobs:
                   node-version: ${{ matrix.node }}
 
             # Like vite-plugin-ci.yml: the package commits a bun.lock, not a
-            # package-lock.json; effect and surrealdb are pinned exactly.
+            # package-lock.json; surrealdb and @surrealdb/node come from git
+            # refs, which npm 11 installs.
             - name: Install dependencies
               run: npm install
 
@@ -96,12 +97,20 @@ jobs:
                   # npm 11 refuses even a dry run over a version already on the
                   # registry, which is the normal state between releases. The tarball
                   # check above is what this step is for; the dry run only adds
-                  # something for a version that has not been published yet.
+                  # something for a version that has not been published yet. npm 11
+                  # also refuses to publish a prerelease without a dist-tag, so it is
+                  # dry-run under its identifier: `rc` for 1.0.0-rc.3.
                   version="$(node -p 'require("./package.json").version')"
                   if [ -n "$(npm view "effect-surrealkit@$version" version 2>/dev/null)" ]; then
                       echo "effect-surrealkit@$version is already published; skipping npm publish --dry-run"
                   else
-                      npm publish --dry-run
+                      case "$version" in
+                          *-*)
+                              prerelease="${version#*-}"
+                              npm publish --dry-run --tag "${prerelease%%.*}"
+                              ;;
+                          *) npm publish --dry-run ;;
+                      esac
                   fi
 
     # `.surql` imports through the content mapper. The package's own type
@@ -229,8 +238,11 @@ jobs:
             fail-fast: false
             matrix:
                 # `surrealkit test --exec` needs SurrealDB 4.0 from 1.0.0-rc.1, and the
-                # JS SDK this package pins (2.2) supports it.
-                surrealdb: ["v4.0.0"]
+                # 3.0 JS SDK this package is developed on supports it. 4.0.2 is the
+                # latest 4.x release. The suites read the transport goldens named by
+                # this exact version (test/golden/transports/4.0.2-ws.json and
+                # -http.json); test/ci.test.ts fails when they are missing.
+                surrealdb: ["v4.0.2"]
         services:
             surrealdb:
                 image: surrealdb/surrealdb:${{ matrix.surrealdb }}
@@ -280,7 +292,7 @@ jobs:
             # schemas, and the statement and conformance suites. test:skips fails
             # when the suite does, or when the skipped tests differ from the
             # committed lists test/skips/remote-4.0.txt and remote-4.0-http.txt,
-            # which are pinned against the server version above (v4.0.0).
+            # which are pinned against the server version above (v4.0.2).
             - name: Engine, field-presence, statement and conformance suites
               env:
                   SURREAL_URL: ws://127.0.0.1:8000/rpc

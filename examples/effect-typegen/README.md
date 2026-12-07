@@ -24,6 +24,12 @@ npm run check                      # CI: fail if the committed generated files a
 npm run typecheck                  # tsc --noEmit, strict + exactOptionalPropertyTypes
 ```
 
+`effect` and `surrealdb` are declared as `effect-surrealkit` declares them for
+its own development, the `surrealdb` 3.0 SDK from a git ref, because the
+generated modules and `effect-surrealkit` must resolve the same release of
+each: two copies of `effect` make every schema of one unassignable to the
+other's. npm 12 fetches no git dependency by default; add `--allow-git=root`.
+
 `surrealkit` must be on `PATH` (`cargo install surrealkit`, or the workspace's
 `target/debug`). In this repository CI regenerates the files and runs the
 typecheck, so a change to SurrealKit or to the emitter that changes the

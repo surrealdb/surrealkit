@@ -1,11 +1,4 @@
-import {
-	AuthenticationError,
-	ExpressionError,
-	InvalidSessionError,
-	NotAllowedError,
-	NotFoundError,
-} from 'surrealdb';
-
+import { deliveryOf, isSurrealError } from 'surrealdb';
 import type { AnyStatement } from '../../statement/statement.js';
 import {
 	StatementConflict,
@@ -33,22 +26,110 @@ export const causedBy = (
 	return false;
 };
 
+/**
+ * The server's error kinds, by the tag of the SDK's class for each. The
+ * SDK's internal error carries its kind as the server sent it.
+ */
+const serverKinds: Readonly<Record<string, string>> = {
+	SurrealValidationError: 'Validation',
+	SurrealConfigurationError: 'Configuration',
+	SurrealThrownError: 'Thrown',
+	SurrealQueryError: 'Query',
+	SurrealSerializationError: 'Serialization',
+	SurrealNotAllowedError: 'NotAllowed',
+	SurrealNotFoundError: 'NotFound',
+	SurrealAlreadyExistsError: 'AlreadyExists',
+	SurrealServerConnectionError: 'Connection',
+};
+
+/**
+ * The kind of a server error the SDK reported, or `undefined` for any other
+ * error. Read by shape, not by class, so a second installed copy of the SDK
+ * still maps.
+ */
+export const serverKind = (error: unknown): string | undefined => {
+	if (typeof error !== 'object' || error === null) return;
+	const { _tag, kind } = error as {
+		readonly _tag?: unknown;
+		readonly kind?: unknown;
+	};
+	if (_tag === 'SurrealServerInternalError')
+		return typeof kind === 'string' ? kind : 'Internal';
+	return typeof _tag === 'string' ? serverKinds[_tag] : undefined;
+};
+
+/** The kind of a server error's detail, when it has one. */
+const detailKind = (error: unknown): unknown =>
+	(error as { readonly details?: { readonly kind?: unknown } }).details?.kind;
+
+/** Whether the SDK error is the server's report of a transaction conflict. */
+export const isConflict = (error: unknown): boolean =>
+	serverKind(error) === 'Query' &&
+	detailKind(error) === 'TransactionConflict';
+
+/** Whether the SDK error is a statement rolled back by another's failure. */
+const isNotExecuted = (error: unknown): boolean =>
+	serverKind(error) === 'Query' &&
+	(detailKind(error) === 'NotExecuted' || detailKind(error) === 'Cancelled');
+
+const tagOf = (error: unknown): unknown =>
+	(error as { readonly _tag?: unknown })._tag;
+
+/** A capability the connection's layer does not provide. */
+export class UnsupportedCapability extends Error {
+	constructor(readonly capability: 'live' | 'transactions' | 'stream') {
+		super(
+			capability === 'live'
+				? 'the connection has no live queries'
+				: capability === 'stream'
+					? 'the connection has no streamed queries'
+					: 'the connection has no interactive transactions',
+		);
+	}
+}
+
+/** The SDK, or the connection, cannot do what was asked. */
+export const isUnsupported = (cause: unknown): boolean =>
+	cause instanceof UnsupportedCapability ||
+	tagOf(cause) === 'SurrealUnsupportedFeatureError' ||
+	(serverKind(cause) === 'Configuration' &&
+		detailKind(cause) === 'LiveQueryNotSupported');
+
+/** Errors the SDK fails a call with before it is sent, or that refuse it. */
+const refusals: ReadonlySet<unknown> = new Set([
+	'SurrealAuthenticationError',
+	'SurrealConnectionUnavailableError',
+	'SurrealExpressionError',
+	'SurrealUsageError',
+	'SurrealEncodeError',
+	'SurrealUnsupportedFeatureError',
+	'SurrealUnsupportedVersionError',
+]);
+
+/** The engine rejected the request, or the SDK refused it before dispatch. */
+export const isDefiniteRejection = (cause: unknown): boolean =>
+	serverKind(cause) !== undefined ||
+	refusals.has(tagOf(cause)) ||
+	cause instanceof UnsupportedCapability;
+
 export const isAuthenticationFailure = (cause: unknown): boolean =>
 	causedBy(
 		cause,
 		(error) =>
-			error instanceof AuthenticationError ||
-			(error instanceof NotAllowedError &&
-				error.details?.kind === 'Auth'),
+			tagOf(error) === 'SurrealAuthenticationError' ||
+			(serverKind(error) === 'NotAllowed' &&
+				detailKind(error) === 'Auth'),
 	);
 
 export const isClosedSession = (cause: unknown): boolean =>
 	causedBy(
 		cause,
 		(error) =>
-			error instanceof InvalidSessionError ||
-			(error instanceof NotFoundError &&
-				error.details?.kind === 'Session'),
+			(tagOf(error) === 'SurrealUsageError' &&
+				(error as { readonly reason?: unknown }).reason ===
+					'session-closed') ||
+			(serverKind(error) === 'NotFound' &&
+				detailKind(error) === 'Session'),
 	);
 
 export type FailedSlot = Extract<SlotAnswer, { readonly ok: false }>;
@@ -56,19 +137,15 @@ export type FailedSlot = Extract<SlotAnswer, { readonly ok: false }>;
 /** The SDK marks statements rolled back by a different failure as not executed. */
 export const isCollateralFailure = (error: unknown): boolean => {
 	if (!(error instanceof Error)) return false;
-	const query = error as Error & {
-		readonly kind?: unknown;
-		readonly details?: unknown;
-		readonly isNotExecuted?: unknown;
-		readonly isCancelled?: unknown;
-	};
-	if (query.kind !== undefined && query.kind !== 'Query') return false;
-	if (query.isNotExecuted === true || query.isCancelled === true) return true;
+	const kind = serverKind(error);
+	if (kind !== undefined && kind !== 'Query' && kind !== 'Internal')
+		return false;
+	if (isNotExecuted(error)) return true;
 	// Older servers can report the same condition without structured details.
 	return (
-		!query.details &&
+		detailKind(error) === undefined &&
 		/^(?:The query was not executed due to a (?:failed|cancelled) transaction|Cannot COMMIT: the transaction was aborted due to a prior error)/u.test(
-			query.message,
+			error.message,
 		)
 	);
 };
@@ -87,6 +164,61 @@ export const firstFailure = (
 };
 
 const thrownPrefix = 'An error occurred: ';
+
+const eventPrefix = 'Error while processing event ';
+
+/** A `THROW` raised inside an event, as read from the engine's message. */
+export interface EventThrow {
+	/**
+	 * The events the failure passed through, outermost first: the event
+	 * the statement's own write fired, then each event fired by a write of
+	 * the one before it. The last is the event whose body threw.
+	 */
+	readonly events: readonly [string, ...Array<string>];
+	/** The thrown text, without the engine's prefixes. */
+	readonly reason: string;
+}
+
+/**
+ * The `THROW` an engine message reports from inside an event, or
+ * `undefined` for a message of any other form.
+ *
+ * SurrealDB 3.3 and 4.0 name the event in front of the failure of one of
+ * its clauses, once per event the failure passes through:
+ *
+ * ```text
+ * Error while processing event <name>: An error occurred: <reason>
+ * Error while processing event <outer>: Error while processing event <inner>: An error occurred: <reason>
+ * ```
+ *
+ * `test/conformance.test.ts` pins both forms ("a THROW inside an event").
+ * The message is read from the left, and only its fixed parts decide what
+ * it is: an event's name ends at the first `: `, what follows a name must be
+ * another event prefix or the `THROW` prefix, and the reason is everything
+ * after the first `THROW` prefix. So a reason keeps any text of its own that
+ * looks like a prefix, and an event failure that is not a `THROW` (a
+ * duplicate on a unique index, a failed cast) is not read, whatever values
+ * its message quotes. The engine writes an event's name as it is, unescaped:
+ * a name that itself contains `: ` is cut short there and so is not read
+ * either.
+ */
+export const eventThrow = (message: string): EventThrow | undefined => {
+	const events: Array<string> = [];
+	let rest = message;
+	while (rest.startsWith(eventPrefix)) {
+		rest = rest.slice(eventPrefix.length);
+		const end = rest.indexOf(': ');
+		if (end <= 0) return;
+		events.push(rest.slice(0, end));
+		rest = rest.slice(end + ': '.length);
+	}
+	const [first, ...others] = events;
+	if (first === undefined || !rest.startsWith(thrownPrefix)) return;
+	return {
+		events: [first, ...others],
+		reason: rest.slice(thrownPrefix.length),
+	};
+};
 
 // The collector gives the SDK one query. Only complete, known diagnostic
 // strings from the SDK's preflight can be shown without exposing its input.
@@ -113,13 +245,49 @@ export class LiveRegistrationError extends Error {
 	}
 }
 
+/**
+ * What the SDK refused a batch for before sending it, as its message: its
+ * own transaction control, or a `RETURN` another statement follows. The SDK
+ * fails with `SurrealEncodeError` and the reason as its cause.
+ */
+const batchRefusal = (error: unknown): string | undefined => {
+	if (tagOf(error) !== 'SurrealEncodeError') return;
+	const cause = (error as { readonly cause?: unknown }).cause;
+	if (typeof cause !== 'object' || cause === null) return;
+	const { reason, statement } = cause as {
+		readonly reason?: unknown;
+		readonly statement?: unknown;
+	};
+	if (reason === 'transaction-control' && typeof statement === 'string') {
+		return `queries[0] contains a ${statement.toUpperCase()} statement. transaction() wraps the queries in BEGIN and COMMIT itself, so they must not contain any`;
+	}
+	if (
+		reason === 'return-before-end' ||
+		reason === 'return-replaces-results'
+	) {
+		return 'queries[0] contains a RETURN statement which is followed by another statement (in queries[0]). Inside a transaction RETURN ends it early: the statements after it would be skipped but the transaction would still commit. Use SELECT or a bare expression instead, or move the RETURN to the end';
+	}
+	return;
+};
+
 export const requestErrorText = (error: unknown): string => {
 	if (error instanceof LiveRegistrationError) return error.message;
-	if (error instanceof ExpressionError) {
-		const { message } = error;
-		if (transactionRefusals.has(message)) return message;
-	}
+	if (error instanceof Error && transactionRefusals.has(error.message))
+		return error.message;
+	const refusal = batchRefusal(error);
+	if (refusal !== undefined) return refusal;
 	return 'SurrealDB request failed';
+};
+
+export const makeRequestError = (
+	statement: string,
+	cause: unknown,
+): StatementRequestError => {
+	const delivery = isSurrealError(cause) ? deliveryOf(cause) : undefined;
+	const message = requestErrorText(cause);
+	return delivery === undefined
+		? new StatementRequestError({ statement, message, cause })
+		: new StatementRequestError({ statement, message, cause, delivery });
 };
 
 /** The statement that declares a `THROW` message, and where. */
@@ -182,10 +350,14 @@ const duplicateMessage =
  * the value, so the message, not the kind, tells a duplicate from a record
  * that exists.
  */
-export const isIndexDuplicate = (error: Reported): boolean =>
-	typeof error.kind === 'string' &&
-	error.kind !== 'Thrown' &&
-	duplicateMessage.test(error.message);
+export const isIndexDuplicate = (error: Reported): boolean => {
+	const kind = serverKind(error) ?? error.kind;
+	return (
+		typeof kind === 'string' &&
+		kind !== 'Thrown' &&
+		duplicateMessage.test(error.message)
+	);
+};
 
 /**
  * The declared unique index that the engine error `error` reports a
@@ -221,7 +393,8 @@ export const conflictingIndex = (
  * unique index (`isIndexDuplicate`).
  */
 export const isRecordExists = (error: Reported): boolean => {
-	if (error.kind !== 'AlreadyExists' || isIndexDuplicate(error)) return false;
+	if ((serverKind(error) ?? error.kind) !== 'AlreadyExists') return false;
+	if (isIndexDuplicate(error)) return false;
 	const { details } = error as {
 		readonly details?: { readonly kind?: unknown };
 	};
@@ -248,11 +421,48 @@ const indexDeclarer = (
 		: `one of ${names.map((name) => `\`${name}\``).join(', ')}`;
 };
 
+/** A `THROW` as the client reports it: its text, and the events it passed through. */
+interface Thrown {
+	readonly reason: string;
+	readonly event?: string;
+	readonly events?: ReadonlyArray<string>;
+}
+
+/**
+ * The `THROW` the engine error `error` reports, or `undefined`: one raised
+ * inside an event, whatever the error's kind, or an error of kind `Thrown`.
+ */
+const thrownBy = (error: Error): Thrown | undefined => {
+	const kind = serverKind(error);
+	if (kind === undefined) return;
+	const fromEvent = eventThrow(error.message);
+	if (fromEvent !== undefined) {
+		return {
+			reason: fromEvent.reason,
+			event: fromEvent.events[0],
+			events: fromEvent.events,
+		};
+	}
+	if (kind !== 'Thrown') return;
+	return {
+		reason: error.message.startsWith(thrownPrefix)
+			? error.message.slice(thrownPrefix.length)
+			: error.message,
+	};
+};
+
 /**
  * Maps an SDK error to the client's error for the request `name`, which sent
  * `statements`: a declared `THROW`, a transaction conflict, a record that
  * exists or a duplicate on a declared unique index each get their own
  * class, and anything else is a request error.
+ *
+ * A `THROW` is read from an error of kind `Thrown`, and from an error of
+ * any server kind whose message is an event's report of one
+ * ({@link eventThrow}): SurrealDB 4.0 reports that as `Internal`. Either
+ * way the reason is the thrown text alone, which is what a statement
+ * declares, and a `THROW` from an event carries the events it passed
+ * through.
  *
  * The SDK chains server errors through `cause`. They are matched by shape
  * rather than by class, so a second installed copy of the SDK still maps.
@@ -271,27 +481,21 @@ export const classify = <Throws extends string, Unique extends string = never>(
 	const declared = new Set(
 		statements.flatMap((statement) => statement.uniqueIndexes ?? []),
 	);
-	let unexpected: string | undefined;
+	let unexpected: Thrown | undefined;
 	for (
 		let error: unknown = cause;
 		error instanceof Error;
 		error = error.cause
 	) {
-		const { isTransactionConflict, kind } = error as {
-			readonly isTransactionConflict?: unknown;
-			readonly kind?: unknown;
-		};
-		if (kind === 'Thrown') {
-			const reason = error.message.startsWith(thrownPrefix)
-				? error.message.slice(thrownPrefix.length)
-				: error.message;
-			const declarer = declaredBy(statements, reason);
+		const thrown = thrownBy(error);
+		if (thrown !== undefined) {
+			const declarer = declaredBy(statements, thrown.reason);
 			if (declarer !== undefined) {
-				return new StatementThrown<Throws>({ ...declarer, reason });
+				return new StatementThrown<Throws>({ ...declarer, ...thrown });
 			}
-			unexpected ??= reason;
+			unexpected ??= thrown;
 		}
-		if (isTransactionConflict === true) {
+		if (isConflict(error)) {
 			return new StatementConflict({
 				statement: name,
 				message: 'Transaction conflict',
@@ -323,13 +527,9 @@ export const classify = <Throws extends string, Unique extends string = never>(
 	if (unexpected !== undefined) {
 		return new StatementUnexpectedThrow({
 			statement: name,
-			reason: unexpected,
+			...unexpected,
 			cause,
 		});
 	}
-	return new StatementRequestError({
-		statement: name,
-		message: requestErrorText(cause),
-		cause,
-	});
+	return makeRequestError(name, cause);
 };
