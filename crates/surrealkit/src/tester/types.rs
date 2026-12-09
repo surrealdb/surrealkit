@@ -97,6 +97,18 @@ pub struct GlobalTestConfig {
 	pub actors: BTreeMap<String, ActorSpec>,
 	#[serde(default)]
 	pub fixtures: Vec<FixtureSpec>,
+	/// Run once, after the fixtures, before the first case. See [`HookPoint`].
+	#[serde(default)]
+	pub before_all: Vec<FixtureSpec>,
+	/// Run before every case.
+	#[serde(default)]
+	pub before_each: Vec<FixtureSpec>,
+	/// Run after every case, whether it passed or not.
+	#[serde(default)]
+	pub after_each: Vec<FixtureSpec>,
+	/// Run once, after the last case and the `--exec` command.
+	#[serde(default)]
+	pub after_all: Vec<FixtureSpec>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -130,10 +142,27 @@ pub struct SuiteSpec {
 	pub actors: BTreeMap<String, ActorSpec>,
 	#[serde(default)]
 	pub fixtures: Vec<FixtureSpec>,
+	/// Run once, after the fixtures, before the first case. See [`HookPoint`].
+	#[serde(default)]
+	pub before_all: Vec<FixtureSpec>,
+	/// Run before every case.
+	#[serde(default)]
+	pub before_each: Vec<FixtureSpec>,
+	/// Run after every case, whether it passed or not.
+	#[serde(default)]
+	pub after_each: Vec<FixtureSpec>,
+	/// Run once, after the last case and the `--exec` command.
+	#[serde(default)]
+	pub after_all: Vec<FixtureSpec>,
 	#[serde(default)]
 	pub cases: Vec<CaseSpec>,
 }
 
+/// SurrealQL run against a suite's database: a fixture, or a hook.
+///
+/// Exactly one of `sql` and `file` is set. `file` is relative to `tests/` in
+/// `tests/config.toml`, and to the suite file's directory in a suite. `actor`
+/// defaults to `root`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FixtureSpec {
@@ -527,5 +556,31 @@ action = "select"
 		assert!(toml::from_str::<SuiteSpec>("schema_from = \"migrations\"\n").is_err());
 		assert!(toml::from_str::<GlobalTestConfig>("[rollouts]\nparty = true\n").is_err());
 		assert_eq!(SchemaSource::Both.sources(), &[SchemaSource::Sync, SchemaSource::Rollouts]);
+	}
+}
+
+/// When a hook runs, for reports and error messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookPoint {
+	/// Once per suite, after the fixtures and once every actor is signed in,
+	/// before the first case.
+	BeforeAll,
+	/// Before every case. A failure fails that case, which then does not run.
+	BeforeEach,
+	/// After every case, whether it passed or not. A failure fails that case.
+	AfterEach,
+	/// Once per suite, after the last case and the `--exec` command, whenever
+	/// `before_all` succeeded. A failure is reported as one more failed case.
+	AfterAll,
+}
+
+impl HookPoint {
+	pub fn label(self) -> &'static str {
+		match self {
+			Self::BeforeAll => "before_all",
+			Self::BeforeEach => "before_each",
+			Self::AfterEach => "after_each",
+			Self::AfterAll => "after_all",
+		}
 	}
 }
