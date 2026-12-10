@@ -1167,6 +1167,20 @@ surrealkit seed           # applies new/changed seed files; skips unchanged ones
 surrealkit seed --force   # re-run every seed file, ignoring the tracking table
 ```
 
+Every `.surql` file under `database/seed/` runs, including files in subdirectories, so seeds can be grouped by area:
+
+```text
+database/seed/
+├── 000_reference.surql
+├── tenants/
+│   ├── 010_acme.surql
+│   └── 020_globex.surql
+└── users/
+    └── 010_admins.surql
+```
+
+Files run in path order, and a subdirectory sorts by its name: above, `000_reference.surql` runs first, then everything in `tenants/`, then everything in `users/`. Prefix names with numbers when the order matters. Each file is tracked by its path relative to the project folder (`seed/users/010_admins.surql`), so moving a file into or out of a subdirectory runs it again. `embed_seed!` and `surrealkit test` seed the same files in the same order.
+
 To ship seeds inside a binary (no filesystem at runtime), use the library's `embed_seed!` macro. See the [library README](crates/surrealkit/README.md#embedded-seeds-embed_seed--seed).
 
 ## Template Variables
@@ -1410,6 +1424,88 @@ Optional env fallbacks:
 - `SURREALKIT_TEST_BASE_URL`
 - `SURREALKIT_TEST_TIMEOUT_MS`
 - `SURREALDB_HOST` (used as API base URL fallback when test-specific base URL is not set)
+
+### Fixtures and hooks
+
+Fixtures and hooks run SurrealQL against a suite's database. Declare them in
+`database/tests/config.toml` to apply them to every suite, or in a suite file to
+apply them to that suite only. Each entry takes:
+
+| Field | |
+| --- | --- |
+| `name` | Shown in errors. Optional. |
+| `actor` | The actor that runs it. Defaults to `root`. |
+| `sql` | Inline SurrealQL. |
+| `file` | A `.surql` file instead of `sql`: relative to `database/tests/` in `config.toml`, and to the suite file's directory in a suite. |
+
+Each entry needs exactly one of `sql` and `file`. A hook that has neither or both
+is rejected when the suite loads. `${VAR}` [template variables](#template-variables)
+are substituted as in other SurrealQL.
+
+```toml
+# database/tests/suites/orders.toml
+name = "orders"
+
+[[fixtures]]
+name = "access method"
+file = "../fixtures/access.surql"
+
+[[before_all]]
+name = "reference data"
+sql = "CREATE currency:gbp SET symbol = '£';"
+
+[[before_each]]
+name = "empty basket"
+sql = "DELETE basket; CREATE basket:main SET items = [];"
+
+[[after_each]]
+name = "drop orders"
+sql = "DELETE order;"
+
+[[after_all]]
+name = "audit"
+actor = "root"
+file = "audit.surql"
+
+[[cases]]
+name = "an empty basket totals zero"
+kind = "sql_expect"
+sql = "RETURN math::sum(basket:main.items.price);"
+assertions = [{ path = ".", equals = 0 }]
+```
+
+A suite runs them in this order:
+
+1. Setup, sync and seed.
+2. `fixtures`: those run as `root` first, then the rest once every actor is signed
+   in. Fixtures can therefore define the access methods that record actors sign up through.
+3. `before_all`, once, with every actor signed in.
+4. For each case: `before_each`, the case, then `after_each`.
+5. The `--exec` command, if given.
+6. `after_all`, once.
+7. Teardown: the database is removed (unless `--keep-db`).
+
+Hooks from `config.toml` wrap a suite's own hooks, in the same way as in other test
+frameworks. For `before_all` and `before_each`, the `config.toml` hooks run first and
+then the suite's hooks. For `after_each` and `after_all`, the suite's hooks run first
+and then the `config.toml` hooks. Within one file, hooks run in the order they are
+written.
+
+Cases in a suite share one database. Use `before_each` and `after_each` when every case
+must start from the same state.
+
+When a hook fails:
+
+| Hook | Result |
+| --- | --- |
+| `fixtures` or `before_all` | The suite fails, as when setup or sync fails. No case runs, and `after_all` does not run. |
+| `before_each` | That case fails with the hook's error and is not run. `after_each` still runs. |
+| `after_each` | That case fails, with the hook's error added to its message. |
+| `after_all` | It is reported as one more failed case, named `after_all`, of kind `hook`. |
+
+Hooks are not counted as cases. `after_all` runs after a failed case and after
+`--fail-fast` stops a suite early. It does not run when the run is interrupted
+(Ctrl-C), because teardown removes the database anyway.
 
 ### Example Suite
 

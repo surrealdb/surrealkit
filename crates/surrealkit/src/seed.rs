@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
+use walkdir::WalkDir;
 
 use crate::constants::seed_dir;
 use crate::core::{display, exec_surql, sha256_hex};
@@ -73,8 +74,8 @@ impl<'a> Seed<'a> {
 		}
 	}
 
-	/// Seed from a project folder on disk. Resolves `<folder>/seed/` (preferred)
-	/// Reads `<folder>/seed/*.surql`.
+	/// Seed from a project folder on disk: every `.surql` file under
+	/// `<folder>/seed/`, subdirectories included, in path order.
 	pub fn from_dir(folder: impl Into<String>) -> Self {
 		Self {
 			source: SeedSource::Dir(folder.into()),
@@ -193,8 +194,13 @@ async fn apply_seed(
 	Ok(())
 }
 
-/// Run all `.surql` files directly inside `dir` (single level, lexicographic),
-/// with `__seed` hash tracking.
+/// Run every `.surql` file under `dir`, subdirectories included, with `__seed`
+/// hash tracking.
+///
+/// Files run in path order, the same walk `embed_seed!` and schema sync use, so a
+/// project seeds the same files in the same order whichever way it seeds. A
+/// subdirectory's files sort by its name: `seed/a/x.surql` runs before
+/// `seed/b.surql`.
 async fn run_dir(
 	db: &Surreal<Any>,
 	root: Option<&str>,
@@ -202,13 +208,15 @@ async fn run_dir(
 	vars: &TemplateVars,
 	force: bool,
 ) -> Result<()> {
-	let mut files: Vec<PathBuf> = fs::read_dir(dir)
-		.with_context(|| format!("reading directory {}", display(dir)))?
-		.filter_map(|entry| {
-			let path = entry.ok()?.path();
-			(path.extension().and_then(|e| e.to_str()) == Some("surql")).then_some(path)
-		})
-		.collect();
+	let mut files: Vec<PathBuf> = Vec::new();
+	for entry in WalkDir::new(dir).follow_links(true) {
+		let entry = entry.with_context(|| format!("reading directory {}", display(dir)))?;
+		if entry.file_type().is_file()
+			&& entry.path().extension().and_then(|e| e.to_str()) == Some("surql")
+		{
+			files.push(entry.into_path());
+		}
+	}
 
 	if files.is_empty() {
 		return Err(anyhow!("no .surql files found in {}", display(dir)));
@@ -358,6 +366,53 @@ mod tests {
 			db.query("SELECT count() FROM ordered GROUP ALL").await.unwrap().take(0).unwrap();
 		let n = count.and_then(|v| v["count"].as_u64()).unwrap_or(0);
 		assert_eq!(n, 2, "both files should have been seeded");
+	}
+
+	#[tokio::test]
+	async fn seed_dir_runs_files_in_subdirectories_in_path_order() {
+		let tmp = TempDir::new().unwrap();
+		fs::create_dir_all(tmp.path().join("a/deeper")).unwrap();
+		fs::create_dir_all(tmp.path().join("b")).unwrap();
+		// Each file appends its label, so the final array records the run order.
+		let append = |label: &str| format!("UPSERT run_log:only SET labels += '{label}';");
+		fs::write(tmp.path().join("c.surql"), append("c")).unwrap();
+		fs::write(tmp.path().join("b/x.surql"), append("b/x")).unwrap();
+		fs::write(tmp.path().join("a/deeper/y.surql"), append("a/deeper/y")).unwrap();
+		fs::write(tmp.path().join("a/z.surql"), append("a/z")).unwrap();
+		fs::write(tmp.path().join("0_first.surql"), append("0_first")).unwrap();
+
+		let db = mem_db().await;
+		seed_from_dir(&db, tmp.path(), &TemplateVars::default()).await.unwrap();
+
+		let labels: Vec<String> =
+			db.query("RETURN run_log:only.labels").await.unwrap().take(0).unwrap();
+		assert_eq!(
+			labels,
+			vec!["0_first", "a/deeper/y", "a/z", "b/x", "c"],
+			"every file runs once, nested ones included, in path order"
+		);
+	}
+
+	#[tokio::test]
+	async fn nested_seed_files_are_tracked_by_folder_relative_key() {
+		let tmp = TempDir::new().unwrap();
+		let folder = tmp.path().join("database");
+		fs::create_dir_all(folder.join("seed/users")).unwrap();
+		fs::write(folder.join("seed/users/admins.surql"), "CREATE nested_marker;").unwrap();
+		let folder = folder.to_string_lossy().to_string();
+
+		let db = mem_db().await;
+		Seed::from_dir(&folder).run(&db).await.unwrap();
+		Seed::from_dir(&folder).run(&db).await.unwrap();
+
+		assert_eq!(
+			count_rows(&db, "nested_marker").await,
+			1,
+			"second run skips the unchanged file"
+		);
+		let keys: Vec<String> =
+			db.query("SELECT VALUE key FROM __seed").await.unwrap().take(0).unwrap();
+		assert_eq!(keys, vec!["seed/users/admins.surql"]);
 	}
 
 	#[tokio::test]
