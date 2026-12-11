@@ -16,7 +16,7 @@
 use serde_json::Value;
 
 use super::build_v2::{RawField, RawFunction, RawIndex, RawSchema, RawTable};
-use super::define::{adjacent_run, is_clause_word, parse_field};
+use super::define::{FieldDefine, adjacent_run, is_clause_word, parse_field};
 use super::diagnostics::{Diagnostic, Severity, codes};
 use super::document::{
 	Access, AccessMethod, Analyzer, Api, ApiAction, BearerSubject, Bucket, Changefeed, Config,
@@ -453,22 +453,9 @@ fn table(name: &str, define: &str, info: &Value) -> RawTable {
 
 	let mut fields = Vec::new();
 	for (field_name, define) in entries(info, "fields") {
-		let f = parse_field(&define);
-		fields.push(RawField {
-			name: field_name,
-			kind: f.kind.map(str::to_string),
-			flexible: f.flexible,
-			readonly: f.readonly,
-			inline: f.inline,
-			default: f.default.map(|(always, expr)| (expr.to_string(), always)),
-			value: f.value.map(str::to_string),
-			computed: f.computed.map(str::to_string),
-			assert: f.assert.map(str::to_string),
-			reference: f.reference.map(str::to_string),
-			permissions: field_permissions(f.permissions),
-			comment: f.comment.clone(),
-			define: Some(define.clone()),
-		});
+		let mut field = read_field(&define, parse_field(&define));
+		field.name = field_name;
+		fields.push(field);
 	}
 	let indexes = entries(info, "indexes").into_iter().map(|(_, d)| index(&d)).collect();
 	let events = entries(info, "events").into_iter().map(|(_, d)| event(&d)).collect();
@@ -486,6 +473,25 @@ fn table(name: &str, define: &str, info: &Value) -> RawTable {
 		fields,
 		indexes,
 		events,
+	}
+}
+
+/// Decode a plain INFO field definition, retaining its SQL-rendered name.
+pub(super) fn read_field(define: &str, field: FieldDefine<'_>) -> RawField {
+	RawField {
+		name: field.name.to_string(),
+		kind: field.kind.map(str::to_string),
+		flexible: field.flexible,
+		readonly: field.readonly,
+		inline: field.inline,
+		default: field.default.map(|(always, expr)| (expr.to_string(), always)),
+		value: field.value.map(str::to_string),
+		computed: field.computed.map(str::to_string),
+		assert: field.assert.map(str::to_string),
+		reference: field.reference.map(str::to_string),
+		permissions: field_permissions(field.permissions),
+		comment: field.comment,
+		define: Some(define.to_string()),
 	}
 }
 
