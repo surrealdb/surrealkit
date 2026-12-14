@@ -7,7 +7,9 @@
  * with `declared`, and {@link schemaProblems} calls it for named texts
  * without rendering anything. Pure and host-neutral.
  */
+import type { Schema } from 'effect';
 import { type Analysis, analyzeSync } from './analyze.js';
+import { checkContent } from './content.js';
 import {
 	AnalyzeError,
 	type HoleDelimiters,
@@ -51,7 +53,11 @@ export interface DeclaredTable {
 	readonly fields: Readonly<
 		Record<
 			string,
-			{ readonly kind?: string; readonly rejectsNone?: boolean }
+			{
+				readonly kind?: string;
+				readonly rejectsNone?: boolean;
+				readonly write?: 'derived' | 'create';
+			}
 		>
 	>;
 	/**
@@ -418,6 +424,7 @@ export const checkText = (
 	sql: string,
 	declared: DeclaredNames | undefined,
 	holes: HoleDelimiters | undefined,
+	params?: Readonly<Record<string, Schema.Top>>,
 ): CheckedText => {
 	let analysis: Analysis;
 	try {
@@ -436,6 +443,18 @@ export const checkText = (
 			: checkUses(analysis.uses, detail, schemaChanges);
 	// A fill at a hole that starts a statement can define a field.
 	const fieldsUnknown = schemaChanges || holeStartsStatement(sql, holes);
+	const content = checkContent(
+		analysis.content ?? [],
+		fieldsUnknown ? undefined : detail,
+		params,
+	);
+	if (content.length)
+		analysis = {
+			...analysis,
+			diagnostics: [...analysis.diagnostics, ...content].sort(
+				(a, b) => a.offset - b.offset,
+			),
+		};
 	const problems = [
 		...undeclared(sql, declared, holes),
 		...(checked?.problems ?? []),
@@ -463,6 +482,8 @@ export const checkText = (
 
 /** One named text for {@link schemaProblems}. */
 export interface SchemaText {
+	/** Check encoded parameter types when a consumer supplies the actual codecs. */
+	readonly params?: Readonly<Record<string, Schema.Top>>;
 	/** Any non-empty string; it only labels the text's problems. */
 	readonly name: string;
 	readonly sql: string;
@@ -486,6 +507,8 @@ export interface SchemaProblem {
 }
 
 export interface SchemaProblemsOptions {
+	/** Require a separate review for any CONTENT expression outside the grammar. */
+	readonly requireVerifiedContent?: boolean;
 	/** The literal delimiters of a hole; default `__` and `__`. */
 	readonly holes?: HoleDelimiters;
 }
@@ -541,12 +564,12 @@ export const schemaProblems = (
 				text,
 			});
 	};
-	for (const { name, sql } of texts) {
+	for (const { name, sql, params } of texts) {
 		if (name === '') {
 			add(name, 1, undefined, 'unnamed', 'a text has no name');
 			continue;
 		}
-		const checked = checkText(sql, declared, options.holes);
+		const checked = checkText(sql, declared, options.holes, params);
 		if (checked.kind === 'refused') {
 			const { line, column, code, message } = checked.error;
 			add(name, line, column, code, message);
@@ -555,7 +578,11 @@ export const schemaProblems = (
 		for (const problem of checked.problems)
 			add(name, problem.line, undefined, problem.code, problem.message);
 		for (const diagnostic of checked.analysis.diagnostics)
-			if (diagnostic.severity === 'error')
+			if (
+				diagnostic.severity === 'error' ||
+				(options.requireVerifiedContent &&
+					diagnostic.code === 'unverifiedContent')
+			)
 				add(
 					name,
 					diagnostic.line,

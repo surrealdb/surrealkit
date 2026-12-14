@@ -34,7 +34,7 @@ export type EVisibleEncoded = typeof EVisible.Encoded;
 
 /** Input for `CREATE e CONTENT` / `INSERT`. The record id is an operation argument. */
 export const ECreate = Schema.Struct({
-	w: Schema.optionalKey(EFields.w),
+	w: SurrealSchema.createKey(EFields.w),
 });
 export type ECreate = typeof ECreate.Type;
 export type ECreateEncoded = typeof ECreate.Encoded;

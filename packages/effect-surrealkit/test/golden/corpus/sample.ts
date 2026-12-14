@@ -35,7 +35,7 @@ export type SampleVisibleEncoded = typeof SampleVisible.Encoded;
 
 /** Input for `CREATE sample CONTENT` / `INSERT`. The record id is an operation argument. */
 export const SampleCreate = Schema.Struct({
-	level: Schema.optionalKey(SampleFields.level),
+	level: SurrealSchema.createKey(SampleFields.level),
 });
 export type SampleCreate = typeof SampleCreate.Type;
 export type SampleCreateEncoded = typeof SampleCreate.Encoded;

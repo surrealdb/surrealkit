@@ -312,3 +312,35 @@ export const recordingScoped = (
 		startRecording(kind, name),
 		({ finish }) => finish,
 	).pipe(Effect.map(({ recorder }) => recorder));
+
+/** The SDK owns the request and does not expose its bind and decode clocks.
+ * Count one completed statement only after it returns. In particular, a
+ * rejected binding or an expired scope cannot imply a transport send. */
+export const recordExecution = <A, E, R>(
+	request: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> =>
+	Effect.gen(function* () {
+		const collectors = yield* timingCollectors;
+		if (collectors.length === 0) return yield* request;
+		const start = yield* Clock.currentTimeNanos;
+		const result = yield* request;
+		const total = Duration.nanos((yield* Clock.currentTimeNanos) - start);
+		const name = 'transaction.execute';
+		for (const collect of collectors)
+			collect({
+				name,
+				kind: 'interactive',
+				sends: 1,
+				total,
+				wait: total,
+				encode: Duration.zero,
+				decode: Duration.zero,
+				statements: [{ statement: name }],
+			});
+		return result;
+	}).pipe(
+		withClientSpan('transaction.execute', {
+			kind: 'client',
+			attributes: { 'db.system.name': 'surrealdb' },
+		}),
+	);

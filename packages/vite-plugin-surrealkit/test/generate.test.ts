@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { build, createServer, type Plugin, type ViteDevServer } from 'vite';
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -171,6 +173,38 @@ describe('generate mode (dev server)', () => {
 		);
 		await sleep(200);
 		expect(reloads(payloads)).toBe(1);
+	});
+
+	it('compiles the last edit if the watcher coalesces a second change to the same file', async () => {
+		fixture = createFixture();
+		const dev = await startServer({
+			debounceMs: 1,
+			generatedDirs: ['src/generated'],
+		});
+		await settleWatcher();
+		const schema = 'database/schema/user.surql';
+		const file = path.join(fixture.root, schema);
+		// Deliver only the first watcher event, as when Vite throttles a rapid save.
+		await dev.watcher.unwatch(file);
+		fixture.publish('export const v = 1;\n');
+		const output = path.join(fixture.root, fixture.generatedFile);
+		const send = dev.hot.send.bind(dev.hot);
+		let reloads = 0;
+		dev.hot.send = ((...args: unknown[]) => {
+			if (
+				(args[0] as { type?: string })?.type === 'full-reload' &&
+				++reloads === 1
+			) {
+				fixture?.publish('export const v = 22;\n');
+				fixture?.write(schema, 'DEFINE TABLE second;\n');
+			}
+			return (send as (...values: unknown[]) => unknown)(...args);
+		}) as typeof dev.hot.send;
+		fixture.write(schema, 'DEFINE TABLE first;\n');
+		dev.watcher.emit('change', file);
+		await waitFor(() => reloads === 2, 'the final schema edit');
+		expect(readFileSync(output, 'utf8')).toBe('export const v = 22;\n');
+		expect(fixture.events()).toEqual(['done', 'done', 'done']);
 	});
 
 	it('never reloads after a failed generation', async () => {

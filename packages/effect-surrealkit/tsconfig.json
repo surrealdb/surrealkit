@@ -20,6 +20,7 @@
 			"node"
 		],
 		"paths": {
+			"effect-surrealkit/client": ["./src/client/index.ts"],
 			"effect-surrealkit": [
 				"./src/index.ts"
 			],

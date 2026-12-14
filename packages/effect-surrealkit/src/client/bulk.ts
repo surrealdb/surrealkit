@@ -110,7 +110,10 @@ export interface BulkSummary<A> {
 type RootSender = {
 	readonly transport: Pick<Transport, 'begin' | 'collect' | 'send'>;
 };
-type ScopedSender = { readonly transaction: Pick<TransactionHandle, 'send'> };
+type ScopedSender = {
+	readonly transaction: Pick<TransactionHandle, 'send'>;
+	readonly conflicts: WeakSet<StatementConflict> | undefined;
+};
 type BulkSender = RootSender | ScopedSender;
 type BulkFailure<E> =
 	| StatementError<string, string>
@@ -277,8 +280,16 @@ const submit = <Row, E, R>(
 					return { ...request, sdkRetry: false } as const;
 				}),
 			);
-			const sendFailure = (cause: unknown) =>
-				failureOf(statement, atomic, cause);
+			const sendFailure = (cause: unknown) => {
+				const error = failureOf(statement, atomic, cause);
+				if (
+					scoped &&
+					error instanceof StatementConflict &&
+					error !== cause
+				)
+					sender.conflicts?.add(error);
+				return error;
+			};
 			let raw: unknown;
 			let answers: ReadonlyArray<SlotAnswer> | undefined;
 			if (scoped) {

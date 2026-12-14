@@ -8,6 +8,7 @@
  * per operation, so refinements can rebuild every variant consistently.
  */
 import { Schema } from 'effect';
+import { createKey } from './row.js';
 
 /** An operation with its own generated schema. */
 export type Operation = 'select' | 'create' | 'merge' | 'content';
@@ -107,6 +108,15 @@ export interface FieldPermissions {
 	readonly fields?: { readonly [key: string]: FieldPermissions };
 }
 
+/** A field whose defining expression mirrors the record key or one tuple item. */
+export type IdAlias =
+	| { readonly kind: 'key' }
+	| {
+			readonly kind: 'component';
+			readonly position: number;
+			readonly name?: string;
+	  };
+
 export interface TableDescriptor {
 	readonly name: string;
 	readonly type: 'normal' | 'any' | 'relation';
@@ -121,6 +131,8 @@ export interface TableDescriptor {
 	 * and `excluded` in `create`, `merge` and `content`.
 	 */
 	readonly idParts?: ReadonlyArray<string>;
+	/** Read-only mirrors by field name. Absent when none is proven. */
+	readonly idAliases?: Readonly<Record<string, IdAlias>>;
 	readonly select: RowSchema;
 	/**
 	 * The stored row as a session reads it when field permissions may hide
@@ -258,11 +270,13 @@ type NoExtraKeys<R, Allowed> = R & {
 };
 
 type Rewrap<Old, New> = New extends Schema.Top
-	? Old extends Schema.optional<Schema.Top>
-		? Schema.optional<New>
-		: Old extends Schema.optionalKey<Schema.Top>
-			? Schema.optionalKey<New>
-			: New
+	? Old extends ReturnType<typeof createKey<Schema.Top>>
+		? ReturnType<typeof createKey<New>>
+		: Old extends Schema.optional<Schema.Top>
+			? Schema.optional<New>
+			: Old extends Schema.optionalKey<Schema.Top>
+				? Schema.optionalKey<New>
+				: New
 	: never;
 
 type AsFields<F> = F extends Schema.Struct.Fields ? F : never;
@@ -337,7 +351,9 @@ const replaceInRow = (
 		fields[key] =
 			replacement === undefined || fieldPresence === undefined
 				? field
-				: withPresence(replacement, fieldPresence);
+				: operation === 'create' && fieldPresence === 'optional'
+					? createKey(replacement)
+					: withPresence(replacement, fieldPresence);
 	}
 	const rebuilt = Schema.Struct(fields);
 	return isStructWithRest(row)

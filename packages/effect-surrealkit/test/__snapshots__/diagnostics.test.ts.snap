@@ -368,13 +368,13 @@ exports[`type diagnostics > content/merge-value-missing-fields 1`] = `
 
 exports[`type diagnostics > create/depth-two-extra-field 1`] = `
 [
-  "TS2345: Argument of type 'Expr<Struct<{ readonly settings: Struct<{ readonly notify: Struct<{ readonly email: Boolean; readonly bogus: declareConstructor<number, number, readonly [], number>; }>; }>; ... 29 more ...; readonly watchers: optionalKey<...>; }>, { ...; }>' is not assignable to parameter of type '"\`settings.notify.bogus\` is not a field \`person\` accepts in CREATE"'.",
+  "TS2345: Argument of type 'Expr<Struct<{ readonly settings: Struct<{ readonly notify: Struct<{ readonly email: Boolean; readonly bogus: declareConstructor<number, number, readonly [], number>; }>; }>; ... 29 more ...; readonly watchers: decodeTo<...>; }>, { ...; }>' is not assignable to parameter of type '"\`settings.notify.bogus\` is not a field \`person\` accepts in CREATE"'.",
 ]
 `;
 
 exports[`type diagnostics > create/extra-field 1`] = `
 [
-  "TS2345: Argument of type 'Expr<Struct<{ readonly bogus: declareConstructor<number, number, readonly [], number>; readonly address: StructWithRest<Struct<{ readonly city: declareConstructor<string, string, readonly [], string>; }>, readonly [...]>; ... 15 more ...; readonly updated_at: optionalKey<...>; }>, { ...; }>' is not assignable to parameter of type '"\`bogus\` is not a field \`person\` accepts in CREATE"'.",
+  "TS2345: Argument of type 'Expr<Struct<{ readonly bogus: declareConstructor<number, number, readonly [], number>; readonly address: StructWithRest<Struct<{ readonly city: declareConstructor<string, string, readonly [], string>; }>, readonly [...]>; ... 15 more ...; readonly updated_at: decodeTo<...>; }>, { ...; }>' is not assignable to parameter of type '"\`bogus\` is not a field \`person\` accepts in CREATE"'.",
 ]
 `;
 
@@ -403,6 +403,42 @@ exports[`type diagnostics > create/return-before 1`] = `
     Argument of type '"before"' is not assignable to parameter of type '"CREATE has no RETURN BEFORE: a record it makes had no state before"'.
   Overload 2 of 2, '(fields: (row: RowExprs<{ readonly name: "person"; readonly type: "normal"; readonly schemafull: true; readonly drop: false; readonly id: brand<declareConstructor<_RecordId<"person">, _RecordId<"person">, readonly [...], _RecordId<...>>, "corpus/person">; ... 10 more ...; readonly indexes: { ...; }; }>) => CheckedProjection<...>): Create<...>', gave the following error.
     Argument of type 'string' is not assignable to parameter of type '(row: RowExprs<{ readonly name: "person"; readonly type: "normal"; readonly schemafull: true; readonly drop: false; readonly id: brand<declareConstructor<_RecordId<"person">, _RecordId<"person">, readonly [...], _RecordId<...>>, "corpus/person">; ... 10 more ...; readonly indexes: { ...; }; }>) => CheckedProjection<...'.",
+]
+`;
+
+exports[`type diagnostics > create-input/extra 1`] = `
+[
+  "TS2353: Object literal may only specify known properties, and 'key' does not exist in type '{ readonly amount: number; }'.",
+]
+`;
+
+exports[`type diagnostics > create-input/id 1`] = `
+[
+  "TS2345: Argument of type '"id"' is not assignable to parameter of type 'CreateKeys<{ readonly name: "payment"; readonly type: "normal"; readonly schemafull: true; readonly drop: false; readonly id: brand<declareConstructor<_RecordId<"payment">, _RecordId<"payment">, readonly [...], _RecordId<...>>, "scripts/payment">; ... 10 more ...; readonly indexes: { ...; }; }>'.",
+]
+`;
+
+exports[`type diagnostics > create-input/missing-key 1`] = `
+[
+  "TS2345: Argument of type 'Expr<ObjectCodec<{ readonly amount: Expr<Number, { readonly price: Number; }>; readonly wallet: Expr<brand<declareConstructor<_RecordId<"wallet">, _RecordId<"wallet">, readonly [declareConstructor<RecordIdValue, RecordIdValue, readonly [], RecordIdValue>], _RecordId<...>>, "scripts/wallet">, { ...; }>; }>, { ...; } ...' is not assignable to parameter of type '"\`key\` is required by \`payment\` in CREATE"'.",
+]
+`;
+
+exports[`type diagnostics > create-input/missing-nullable 1`] = `
+[
+  "TS2741: Property 'bio' is missing in type '{}' but required in type '{ readonly bio: string | null; readonly nickname?: string | undefined; }'.",
+]
+`;
+
+exports[`type diagnostics > create-input/partial-object 1`] = `
+[
+  "TS2345: Argument of type 'Expr<declareConstructor<{ readonly amount: number; }, { readonly amount: number; }, readonly [Struct<Pick<{ readonly amount: declareConstructor<number, number, readonly [], number>; readonly key: declareConstructor<string, string, readonly [], string>; readonly wallet: brand<...>; }, "amount">>], { ...; }>, { ...; }>' is not assignable to parameter of type '"\`key\` is required by \`payment\` in CREATE" | "\`wallet\` is required by \`payment\` in CREATE"'.",
+]
+`;
+
+exports[`type diagnostics > create-input/wrong-wallet 1`] = `
+[
+  "TS2345: Argument of type 'Expr<ObjectCodec<{ readonly amount: Expr<Number, { readonly price: Number; }>; readonly key: Expr<String, { readonly key: String; }>; readonly wallet: Expr<String, { ...; }>; }>, { ...; } & { ...; }>' is not assignable to parameter of type '"\`wallet\` is not a value \`payment\` accepts in CREATE"'.",
 ]
 `;
 
@@ -472,7 +508,7 @@ exports[`type diagnostics > family/missing-fill 1`] = `
 
 exports[`type diagnostics > family/option-without-text 1`] = `
 [
-  "TS2345: Argument of type '{ price: string[]; region: readonly [false, true]; vector: readonly [false, true]; }' is not assignable to parameter of type '"choose('price', …) has no text for \`none\`" | "choose('price', …) has no text for \`capped\`" | "choose('price', …) has a text for \`false\`, which is not a value of the axis" | "choose('price', …) has a text for \`true\`, which is not a value of the axis"'.",
+  "TS2345: Argument of type '{ price: string[]; region: readonly [false, true]; vector: readonly [false, true]; }' is not assignable to parameter of type '"choose('price', …) has no text for \`none\`" | "choose('price', …) has no text for \`capped\`" | "choose('price', …) has a text for \`true\`, which is not a value of the axis" | "choose('price', …) has a text for \`false\`, which is not a value of the axis"'.",
 ]
 `;
 
@@ -680,7 +716,7 @@ exports[`type diagnostics > group/ungrouped-field 1`] = `
 
 exports[`type diagnostics > insert/extra-field 1`] = `
 [
-  "TS2345: Argument of type 'Expr<Struct<{ readonly bogus: declareConstructor<string, string, readonly [], string>; readonly address: StructWithRest<Struct<{ readonly city: declareConstructor<string, string, readonly [], string>; }>, readonly [...]>; ... 15 more ...; readonly updated_at: optionalKey<...>; }>, { ...; }>' is not assignable to parameter of type '"\`bogus\` is not a field \`person\` accepts in INSERT"'.",
+  "TS2345: Argument of type 'Expr<Struct<{ readonly bogus: declareConstructor<string, string, readonly [], string>; readonly address: StructWithRest<Struct<{ readonly city: declareConstructor<string, string, readonly [], string>; }>, readonly [...]>; ... 15 more ...; readonly updated_at: decodeTo<...>; }>, { ...; }>' is not assignable to parameter of type '"\`bogus\` is not a field \`person\` accepts in INSERT"'.",
 ]
 `;
 
@@ -692,7 +728,7 @@ exports[`type diagnostics > insert/rows-missing-field 1`] = `
 
 exports[`type diagnostics > insert-relation/no-endpoints 1`] = `
 [
-  "TS2345: Argument of type 'Expr<Struct<{ readonly role: optionalKey<Literals<readonly ["lead", "member"]>>; readonly since: optionalKey<declareConstructor<DateTime, DateTime, readonly [], DateTime>>; }>, { ...; }>' is not assignable to parameter of type '"\`in\` is required by \`member_of\` in INSERT RELATION" | "\`out\` is required by \`member_of\` in INSERT RELATION"'.",
+  "TS2345: Argument of type 'Expr<Struct<{ readonly role: decodeTo<toType<optional<Literals<readonly ["lead", "member"]>>>, optional<Literals<readonly ["lead", "member"]>>, never, never>; readonly since: decodeTo<...>; }>, { ...; }>' is not assignable to parameter of type '"\`in\` is required by \`member_of\` in INSERT RELATION" | "\`out\` is required by \`member_of\` in INSERT RELATION"'.",
 ]
 `;
 
@@ -704,13 +740,13 @@ exports[`type diagnostics > insert-relation/wrong-endpoint 1`] = `
 
 exports[`type diagnostics > interactive-no-bulk-atomic 1`] = `
 [
-  "TS2353: Object literal may only specify known properties, and 'atomic' does not exist in type 'Omit<BulkOptions<"values", number, never, never>, "atomic" | "retry">'.",
+  "TS2353: Object literal may only specify known properties, and 'atomic' does not exist in type 'Omit<BulkOptions<"values", number, never, never>, "retry" | "atomic">'.",
 ]
 `;
 
 exports[`type diagnostics > interactive-no-bulk-retry 1`] = `
 [
-  "TS2353: Object literal may only specify known properties, and 'retry' does not exist in type 'Omit<BulkOptions<"values", number, never, never>, "atomic" | "retry">'.",
+  "TS2353: Object literal may only specify known properties, and 'retry' does not exist in type 'Omit<BulkOptions<"values", number, never, never>, "retry" | "atomic">'.",
 ]
 `;
 
@@ -1430,7 +1466,7 @@ exports[`type diagnostics > relate/return-before 1`] = `
 
 exports[`type diagnostics > relate/wrong-content 1`] = `
 [
-  "TS2345: Argument of type 'Expr<Struct<{ readonly address: StructWithRest<Struct<{ readonly city: declareConstructor<string, string, readonly [], string>; }>, readonly [$Record<String, Codec<SurrealValue, SurrealValue, never, never>>]>; ... 15 more ...; readonly updated_at: optionalKey<...>; }>, { ...; }>' is not assignable to parameter of type '"\`role\` is not a value \`member_of\` accepts in RELATE"'.",
+  "TS2345: Argument of type 'Expr<Struct<{ readonly address: StructWithRest<Struct<{ readonly city: declareConstructor<string, string, readonly [], string>; }>, readonly [$Record<String, Codec<SurrealValue, SurrealValue, never, never>>]>; ... 15 more ...; readonly updated_at: decodeTo<...>; }>, { ...; }>' is not assignable to parameter of type '"\`role\` is not a value \`member_of\` accepts in RELATE"'.",
 ]
 `;
 
@@ -1478,7 +1514,7 @@ exports[`type diagnostics > run/wrong-type 1`] = `
 
 exports[`type diagnostics > schema/computed-field-in-create 1`] = `
 [
-  "TS2353: Object literal may only specify known properties, and 'display' does not exist in type '{ readonly name: string; readonly address: { readonly [x: string]: SurrealValue; readonly city: string; }; readonly email: string; readonly bio: string | null; readonly score: number; ... 11 more ...; readonly updated_at?: DateTime; }'.",
+  "TS2353: Object literal may only specify known properties, and 'display' does not exist in type '{ readonly name: string; readonly address: { readonly [x: string]: SurrealValue; readonly city: string; }; readonly email: string; readonly bio: string | null; readonly score: number; ... 11 more ...; readonly updated_at?: DateTime | undefined; }'.",
 ]
 `;
 
@@ -1519,13 +1555,13 @@ exports[`type diagnostics > schema/edge-wrong-out 1`] = `
 
 exports[`type diagnostics > schema/endpoint-in-edge-content 1`] = `
 [
-  "TS2353: Object literal may only specify known properties, and 'in' does not exist in type '{ readonly role?: "lead" | "member"; readonly since?: DateTime; }'.",
+  "TS2353: Object literal may only specify known properties, and 'in' does not exist in type '{ readonly role?: "lead" | "member" | undefined; readonly since?: DateTime | undefined; }'.",
 ]
 `;
 
 exports[`type diagnostics > schema/extra-key-in-closed-object 1`] = `
 [
-  "TS2353: Object literal may only specify known properties, and 'extra' does not exist in type '{ readonly notify?: { readonly email?: boolean; }; readonly theme?: "dark" | "light"; }'.",
+  "TS2353: Object literal may only specify known properties, and 'extra' does not exist in type '{ readonly notify?: { readonly email?: boolean | undefined; } | undefined; readonly theme?: "dark" | "light" | undefined; }'.",
 ]
 `;
 
@@ -1558,7 +1594,7 @@ exports[`type diagnostics > schema/function-wrong-argument 1`] = `
 
 exports[`type diagnostics > schema/id-in-create 1`] = `
 [
-  "TS2353: Object literal may only specify known properties, and 'id' does not exist in type '{ readonly name: string; readonly address: { readonly [x: string]: SurrealValue; readonly city: string; }; readonly email: string; readonly bio: string | null; readonly score: number; ... 11 more ...; readonly updated_at?: DateTime; }'.",
+  "TS2353: Object literal may only specify known properties, and 'id' does not exist in type '{ readonly name: string; readonly address: { readonly [x: string]: SurrealValue; readonly city: string; }; readonly email: string; readonly bio: string | null; readonly score: number; ... 11 more ...; readonly updated_at?: DateTime | undefined; }'.",
 ]
 `;
 
@@ -1591,7 +1627,7 @@ exports[`type diagnostics > schema/missing-on-content 1`] = `
 
 exports[`type diagnostics > schema/missing-on-create 1`] = `
 [
-  "TS2739: Type '{ address: { city: string; }; bio: null; score: number; }' is missing the following properties from type '{ readonly name: string; readonly address: { readonly [x: string]: SurrealValue; readonly city: string; }; readonly email: string; readonly bio: string | null; readonly score: number; ... 11 more ...; readonly updated_at?: DateTime; }': name, email",
+  "TS2739: Type '{ address: { city: string; }; bio: null; score: number; }' is missing the following properties from type '{ readonly name: string; readonly address: { readonly [x: string]: SurrealValue; readonly city: string; }; readonly email: string; readonly bio: string | null; readonly score: number; ... 11 more ...; readonly updated_at?: DateTime | undefined; }': name, email",
 ]
 `;
 
@@ -1716,6 +1752,130 @@ exports[`type diagnostics > schema/unbranded-sdk-id 1`] = `
 [
   "TS2322: Type 'RecordId<"person", string, unknown>' is not assignable to type '_RecordId<"person"> & Brand<"corpus/person">'.
   Property '[TypeId]' is missing in type 'RecordId<"person", string, unknown>' but required in type 'Brand<"corpus/person">'.",
+]
+`;
+
+exports[`type diagnostics > scoped-transaction/argument-types 1`] = `
+[
+  "TS2345: Argument of type '[1, "ok"]' is not assignable to parameter of type '[input: string, index: number]'.
+  Type at position 0 in source is not compatible with type at position 0 in target.
+    Type 'number' is not assignable to type 'string'.",
+]
+`;
+
+exports[`type diagnostics > scoped-transaction/borrow-missing 1`] = `
+[
+  "TS2345: Argument of type '[]' is not assignable to parameter of type '[input: { readonly n: number; }]'.
+  Source has 0 element(s) but target requires 1.",
+]
+`;
+
+exports[`type diagnostics > scoped-transaction/borrow-retry 1`] = `
+[
+  "TS2345: Argument of type '[{ n: number; }, { retryConflicts: boolean; }]' is not assignable to parameter of type '[input: { readonly n: number; }]'.
+  Source has 2 element(s) but target allows only 1.",
+]
+`;
+
+exports[`type diagnostics > scoped-transaction/borrow-root 1`] = `
+[
+  "TS2345: Argument of type 'Connection' is not assignable to parameter of type 'TransactionHandle<unknown>'.
+  Types of property '[QueryableTypeId]' are incompatible.
+    Type 'Invariant<never>' is not assignable to type 'Invariant<Transaction<unknown>>'.
+      Types of parameters '_' and '_' are incompatible.
+        Type 'Transaction<unknown>' is not assignable to type 'never'.",
+]
+`;
+
+exports[`type diagnostics > scoped-transaction/borrow-type 1`] = `
+[
+  "TS2345: Argument of type '[{ n: string; }]' is not assignable to parameter of type '[input: { readonly n: number; }]'.
+  Type '{ n: string; }' is not assignable to type '{ readonly n: number; }'.
+    Types of property 'n' are incompatible.
+      Type 'string' is not assignable to type 'number'.",
+]
+`;
+
+exports[`type diagnostics > scoped-transaction/closure-escape 1`] = `
+[
+  "TS2375: Type 'Effect<() => Effect<number, ExecuteFailure<Effect<{ value: string; index: number; }, { readonly _tag: "BadInput"; }, Bind>, Effect<number, { readonly _tag: "BadResult"; }, Decode>, () => { ...; }>, Bind | ... 1 more ... | Transaction<...>>, never, never>' is not assignable to type 'Effect<() => Effect<number, ExecuteFailure<Effect<{ value: string; index: number; }, { readonly _tag: "BadInput"; }, Bind>, Effect<number, { readonly _tag: "BadResult"; }, Decode>, () => { ...; }>, Transaction<...> | ... 1 more ... | Decode>, never, Transaction<...>>' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the types of the target's properties.
+  Type '() => Effect.Effect<number, ExecuteFailure<Effect.Effect<{ value: string; index: number; }, { readonly _tag: "BadInput"; }, Bind>, Effect.Effect<number, { readonly _tag: "BadResult"; }, Decode>, () => { ...; }>, Bind | ... 1 more ... | Transaction<...>>' is not assignable to type '() => Effect.Effect<number, ExecuteFailure<Effect.Effect<{ value: string; index: number; }, { readonly _tag: "BadInput"; }, Bind>, Effect.Effect<number, { readonly _tag: "BadResult"; }, Decode>, () => { ...; }>, Transaction<...> | ... 1 more ... | Decode>'.
+    Type 'Effect<number, ExecuteFailure<Effect<{ value: string; index: number; }, { readonly _tag: "BadInput"; }, Bind>, Effect<number, { readonly _tag: "BadResult"; }, Decode>, () => { ...; }>, Bind | ... 1 more ... | Transaction<...>>' is not assignable to type 'Effect<number, ExecuteFailure<Effect<{ value: string; index: number; }, { readonly _tag: "BadInput"; }, Bind>, Effect<number, { readonly _tag: "BadResult"; }, Decode>, () => { ...; }>, Transaction<...> | ... 1 more ... | Decode>' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the types of the target's properties.
+      Type 'Bind | Decode | Transaction<Region>' is not assignable to type 'Transaction<unique symbol> | Bind | Decode'.
+        Type 'Transaction<Region>' is not assignable to type 'Transaction<unique symbol> | Bind | Decode'.
+          Type 'Transaction<Region>' is not assignable to type 'Transaction<unique symbol>'.
+            Types of property '[TransactionTypeId]' are incompatible.
+              Type 'Invariant<Region>' is not assignable to type 'Invariant<unique symbol>'.
+                Types of parameters '_' and '_' are incompatible.
+                  Type 'unique symbol' is not assignable to type 'Region'.
+                    'unique symbol' is assignable to the constraint of type 'Region', but 'Region' could be instantiated with a different subtype of constraint 'unique symbol'.",
+]
+`;
+
+exports[`type diagnostics > scoped-transaction/commit 1`] = `
+[
+  "TS2339: Property 'commit' does not exist on type 'ScopedTransaction<Region>'.",
+]
+`;
+
+exports[`type diagnostics > scoped-transaction/executor-escape 1`] = `
+[
+  "TS2375: Type 'Effect<ScopedExecute<Region>, never, never>' is not assignable to type 'Effect<ScopedExecute<unique symbol>, never, Transaction<Region>>' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the types of the target's properties.
+  Type 'ScopedExecute<Region>' is not assignable to type 'ScopedExecute<unique symbol>'.
+    Type 'unique symbol' is not assignable to type 'Region'.
+      'unique symbol' is assignable to the constraint of type 'Region', but 'Region' could be instantiated with a different subtype of constraint 'unique symbol'.",
+]
+`;
+
+exports[`type diagnostics > scoped-transaction/handle-escape 1`] = `
+[
+  "TS2375: Type 'Effect<ScopedTransaction<Region>, never, never>' is not assignable to type 'Effect<ScopedTransaction<unique symbol>, never, Transaction<Region>>' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the types of the target's properties.
+  Type 'ScopedTransaction<Region>' is not assignable to type 'ScopedTransaction<unique symbol>'.
+    Types of property 'execute' are incompatible.
+      Type 'ScopedExecute<Region>' is not assignable to type 'ScopedExecute<unique symbol>'.
+        Type 'unique symbol' is not assignable to type 'Region'.
+          'unique symbol' is assignable to the constraint of type 'Region', but 'Region' could be instantiated with a different subtype of constraint 'unique symbol'.",
+]
+`;
+
+exports[`type diagnostics > scoped-transaction/missing-argument 1`] = `
+[
+  "TS2345: Argument of type '["ok"]' is not assignable to parameter of type '[input: string, index: number]'.
+  Source has 1 element(s) but target requires 2.",
+]
+`;
+
+exports[`type diagnostics > scoped-transaction/nested 1`] = `
+[
+  "TS2339: Property 'withTransaction' does not exist on type 'ScopedTransaction<Region>'.",
+]
+`;
+
+exports[`type diagnostics > scoped-transaction/operation-escape 1`] = `
+[
+  "TS2375: Type 'Effect<Effect<number, ExecuteFailure<Effect<{ value: string; index: number; }, { readonly _tag: "BadInput"; }, Bind>, Effect<number, { readonly _tag: "BadResult"; }, Decode>, () => { ...; }>, Bind | ... 1 more ... | Transaction<...>>, never, never>' is not assignable to type 'Effect<Effect<number, ExecuteFailure<Effect<{ value: string; index: number; }, { readonly _tag: "BadInput"; }, Bind>, Effect<number, { readonly _tag: "BadResult"; }, Decode>, () => { ...; }>, Transaction<...> | ... 1 more ... | Decode>, never, Transaction<...>>' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the types of the target's properties.
+  Type 'Effect<number, ExecuteFailure<Effect<{ value: string; index: number; }, { readonly _tag: "BadInput"; }, Bind>, Effect<number, { readonly _tag: "BadResult"; }, Decode>, () => { ...; }>, Bind | ... 1 more ... | Transaction<...>>' is not assignable to type 'Effect<number, ExecuteFailure<Effect<{ value: string; index: number; }, { readonly _tag: "BadInput"; }, Bind>, Effect<number, { readonly _tag: "BadResult"; }, Decode>, () => { ...; }>, Transaction<...> | ... 1 more ... | Decode>' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the types of the target's properties.
+    Type 'Bind | Decode | Transaction<Region>' is not assignable to type 'Transaction<unique symbol> | Bind | Decode'.
+      Type 'Transaction<Region>' is not assignable to type 'Transaction<unique symbol> | Bind | Decode'.
+        Type 'Transaction<Region>' is not assignable to type 'Transaction<unique symbol>'.
+          Types of property '[TransactionTypeId]' are incompatible.
+            Type 'Invariant<Region>' is not assignable to type 'Invariant<unique symbol>'.
+              Types of parameters '_' and '_' are incompatible.
+                Type 'unique symbol' is not assignable to type 'Region'.
+                  'unique symbol' is assignable to the constraint of type 'Region', but 'Region' could be instantiated with a different subtype of constraint 'unique symbol'.",
+]
+`;
+
+exports[`type diagnostics > scoped-transaction/retry-option 1`] = `
+[
+  "TS2345: Argument of type '["ok", 1, { retryConflicts: boolean; }]' is not assignable to parameter of type '[input: string, index: number]'.
+  Source has 3 element(s) but target allows only 2.",
+]
+`;
+
+exports[`type diagnostics > scoped-transaction/session 1`] = `
+[
+  "TS2339: Property 'use' does not exist on type 'ScopedTransaction<Region>'.",
 ]
 `;
 
@@ -2123,7 +2283,7 @@ exports[`type diagnostics > upsert/merge-missing-required 1`] = `
 
 exports[`type diagnostics > upsert/merge-readonly-field 1`] = `
 [
-  "TS2345: Argument of type 'Expr<Struct<{ readonly address: StructWithRest<Struct<{ readonly city: declareConstructor<string, string, readonly [], string>; }>, readonly [$Record<String, Codec<SurrealValue, SurrealValue, never, never>>]>; ... 15 more ...; readonly updated_at: optionalKey<...>; }>, { ...; }>' is not assignable to parameter of type '"\`created_at\` is not a field \`person\` accepts in UPSERT … MERGE"'.",
+  "TS2345: Argument of type 'Expr<Struct<{ readonly address: StructWithRest<Struct<{ readonly city: declareConstructor<string, string, readonly [], string>; }>, readonly [$Record<String, Codec<SurrealValue, SurrealValue, never, never>>]>; ... 15 more ...; readonly updated_at: decodeTo<...>; }>, { ...; }>' is not assignable to parameter of type '"this value is not what \`person\` accepts in UPSERT … MERGE"'.",
 ]
 `;
 

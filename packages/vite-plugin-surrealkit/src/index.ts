@@ -472,6 +472,7 @@ export function surrealkitPlugin(
 	let server: ViteDevServer | undefined;
 	let matchesSchemaFile: ((filePath: string) => boolean) | undefined;
 	let generatedDirs: string[] = [];
+	let verifyEdits: (() => void) | undefined;
 	// Files whose per-file update was held back while a generation ran.
 	const heldBack = new Set<string>();
 
@@ -617,6 +618,7 @@ export function surrealkitPlugin(
 				queued = false;
 				queuedReason = undefined;
 				await runOnce(currentReason);
+				if (!disposed) verifyEdits?.();
 
 				if (queued) {
 					currentReason = queuedReason ?? 'queued';
@@ -729,6 +731,11 @@ export function surrealkitPlugin(
 				devServer.watcher.add(dir);
 			}
 
+			// Vite may combine changes to the same path within 50 ms. If a
+			// generation finishes before that window closes, the last save can
+			// otherwise be lost. Recheck only the files that triggered the run.
+			const edited = new Set<string>();
+			let verification: ReturnType<typeof setTimeout> | undefined;
 			const onSchemaEvent =
 				(event: 'add' | 'change' | 'unlink') =>
 				(filePath: string): void => {
@@ -738,6 +745,7 @@ export function surrealkitPlugin(
 
 					if (event === 'unlink') {
 						known.delete(filePath);
+						edited.delete(filePath);
 					} else {
 						const print = fingerprint(filePath);
 
@@ -746,6 +754,8 @@ export function surrealkitPlugin(
 						if (print !== undefined) {
 							if (known.get(filePath) === print) return;
 							known.set(filePath, print);
+							if (generating && options.debounceMs < 50)
+								edited.add(filePath);
 						}
 					}
 
@@ -759,6 +769,23 @@ export function surrealkitPlugin(
 			const onChange = onSchemaEvent('change');
 			const onUnlink = onSchemaEvent('unlink');
 
+			verifyEdits = () => {
+				if (!edited.size) return;
+				clearTimeout(verification);
+				verification = setTimeout(() => {
+					const paths = [...edited];
+					edited.clear();
+					for (const file of paths) {
+						const current = fingerprint(file);
+						if (
+							current !== undefined &&
+							current !== known.get(file)
+						)
+							onChange(file);
+					}
+				}, 50);
+			};
+
 			devServer.watcher.on('add', onAdd);
 			devServer.watcher.on('change', onChange);
 			devServer.watcher.on('unlink', onUnlink);
@@ -769,6 +796,8 @@ export function surrealkitPlugin(
 				if (disposed) return;
 				disposed = true;
 
+				clearTimeout(verification);
+				edited.clear();
 				devServer.watcher.off('add', onAdd);
 				devServer.watcher.off('change', onChange);
 				devServer.watcher.off('unlink', onUnlink);

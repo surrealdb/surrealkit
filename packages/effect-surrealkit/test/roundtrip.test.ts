@@ -284,13 +284,27 @@ describe.skipIf(!prepared)(
 						c.merge as Schema.Codec<unknown, unknown>,
 					);
 					try {
+						// An optional Create key supplied as undefined is absent on
+						// the wire. Check its omission before comparing stored values.
+						const content = encodeCreate(createValue);
+						if (!isPlain(content))
+							return fail('Expected a Create object');
+						const expectedCreate = S.stripNone(createValue) as Row;
+						expect(Object.keys(content).sort()).toEqual(
+							Object.keys(expectedCreate).sort(),
+						);
 						await query('CREATE $id CONTENT $content', {
 							id,
-							content: encodeCreate(createValue),
+							content,
 						});
 						const first = await selectRow(c.select, id);
 						expect(first.id).toBeInstanceOf(RecordId);
-						sameStored(c, first, createValue as Row, 'create');
+						if (
+							c.table === 'person' &&
+							!Object.hasOwn(expectedCreate, 'role')
+						)
+							expect(first.role).toBe('member');
+						sameStored(c, first, expectedCreate, 'create');
 						const overJson = await selectJson(c.fromJson, id);
 						if (
 							!Schema.toEquivalence(

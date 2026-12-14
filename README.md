@@ -28,13 +28,13 @@ Prebuilt binaries are published for:
 - **macOS**: `aarch64-apple-darwin` (Apple Silicon), `x86_64-apple-darwin` (Intel)
 - **Windows**: `x86_64-pc-windows-msvc`
 
-### Installing 1.0.0-rc.8
+### Installing 1.0.0-rc.9
 
 The commands above install the published release. This fork provides rc.8 as a
 source tag. Once the tag is available, build the CLI with the pinned dependencies.
 
 ```sh
-cargo install --git https://github.com/benpsnyder/surrealkit --tag surrealkit-1.0.0-rc.8 --locked surrealkit
+cargo install --git https://github.com/benpsnyder/surrealkit --tag surrealkit-1.0.0-rc.9 --locked surrealkit
 surrealkit --version
 ```
 

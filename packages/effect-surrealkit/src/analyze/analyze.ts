@@ -3,7 +3,7 @@
  * derived from its tokens: the facts a {@link Part} declares.
  */
 import { Effect } from 'effect';
-
+import type { ContentWrite } from './content.js';
 import {
 	AnalyzeError,
 	type HoleDelimiters,
@@ -116,6 +116,8 @@ export interface Analysis {
 	 * which can skip every record (`UPDATE t SET f = $x WHERE $x != NONE`).
 	 */
 	readonly uses: BindingUses;
+	/** Authored CONTENT assignments, excluding values and query text. */
+	readonly content?: ReadonlyArray<ContentWrite>;
 	/**
 	 * The fields each `SELECT` projects from the one static table it reads
 	 * (a table name, a record id, `type::record`, `type::thing` or
@@ -675,7 +677,7 @@ const analyzeLexed = (sql: string, lexed: Lexed): Analysis => {
 	diagnostics.sort((a, b) => a.offset - b.offset);
 	const targets = analyzeTargets(tokens);
 	const locals = recordLocals(tokens);
-	const { uses, fields } = analyzeUses(tokens, sorted(free), locals);
+	const { uses, fields, content } = analyzeUses(tokens, sorted(free), locals);
 	return {
 		kind,
 		sql: sql.slice(0, last.end),
@@ -694,6 +696,7 @@ const analyzeLexed = (sql: string, lexed: Lexed): Analysis => {
 		functions: targets.functions,
 		openTargets: targets.openTargets,
 		uses,
+		...(content.length && { content }),
 		projected: analyzeProjections(tokens, locals),
 		fields,
 		holeScopes: holeScopesOf(holeSites, unboundReads, kind),

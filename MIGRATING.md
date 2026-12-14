@@ -9,7 +9,7 @@ on an existing project re-applies nothing and prunes nothing.
 
 Seven things do need attention, 1.0.0-beta.6 adds five more (8 to 12), and
 1.0.0-beta.7 two more (13 and 14), 1.0.0-beta.8 five more (15 to 19),
-1.0.0-rc.1 three more (20 to 22), 1.0.0-rc.7 two more (23 and 24), and 1.0.0-rc.8 another (25). 1.0.0-rc.1 needs SurrealDB 4.0 (20); stay on
+1.0.0-rc.1 three more (20 to 22), 1.0.0-rc.7 two more (23 and 24), 1.0.0-rc.8 another (25), and 1.0.0-rc.9 another (26). 1.0.0-rc.1 needs SurrealDB 4.0 (20); stay on
 1.0.0-beta.8 while your servers run 3.x.
 Upgrading from 0.7.0 or any 1.0 beta carries existing state forward; CI checks
 that against every published release, written on SurrealDB 3.3 and carried on
@@ -649,6 +649,21 @@ Use the SDK alpha.7 package with the rc.8 emitter. Rebuild generated modules
 from the same schema and check the manifest for SDK 3.0.0-alpha.7 and
 Effect 4.2.1. The Effect peer floor stays at 4.1.7. Use the matching Node
 wrapper for embedded tests and install the native engine separately.
+
+### 26. Shared transactions and generated peers (1.0.0-rc.9)
+
+Upgrade the CLI and emitter together. Install a single copy of the SDK at
+3.0.0-alpha.10 or later. Regenerate the modules and run
+`surrealkit compile --check`. The manifest now records the new emitter and
+SDK versions. The standalone Kit transaction API remains available.
+
+With an SDK Effect transaction, use `runOnTransaction(tx, statement, ...args)`.
+When Kit opens the transaction, use `withScopedTransaction` and call
+`tx.execute(statement, ...args)` inside its callback. The opener owns the
+conflict schedule and the commit. Leave a failed write decoder in the error
+channel so that the opener cancels. Its `StatementDecodeError` now has
+`committed: false` inside the transaction. A missing commit reply still
+requires independent readback. See [shared transactions](packages/effect-surrealkit/README.md#sharing-an-sdk-transaction).
 
 ## Opting into multiple schema modules
 

@@ -9,7 +9,8 @@
  */
 import { Data, Effect } from 'effect';
 
-import { semanticDigest } from './canonical.js';
+import { storePin } from '../internal/store-pin.js';
+import { canonicalJson, semanticDigest } from './canonical.js';
 import {
 	compare,
 	IdRegistry,
@@ -20,6 +21,7 @@ import {
 import {
 	type DocumentError,
 	decodeDocument,
+	keyAlias,
 	keyParts,
 	keyPartsProblem,
 	type SchemaDocument,
@@ -212,6 +214,13 @@ const checkFieldOptions = (
 	for (const table of document.tables) {
 		known.add(`${table.name}.id`);
 		for (const field of table.fields) {
+			if (
+				keyAlias(table, field) &&
+				options.fields?.[`${table.name}.${field.path[0]}`]
+			)
+				fail(
+					`a record-key alias takes no field overrides: ${table.name}.${field.path[0]}`,
+				);
 			for (let depth = 1; depth <= field.path.length; depth++) {
 				known.add(
 					`${table.name}.${field.path.slice(0, depth).join('.')}`,
@@ -428,11 +437,75 @@ const printFunction = (
 	].join('\n');
 };
 
-const printManifest = (
+function contractOf(
 	document: SchemaDocument,
 	options: EmitterOptions,
+	sha256: ((text: string) => string) | undefined,
+) {
+	// Field-specific codecs and presence rules can differ even when the
+	// database schema and the package-wide profile agree.
+	const fields = options.fields;
+	const fieldsDigest =
+		options.layer && sha256 && fields && Object.keys(fields).length
+			? `sha256:${sha256(canonicalJson(fields))}`
+			: undefined;
+	return {
+		store: options.store,
+		semanticDigest: document.semanticDigest,
+		source: {
+			engine: document.provenance.engine.version,
+			adapter: document.provenance.adapter,
+		},
+		peers: PEER_VERSIONS,
+		emitter: { name: 'effect-surrealkit', version: EMITTER_VERSION },
+		profile: {
+			int: options.int ?? 'safe-number',
+			datetime: options.datetime ?? 'sdk',
+			...(fieldsDigest === undefined ? {} : { fieldsDigest }),
+		},
+	};
+}
+
+/** The guard is opt-in. Its only schema input is the same verified document
+ * that produced the descriptors and manifest. */
+function printLayer(
+	document: SchemaDocument,
+	contract: ReturnType<typeof contractOf>,
+	ext: string,
+	sha256: (s: string) => string,
+): string {
+	const pin = `sha256:${sha256(storePin(contract, document))}`;
+	return assemble(
+		[
+			'import { Context, type Effect, Layer } from "effect";',
+			'import { checkStore, layerSurreal } from "effect-surrealkit/client";',
+			'import type {} from "surrealdb";',
+			`import { store, type Store } from "./_store${ext}";`,
+			`import { manifest } from "./manifest${ext}";`,
+		].join('\n'),
+		[
+			'/** A store checked against this session and an independent introspection document. */',
+			`export class StoreService extends Context.Service<StoreService, Store>()(${json(`effect-surrealkit/store/${contract.store}/${pin}`)}) {}`,
+			'',
+			'/** Supply a fresh SurrealKit typegen document for this namespace and database. */',
+			'export const check = <E, R>(observed: Effect.Effect<unknown, E, R>) =>',
+			`\tcheckStore(store, manifest, ${json(pin)}, observed);`,
+			'',
+			'/** The checked descriptors and Kit client reuse the Surreal service supplied by the caller. */',
+			'export const layer = <E, R>(observed: Effect.Effect<unknown, E, R>) =>',
+			'\tLayer.merge(layerSurreal, Layer.effect(StoreService, check(observed)));',
+		].join('\n'),
+	);
+}
+
+const printManifest = (
+	document: SchemaDocument,
+	contract: ReturnType<typeof contractOf>,
 ): string => {
-	const { generator, engine, adapter, source } = document.provenance;
+	const { generator, source } = document.provenance;
+	const fields = contract.profile.fieldsDigest;
+	const suffix =
+		fields === undefined ? '' : `, fieldsDigest: ${json(fields)}`;
 	const sourceLines =
 		source.kind === 'compile'
 			? [
@@ -443,19 +516,19 @@ const printManifest = (
 	return [
 		'/** What these modules were generated from, and how. */',
 		'export const manifest = {',
-		`\tstore: ${json(options.store)},`,
-		`\tsemanticDigest: ${json(document.semanticDigest)},`,
-		`\temitter: { name: "effect-surrealkit", version: ${json(EMITTER_VERSION)} },`,
-		`\tprofile: { int: ${json(options.int ?? 'safe-number')}, datetime: ${json(options.datetime ?? 'sdk')} },`,
-		`\tpeers: { effect: ${json(PEER_VERSIONS.effect)}, surrealdb: ${json(PEER_VERSIONS.surrealdb)} },`,
+		`\tstore: ${json(contract.store)},`,
+		`\tsemanticDigest: ${json(contract.semanticDigest)},`,
+		`\temitter: { name: "effect-surrealkit", version: ${json(contract.emitter.version)} },`,
+		`\tprofile: { int: ${json(contract.profile.int)}, datetime: ${json(contract.profile.datetime)}${suffix} },`,
+		`\tpeers: { effect: ${json(contract.peers.effect)}, surrealdb: ${json(contract.peers.surrealdb)} },`,
 		'\tsource: {',
 		...sourceLines,
 		`\t\tsurrealkit: ${json(generator.version)},`,
 		...(generator.commit === undefined
 			? []
 			: [`\t\tcommit: ${json(generator.commit)},`]),
-		`\t\tengine: ${json(engine.version)},`,
-		`\t\tadapter: ${json(adapter)},`,
+		`\t\tengine: ${json(contract.source.engine)},`,
+		`\t\tadapter: ${json(contract.source.adapter)},`,
 		'\t},',
 		`\ttables: ${jsonList(document.tables.map((table) => table.name))},`,
 		`\tfunctions: ${jsonList(document.functions.map((fn) => fn.name))},`,
@@ -684,7 +757,8 @@ export const emit = (
 		content: assemble(imports(idsBody, new Set(), false, ext), idsBody),
 	});
 
-	const manifestBody = printManifest(document, options);
+	const contract = contractOf(document, options, hooks.sha256);
+	const manifestBody = printManifest(document, contract);
 	files.push({
 		path: 'manifest.ts',
 		content: assemble('', manifestBody),
@@ -694,7 +768,23 @@ export const emit = (
 		content: printStore(tables, functions, registry, options, ext),
 	});
 
+	if (options.layer) {
+		if (files.some((f) => f.path === '_layer.ts'))
+			fail('the store Layer reserves _layer.ts');
+		const digest =
+			hooks.sha256 ??
+			fail(
+				'the store Layer requires a SHA-256 hook to verify the document',
+			);
+		files.push({
+			path: '_layer.ts',
+			content: printLayer(document, contract, ext, digest),
+		});
+	}
 	const barrel = [
+		...(options.layer
+			? [`export * as storeLayer from "./_layer${ext}";`]
+			: []),
 		`export * from "./ids${ext}";`,
 		...tables.map(
 			(table) => `export * from "./${registry.file(table.name)}${ext}";`,

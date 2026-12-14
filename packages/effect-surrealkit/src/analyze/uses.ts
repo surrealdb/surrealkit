@@ -7,6 +7,7 @@
  * comparison is not a binding use. Anything else records nothing: refuse
  * rather than guess.
  */
+import { type ContentWrite, readContent } from './content.js';
 import type { Token } from './lexer.js';
 import { queryAt, statementsIn } from './statements.js';
 import { analyzeTargets } from './targets.js';
@@ -52,6 +53,7 @@ export interface FieldReference {
 
 /** What {@link analyzeUses} reads. */
 export interface UsesAndFields {
+	readonly content: ReadonlyArray<ContentWrite>;
 	readonly uses: BindingUses;
 	/**
 	 * Sorted by line, table, field and role, without duplicates; a
@@ -169,14 +171,18 @@ export const analyzeUses = (
 	locals: ReadonlyMap<Token, string> = new Map(),
 ): UsesAndFields => {
 	const local = localNames(tokens);
+	const content: ContentWrite[] = [];
 	const bindable = new Set(free.filter((name) => !local.has(name)));
 	const found = new Map<string, Map<string, BindingUse>>();
+	const addUse = (name: string, use: BindingUse) => {
+		const uses = found.get(name) ?? new Map<string, BindingUse>();
+		uses.set(JSON.stringify(use), use);
+		found.set(name, uses);
+	};
 	/** Records a use of the binding at `token`; false when it is not one. */
 	const record = (token: Token | undefined, use: BindingUse): boolean => {
 		if (token?.kind !== 'param' || !bindable.has(token.value)) return false;
-		const uses = found.get(token.value) ?? new Map<string, BindingUse>();
-		uses.set(JSON.stringify(use), use);
-		found.set(token.value, uses);
+		addUse(token.value, use);
 		return true;
 	};
 	const named = new Map<string, FieldReference>();
@@ -503,6 +509,39 @@ export const analyzeUses = (
 					!isPunct(tokens[i + 1], ':')
 				) {
 					clause = token.value.toUpperCase();
+					if (
+						clause === 'CONTENT' &&
+						i > from + 1 &&
+						!isPunct(tokens[i + 1], '=') &&
+						['CREATE', 'UPDATE', 'UPSERT'].includes(word)
+					) {
+						const write = readContent(
+							token,
+							tokens,
+							i,
+							stop,
+							word,
+							fieldTable,
+						);
+						content.push(write);
+						if (certain && place === 'statement' && !filtered) {
+							for (const field of write.fields ?? []) {
+								if (
+									!field.parameter ||
+									!bindable.has(field.parameter)
+								)
+									continue;
+								const use: BindingUse = {
+									kind: 'field',
+									role: 'assign',
+									table,
+									field: field.name,
+									line: field.at.line,
+								};
+								addUse(field.parameter, use);
+							}
+						}
+					}
 					if (clause === 'WHERE' || clause === 'SET') clauses++;
 					continue;
 				}
@@ -768,5 +807,5 @@ export const analyzeUses = (
 							? 1
 							: 0,
 	);
-	return { uses, fields };
+	return { uses, fields, content };
 };

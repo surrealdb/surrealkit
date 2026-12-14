@@ -1,0 +1,216 @@
+{
+  "version": 2,
+  "semanticDigest": "sha256:5619ab9227646c990e71f98a57517656602f900b2d246849249d2420105b6b0b",
+  "provenance": {
+    "generator": {
+      "name": "surrealkit",
+      "version": "1.0.0-rc.9"
+    },
+    "engine": {
+      "version": "4.0.2",
+      "build": "surrealdb-4.0.2",
+      "mode": "remote"
+    },
+    "adapter": "structure-4.0",
+    "source": {
+      "kind": "introspect",
+      "namespace": "kit",
+      "database": "checked"
+    }
+  },
+  "tables": [
+    {
+      "name": "pair",
+      "type": {
+        "kind": "normal"
+      },
+      "schemafull": true,
+      "drop": false,
+      "permissions": {
+        "select": false,
+        "create": false,
+        "update": false,
+        "delete": false
+      },
+      "idKey": {
+        "kind": "tuple",
+        "items": [
+          {
+            "kind": "string"
+          },
+          {
+            "kind": "int"
+          }
+        ]
+      },
+      "fields": [
+        {
+          "path": [
+            "city"
+          ],
+          "kind": {
+            "kind": "string"
+          },
+          "optional": false,
+          "flexible": false,
+          "readonly": true,
+          "inline": false,
+          "value": {
+            "expr": "record::id(id)[0]",
+            "readsInput": false
+          },
+          "permissions": {
+            "select": true,
+            "create": true,
+            "update": true
+          },
+          "define": "DEFINE FIELD city ON pair TYPE string READONLY VALUE record::id(id)[0] PERMISSIONS FULL"
+        },
+        {
+          "path": [
+            "serial"
+          ],
+          "optional": false,
+          "flexible": false,
+          "readonly": false,
+          "inline": false,
+          "computed": {
+            "expr": "record::id(id)[1]"
+          },
+          "permissions": {
+            "select": true,
+            "create": true,
+            "update": true
+          },
+          "define": "DEFINE FIELD serial ON pair COMPUTED record::id(id)[1] PERMISSIONS FULL"
+        }
+      ],
+      "indexes": [],
+      "events": [],
+      "define": "DEFINE TABLE pair TYPE NORMAL SCHEMAFULL PERMISSIONS NONE"
+    },
+    {
+      "name": "ticket",
+      "type": {
+        "kind": "normal"
+      },
+      "schemafull": true,
+      "drop": false,
+      "permissions": {
+        "select": false,
+        "create": false,
+        "update": false,
+        "delete": false
+      },
+      "idKey": {
+        "kind": "string"
+      },
+      "fields": [
+        {
+          "path": [
+            "code"
+          ],
+          "kind": {
+            "kind": "string"
+          },
+          "optional": false,
+          "flexible": false,
+          "readonly": true,
+          "inline": false,
+          "value": {
+            "expr": "record::id(id)",
+            "readsInput": false
+          },
+          "permissions": {
+            "select": true,
+            "create": true,
+            "update": true
+          },
+          "define": "DEFINE FIELD code ON ticket TYPE string READONLY VALUE record::id(id) PERMISSIONS FULL"
+        },
+        {
+          "path": [
+            "mirror"
+          ],
+          "optional": false,
+          "flexible": false,
+          "readonly": false,
+          "inline": false,
+          "computed": {
+            "expr": "record::id(id)"
+          },
+          "permissions": {
+            "select": true,
+            "create": true,
+            "update": true
+          },
+          "define": "DEFINE FIELD mirror ON ticket COMPUTED record::id(id) PERMISSIONS FULL"
+        },
+        {
+          "path": [
+            "other"
+          ],
+          "kind": {
+            "kind": "string"
+          },
+          "optional": false,
+          "flexible": false,
+          "readonly": false,
+          "inline": false,
+          "permissions": {
+            "select": true,
+            "create": true,
+            "update": true
+          },
+          "define": "DEFINE FIELD other ON ticket TYPE string PERMISSIONS FULL"
+        }
+      ],
+      "indexes": [
+        {
+          "name": "by_other",
+          "columns": [
+            [
+              "other"
+            ]
+          ],
+          "type": "unique",
+          "clause": "UNIQUE"
+        }
+      ],
+      "events": [],
+      "define": "DEFINE TABLE ticket TYPE NORMAL SCHEMAFULL PERMISSIONS NONE"
+    }
+  ],
+  "functions": [],
+  "params": [],
+  "accesses": [],
+  "analyzers": [],
+  "sequences": [],
+  "buckets": [],
+  "apis": [],
+  "modules": [],
+  "configs": [],
+  "users": [],
+  "diagnostics": [
+    {
+      "severity": "warning",
+      "code": "field-computed-kind-undeclared",
+      "table": "ticket",
+      "field": [
+        "mirror"
+      ],
+      "source": "record::id(id)",
+      "reason": "COMPUTED field has no TYPE clause; its value kind is unknown and is typed as `any`."
+    },
+    {
+      "severity": "warning",
+      "code": "field-computed-kind-undeclared",
+      "table": "pair",
+      "field": [
+        "serial"
+      ],
+      "source": "record::id(id)[1]",
+      "reason": "COMPUTED field has no TYPE clause; its value kind is unknown and is typed as `any`."
+    }
+  ]
+}

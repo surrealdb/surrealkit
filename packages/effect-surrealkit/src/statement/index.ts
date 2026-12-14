@@ -349,6 +349,7 @@ export {
 	type CheckedAssignments,
 	type Create,
 	create,
+	createInput,
 	type Delete,
 	Diff,
 	type DiffCodec,

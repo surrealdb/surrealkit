@@ -1,5 +1,5 @@
 /** Linux CI. Count fs/promises calls in a separate preload pass, never
- * in timed processes. Side 0 is rc.7, side 1 is the current build. */
+ * in timed processes. Side 0 is rc.8, side 1 is the current build. */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -54,15 +54,28 @@ function snapshot(out, side) {
 	const rows = [];
 	for (const file of fs.readdirSync(out).sort()) {
 		const bytes = fs.readFileSync(join(out, file));
-		if (file !== 'manifest.ts' || side === 1) rows.push([file, sha(bytes)]);
-		else {
+		if (side === 1) rows.push([file, sha(bytes)]);
+		else if (file !== 'manifest.ts') {
+			// Only optional Create fields changed their codec in rc.9.
+			const normalized = bytes
+				.toString()
+				.replace(
+					/^export const [A-Za-z0-9_]+Create = Schema\.Struct[\s\S]*?^export type /gm,
+					(block) =>
+						block.replaceAll(
+							'Schema.optionalKey(',
+							'SurrealSchema.createKey(',
+						),
+				);
+			rows.push([file, sha(normalized)]);
+		} else {
 			// Only the emitter release and advertised SDK peer may change.
 			const normalized = bytes
 				.toString()
-				.replace('version: "1.0.0-rc.7"', 'version: "1.0.0-rc.8"')
+				.replace('version: "1.0.0-rc.8"', 'version: "1.0.0-rc.9"')
 				.replace(
-					'surrealdb: "3.0.0-alpha.6"',
 					'surrealdb: "3.0.0-alpha.7"',
+					'surrealdb: "3.0.0-alpha.10"',
 				);
 			rows.push([file, sha(normalized)]);
 		}
@@ -136,8 +149,7 @@ function compare(tmp, [input, edit, files, hash]) {
 						}),
 					);
 					const writes = { cold: files, check: 0, repair: 1 }[step];
-					const mkdir =
-						writes === 0 ? 0 : side === 0 ? writes + 1 : 1;
+					const mkdir = writes === 0 ? 0 : 1;
 					console.log(input, step, side, counts);
 					assert.deepEqual(counts, {
 						mkdir,
@@ -169,9 +181,9 @@ function benchmark(tmp) {
 	const current = fs.readFileSync('dist/cli.js');
 	assert.equal(
 		sha(baseline),
-		'9ef95392e0a9604d535867d357a4a03a20006a7fa5bab5d9075fb39a5b54070f',
+		'd9b21730ae6cd7dd2c6a3a09dd592e3ea43b97ba198e24a65c1f5ed25ad3072d',
 	);
-	assert.equal(version('surrealdb'), '3.0.0-alpha.7');
+	assert.equal(version('surrealdb'), '3.0.0-alpha.10');
 	assert.equal(version('effect'), '4.2.1');
 	console.log(process.version, sha(baseline), sha(current), limits);
 	fs.symlinkSync(resolve('node_modules'), join(tmp, 'node_modules'), 'dir');

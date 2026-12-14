@@ -6,10 +6,10 @@ that turns a SurrealKit schema document v2 into typed Effect modules, and
 typed statements built from those modules.
 
 ```sh
-npm i github:benpsnyder/surrealkit#effect-surrealkit-1.0.0-rc.8 effect@4.1.7 github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.7
+npm i github:benpsnyder/surrealkit#effect-surrealkit-1.0.0-rc.9 effect@4.1.7 github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.10
 ```
 
-The peers are `effect` 4.1.7 or later and `surrealdb` 3.0.0-alpha.7 or later
+The peers are `effect` 4.1.7 or later and `surrealdb` 3.0.0-alpha.10 or later
 (and `@surrealdb/node` 4 for the test kit's embedded engine), and the package
 needs Node 22.21.1 or later where it runs on Node.
 
@@ -88,6 +88,7 @@ file (`--config emit.json`):
 | `acknowledge` | `{ "<error code>": "<reason>" }`: error diagnostics generation may proceed past |
 | `names` | PascalCase names for tables whose default names collide |
 | `patch` | Also emit `<Table>Patch` JSON Patch unions (not yet qualified against an engine) |
+| `layer` | Emit a checked store Layer in `_layer.ts`. Enable in JSON or with `--layer`. Defaults to false. |
 | `pipeable` | Emit nested unary field schemas such as `Schema.Array(item).pipe(Schema.optionalKey)`. Enable in JSON or with `--pipeable`. Defaults to false. |
 | `importExtension` | `".js"` (default) or `".ts"`: the extension of the generated modules' imports of each other (`--import-extension`) |
 
@@ -155,6 +156,40 @@ with no entries is typed `SurrealSchema.NoEntries`, a named empty type, so
 the module does not write `{}` where lint rules report it. `Store` is not
 re-exported from `index.ts`, where a table named `store` owns that name.
 
+### Checking a deployed store
+
+Run `effect-surrealkit --input schema.json --store app --out generated --layer` on
+the reviewed document. This adds a `storeLayer` export. The ordinary generator
+and TypeScript compiler remain offline. A running program supplies an independent
+v2 observation of the selected namespace and database, obtained with
+`surrealkit typegen --no-generated-at` on a supported server.
+
+```ts
+import { Effect } from 'effect';
+import { storeLayer } from './generated/index.js';
+
+const checkedClient = storeLayer.layer(Effect.succeed(observedDocument));
+const program = Effect.gen(function* () {
+  const store = yield* storeLayer.StoreService;
+  return store.tables.person;
+}).pipe(Effect.provide(checkedClient));
+```
+
+Provide the SDK's `Surreal` service to this program. The generated Layer uses
+that service for its checks and the Kit client. It opens no connection and
+writes no definitions. Use `storeLayer.check(observation)` to check only the
+registry. Pass a fresh, trusted observation for this deployment. A compile
+document or a saved manifest alone cannot attest to the running database.
+
+`StoreSchemaChanged` identifies a different engine, scope, digest, generated
+contract or live catalog. `StoreMetadataUnavailable` identifies evidence the
+session could not establish, including unreadable metadata. Both stop Layer
+construction. The checks compare the full table and function set, including
+live field declarations, key shapes, events and indexes. Like the v2 compiler,
+the comparison reserves tables starting with `__` for Kit metadata. Use an independently
+reviewed snapshot for the same engine patch. A later migration requires a new
+check. The current CLI requires 4.0 or later for introspection.
+
 Each table gets one schema per operation, derived from the field-presence
 matrix of the contract (section 7):
 
@@ -182,6 +217,18 @@ expression), with those of its declared children under `fields`.
 endpoints are excluded, and NONE is only accepted where the matrix allows it.
 Every cell of the matrix is checked against a disposable engine in
 `test/presence.test.ts`.
+
+A Create input omits an explicit `undefined` at an optional key, including
+nested optional object fields. A required nullable field still requires a
+value, such as `null`. A Merge retains explicit NONE where the field is
+removable or resettable. Content keeps its own replacement contract.
+
+A descriptor's optional `idAliases` names fields that mirror the record key
+through a verified `record::id(id)` expression. A whole key has
+`{ kind: "key" }`. A statically selected tuple component has
+`{ kind: "component", position: 0 }` for the first item, with a name when
+declared. Read the mirror from the row. Supply the actual record key on a
+write. Generated write schemas reject aliases even when set to undefined.
 
 **A record id that names its parts.** SurrealDB 4.0 lets a table name the
 parts of a tuple key, `DEFINE FIELD id ON reading TYPE [city: string, at:
@@ -250,7 +297,7 @@ ranges stay server-side.
   are no longer supported or tested; CI tests Node 22.21.1 and 24. 22.21.1 is
   the first Node 22 release on which the `.surql` imports work without a flag
   (see [the content mapper](#importing-surql-files-the-content-mapper)).
-- The `surrealdb` peer is the 3.0 SDK, `^3.0.0-alpha.7`. The client uses
+- The `surrealdb` peer is the 3.0 SDK, `^3.0.0-alpha.10`. The client uses
   `isSurrealError` and `deliveryOf` to report request outcomes.
   `@surrealdb/node`, the optional peer of the test kit's
   embedded engine, is `^4.0.0`. The client and the test kit run on the 3.0
@@ -313,7 +360,7 @@ encode instead of reaching SurrealDB (see
 an `effect-surrealkit` that exports `EmptyObject`.
 
 `manifest.ts` records under `peers` the versions the generated code is
-written and tested against, `effect` 4.2.1 and `surrealdb` 3.0.0-alpha.7
+written and tested against, `effect` 4.2.1 and `surrealdb` 3.0.0-alpha.10
 (`PEER_VERSIONS` of `effect-surrealkit/emitter`); 1.0.0-rc.6 recorded
 `effect` 4.1.7, and 1.0.0-rc.4 still recorded 4.1.5 and 2.2.2. A project
 that compares its generated files byte for byte (`surrealkit compile
@@ -762,6 +809,23 @@ SET revision = $revision }` assigns `$revision` only when it is not NONE.
 The tables a text reports (`tables`, `openTargets`) do not change: such a
 target is still open there. A local whose table comes from a parameter, a
 codec or a subquery is not read.
+
+### Checking CONTENT
+
+With a schema document the renderer checks literal object keys and scalar
+values for a single known CREATE, UPDATE or UPSERT target. It reports missing
+required fields, repeated keys, disjoint scalar kinds and writes to derived
+fields. A direct, unconditional free parameter assignment also contributes
+to the generated binding contract. An expression such as a function call
+may need a separate check. The renderer reports `unverifiedContent` and
+the author must still declare the result codec.
+
+Pass `params` on a named text to `schemaProblems` to check the encoded types
+of the declared codecs, including a closed object supplied as a parameter.
+Set `requireVerifiedContent: true` in its third argument to return unresolved
+obligations as problems. Use a disposable engine to verify the application
+when inference stops. A text can pass the offline checks and still fail to
+parse on a server.
 
 ### What it does not check
 
@@ -1334,6 +1398,38 @@ leaves out. Sets are not split.
 (`SELECT * OMIT ssn, notes`), and out of the row type; conditions and sort
 keys still read them. A projection names the fields it keeps instead, so
 the two do not combine. The conformance suite pins both clauses.
+
+### Selecting client inputs for a guarded write
+
+`createInput` projects a closed input codec from a generated table. Bind the
+client's fields once. Supply the rest from the transaction's checked locals.
+The normal `content` check still requires the complete record.
+
+```ts
+import { block, call, create, createInput, object, param, select } from 'effect-surrealkit/statement';
+
+const supplied = createInput(PaymentTable, 'amount');
+const charge = block()
+  .let('given', () => param('provided', supplied))
+  .let('wallet', () =>
+    select(WalletTable, param('wallet_id', WalletId)).forUpdate().only().build())
+  .throwIfNone('wallet', 'Missing wallet')
+  .throwIf($ => $.wallet.frozen, 'Frozen wallet')
+  .let('payment', $ =>
+    create(PaymentTable).content(object({
+      amount: $.given.amount,
+      wallet: $.wallet.id,
+      key: call(fn_payment_key, $.wallet.id, param('request', SurrealSchema.String)),
+    })).build())
+  .return($ => $.payment.id)
+  .build('charge');
+```
+
+Use this statement inside a transaction. A caller supplying `provided.key`
+fails before dispatch. A missing local key or an incompatible wallet fails
+type checking. Reuse the projection and the existing `object` builder across
+blocks. They retain the generated field codecs without another declaration
+of the writable shape.
 
 ### Blocks
 
@@ -3091,6 +3187,63 @@ arrives within 30 seconds, the client returns `TransactionOutcomeUnknown`
 without cancelling or retrying the commit. The SDK may still complete it.
 Read the data back before deciding whether to run the body again.
 
+#### Sharing an SDK transaction
+
+A protocol-v1 statement can join a transaction in either direction. With
+SDK alpha.10 or later, use the Effect transaction handle directly when
+the application already owns the transaction.
+
+```ts
+import { Effect } from 'effect';
+import { Surreal } from 'surrealdb';
+import { runOnTransaction, withScopedTransaction } from 'effect-surrealkit/client';
+
+const openedBySdk = Surreal.use(db =>
+  db.withTransaction(tx =>
+    Effect.gen(function* () {
+      yield* runOnTransaction(tx, debit, { from, amount });
+      return yield* tx.execute(credit, { to, amount });
+    }),
+  ),
+);
+
+const openedByKit = withScopedTransaction(tx =>
+  Effect.gen(function* () {
+    yield* tx.execute(debit, { from, amount });
+    return yield* tx.execute(credit, { to, amount });
+  }),
+);
+```
+
+The second form uses the SDK service already in the Effect context. Its
+executor also accepts protocol-v1 statements from another library. Each
+statement retains the argument list of its binder, the services required
+by its hooks and its own result and error types. The executor has no
+session selection or transaction controls. Both examples need
+`Capability.Transactions`, which an HTTP layer cannot supply. A dynamic
+caller using the opener on HTTP gets `StatementUnsupported` before the body runs.
+
+Pass an original Effect transaction handle to `runOnTransaction`. For
+the Promise API, use the handle’s `tx.execute(debit, [{ from, amount }])`.
+A write whose decoder fails within a transaction is still provisional.
+The error is `StatementDecodeError` with `committed: false`. Propagate it
+to cancel the transaction. The same acknowledged write on a standalone
+session reports `StatementWriteOutcomeError`.
+
+Only the opener can schedule retries. Pass the SDK’s `retryConflicts`
+option to `withScopedTransaction`. Retrying repeats the whole body,
+including any work outside the database. A conflict constructed by the
+body or carried from another attempt cannot authorize replay.
+`SurrealTransactionOutcomeUnknownError` means the SDK sent the commit
+without receiving an acknowledgement. Read back the affected data on an
+independent session before deciding how to proceed.
+
+For these two executors, `timed` returns one `transaction.execute` entry
+per successful statement. Its wait covers the whole SDK execution, including
+binding and decoding. The SDK does not expose separate phase clocks here.
+Timings omit statement names, query text, parameters and answers. A failed
+operation may have reached the server even if it produced no timing entry.
+
 #### Bulk writes
 
 Pass an iterable or an Effect `Stream` for a statement's list binding.
@@ -3332,7 +3485,7 @@ record IDs, and nested lists and objects.
 
 | Capability | 4.0.2 embedded | 4.0.2 WebSocket | 4.0.2 HTTP | 3.3.5 WebSocket | 3.3.5 HTTP | 3.3.4 WebSocket | 3.3.4 HTTP |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| JavaScript SDK | 3.0.0-alpha.7 | 3.0.0-alpha.7 | 3.0.0-alpha.7 | 3.0.0-alpha.7 | 3.0.0-alpha.7 | 3.0.0-alpha.7 | 3.0.0-alpha.7 |
+| JavaScript SDK | 3.0.0-alpha.10 | 3.0.0-alpha.10 | 3.0.0-alpha.10 | 3.0.0-alpha.10 | 3.0.0-alpha.10 | 3.0.0-alpha.10 | 3.0.0-alpha.10 |
 | `run` | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only |
 | `transaction` | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only |
 | `pipeline`, each statement | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing |

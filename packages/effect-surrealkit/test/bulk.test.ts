@@ -817,6 +817,44 @@ describe('bulk writes', () => {
 		}
 	});
 
+	it('retries a scoped bulk statement conflict but preserves a producer conflict', async () => {
+		let sends = 0;
+		const client = fake({
+			numbers: () => (++sends === 1 ? conflict() : [1]),
+		});
+		const stopped = new StatementConflict({
+			statement: 'producer',
+			message: 'stop',
+			cause: undefined,
+		});
+		const error = await flip(
+			client.withTransaction(
+				(tx) =>
+					tx.bulk(
+						list,
+						{
+							rows: Stream.concat(
+								Stream.make(1),
+								Stream.fail(stopped),
+							),
+							label: 'rows',
+						},
+						{ over: 'rows', chunk: 1 },
+					),
+				{ retry: Schedule.recurs(3) },
+			),
+		);
+		expect(error).toBe(stopped);
+		expect(client.calls.map(({ statement }) => statement)).toEqual([
+			'begin',
+			'numbers',
+			'cancel',
+			'begin',
+			'numbers',
+			'cancel',
+		]);
+	});
+
 	it('uses the current transaction for tx.bulk without another lifecycle or chunk retry', async () => {
 		const client = fake({ numbers: collectRows });
 		expect(

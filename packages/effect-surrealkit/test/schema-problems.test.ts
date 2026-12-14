@@ -97,8 +97,8 @@ describe('schemaProblems', () => {
 		);
 		expect(names.detail?.tables.reading).toEqual({
 			fields: {
-				city: { kind: 'string', rejectsNone: true },
-				at: { kind: 'datetime', rejectsNone: true },
+				city: { kind: 'string', rejectsNone: true, write: 'derived' },
+				at: { kind: 'datetime', rejectsNone: true, write: 'derived' },
 				celsius: { kind: 'float', rejectsNone: true },
 			},
 			acceptsUndeclared: false,

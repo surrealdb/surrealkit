@@ -29,12 +29,13 @@ statement modules from .surql files (\`effect-surrealkit statements --help\`).
 Options:
   --input <file>             Read the schema document from a file (default: stdin)
   --out <dir>                Output directory (required)
-  --config <file>            Emitter options as JSON: store, int, datetime, patch,
+  --config <file>            Emitter options as JSON: store, int, datetime, patch, layer,
                              pipeable, importExtension, acknowledge, fields, names
   --store <name>             Logical store name, used in record-id brands
   --int <profile>            safe-number (default) | bigint
   --datetime <profile>       sdk (default) | effect-datetime
   --patch                    Also emit JSON Patch unions (not yet qualified)
+  --layer                    Emit a checked store Layer over a supplied SDK service
   --pipeable                 Print nested unary field schemas with .pipe(...)
   --import-extension <ext>   .js (default) | .ts: extension of imports between the
                              generated modules; .ts loads under Node type stripping
@@ -83,6 +84,7 @@ const readOptions = async (
 		readonly int?: string | undefined;
 		readonly datetime?: string | undefined;
 		readonly patch?: boolean | undefined;
+		readonly layer?: boolean | undefined;
 		readonly pipeable?: boolean | undefined;
 		readonly 'import-extension'?: string | undefined;
 		readonly acknowledge?: ReadonlyArray<string> | undefined;
@@ -124,6 +126,7 @@ const readOptions = async (
 		...(values.int !== undefined && { int: values.int }),
 		...(values.datetime !== undefined && { datetime: values.datetime }),
 		...(values.patch !== undefined && { patch: values.patch }),
+		...(values.layer !== undefined && { layer: values.layer }),
 		...(values.pipeable !== undefined && { pipeable: values.pipeable }),
 		...(values['import-extension'] !== undefined && {
 			importExtension: values['import-extension'],
@@ -170,6 +173,7 @@ const execute = async (
 			int: { type: 'string' },
 			datetime: { type: 'string' },
 			patch: { type: 'boolean' },
+			layer: { type: 'boolean' },
 			pipeable: { type: 'boolean' },
 			'import-extension': { type: 'string' },
 			acknowledge: { type: 'string', multiple: true },

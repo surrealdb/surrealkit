@@ -37,7 +37,7 @@ export type PurchaseVisibleEncoded = typeof PurchaseVisible.Encoded;
 /** Input for `CREATE purchase CONTENT` / `INSERT`. The record id is an operation argument. */
 export const PurchaseCreate = Schema.Struct({
 	buyer: PurchaseFields.buyer,
-	number: Schema.optionalKey(PurchaseFields.number),
+	number: SurrealSchema.createKey(PurchaseFields.number),
 	total: PurchaseFields.total,
 });
 export type PurchaseCreate = typeof PurchaseCreate.Type;

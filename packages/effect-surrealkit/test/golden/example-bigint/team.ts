@@ -36,7 +36,7 @@ export type TeamVisibleEncoded = typeof TeamVisible.Encoded;
 
 /** Input for `CREATE team CONTENT` / `INSERT`. The record id is an operation argument. */
 export const TeamCreate = Schema.Struct({
-	meta: Schema.optionalKey(TeamFields.meta),
+	meta: SurrealSchema.createKey(TeamFields.meta),
 	name: TeamFields.name,
 });
 export type TeamCreate = typeof TeamCreate.Type;

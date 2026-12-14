@@ -15,6 +15,7 @@ import {
 	type Field,
 	type KeyPart,
 	type Kind,
+	keyAlias,
 	keyParts,
 	type Refinement,
 	type Table,
@@ -185,12 +186,23 @@ const derivePresence = (
 	}
 };
 
-const wrap = (code: string, presence: Presence, pipeable?: boolean): string => {
+const wrap = (
+	code: string,
+	presence: Presence,
+	pipeable?: boolean,
+	operation?: Operation,
+): string => {
 	switch (presence) {
 		case 'required':
 			return code;
 		case 'optional':
-			return unarySchema('Schema.optionalKey', code, pipeable);
+			return unarySchema(
+				operation === 'create'
+					? 'SurrealSchema.createKey'
+					: 'Schema.optionalKey',
+				code,
+				pipeable,
+			);
 		case 'removable':
 		case 'resettable':
 			return unarySchema('Schema.optional', code, pipeable);
@@ -247,7 +259,20 @@ class TablePrinter {
 		 */
 		readonly visible = false,
 	) {
-		this.root = buildTree(table.fields);
+		this.root = buildTree(
+			table.fields.map((field) => {
+				if (field.kind !== undefined || field.computed === undefined)
+					return field;
+				const alias = keyAlias(table, field);
+				const kind =
+					alias?.kind === 'key'
+						? table.idKey
+						: alias && table.idKey?.kind === 'tuple'
+							? table.idKey.items[alias.position]
+							: undefined;
+				return kind === undefined ? field : { ...field, kind };
+			}),
+		);
 		this.isRelation = table.type.kind === 'relation';
 		this.lightweight =
 			table.type.kind === 'relation' && table.type.lightweight;
@@ -310,6 +335,10 @@ class TablePrinter {
 		// child), so such an object without declared children holds only `{}`.
 		const ctx: PrintContext = {
 			...this.context(fieldNode.path),
+			...(fieldNode.field &&
+				keyAlias(this.table, fieldNode.field) && {
+					profile: idProfile(this.options, this.table.name),
+				}),
 			...(this.table.schemafull &&
 				!info.flexible && { closedObjects: true }),
 		};
@@ -361,6 +390,7 @@ class TablePrinter {
 					this.field(child, operation, indent + 1, element),
 					presence,
 					this.options.pipeable,
+					operation,
 				),
 			]);
 		}
@@ -452,7 +482,14 @@ const varianceReason = (
 	const merge = perCode?.get('merge');
 	const others = [...(perCode?.entries() ?? [])]
 		.filter(([operation]) => operation !== 'merge')
-		.map(([, code]) => code);
+		.map(([operation, code]) =>
+			operation === 'create'
+				? code.replaceAll(
+						'SurrealSchema.createKey(',
+						'Schema.optionalKey(',
+					)
+				: code,
+		);
 	const othersAgree = others.every((code) => code === others[0]);
 	return merge !== undefined && othersAgree
 		? 'its children are partial in Merge'
@@ -567,6 +604,11 @@ export const printTable = (input: TableInput): string => {
 		return lines.join('\n');
 	}
 
+	const aliases = table.fields.flatMap((field) => {
+		const alias = keyAlias(table, field);
+		const key = field.path[0];
+		return alias && key !== undefined ? [{ key, alias }] : [];
+	});
 	const printer = new TablePrinter(table, scope, options);
 	const fields = printer.topLevel();
 	const operations: ReadonlyArray<Operation> = printer.lightweight
@@ -683,8 +725,16 @@ export const printTable = (input: TableInput): string => {
 			const code = sharedKeys.has(field.key)
 				? `${fieldsName}${propertyAccess(field.key)}`
 				: (codes.get(field.key)?.get(operation) as string);
-			entries.push([field.key, wrap(code, p, options.pipeable)]);
+			entries.push([
+				field.key,
+				wrap(code, p, options.pipeable, operation),
+			]);
 		}
+		// Optional never rejects supplied keys (including explicit undefined) on
+		// encode and decode. Simply omitting a key would silently strip it.
+		if (operation !== 'select')
+			for (const { key } of aliases)
+				entries.push([key, 'Schema.optionalKey(Schema.Never)']);
 		const partNames = parts.map((part) => `\`${part.name}\``);
 		const derived =
 			operation === 'select' && parts.length > 0
@@ -834,6 +884,11 @@ export const printTable = (input: TableInput): string => {
 		...(parts.length === 0
 			? []
 			: [`\tidParts: ${jsonList(parts.map((part) => part.name))},`]),
+		...(aliases.length
+			? [
+					`\tidAliases: { ${aliases.map(({ key, alias }) => `${propertyKey(key)}: ${json(alias)}`).join(', ')} },`,
+				]
+			: []),
 		...operations.flatMap((operation) =>
 			operation === 'select'
 				? [`\tselect: ${pascal},`, `\tvisible: ${pascal}Visible,`]

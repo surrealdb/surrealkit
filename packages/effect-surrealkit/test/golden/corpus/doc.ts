@@ -48,9 +48,9 @@ export const DocCreate = Schema.Struct({
 	code: DocFields.code,
 	embedding: DocFields.embedding,
 	owner: DocFields.owner,
-	status: Schema.optionalKey(DocFields.status),
+	status: SurrealSchema.createKey(DocFields.status),
 	title: DocFields.title,
-	touched: Schema.optionalKey(DocFields.touched),
+	touched: SurrealSchema.createKey(DocFields.touched),
 });
 export type DocCreate = typeof DocCreate.Type;
 export type DocCreateEncoded = typeof DocCreate.Encoded;

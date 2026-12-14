@@ -15,7 +15,7 @@
  * duplicate on a declared unique index into the client's own error.
  */
 import { Effect, type Schema } from 'effect';
-import type { ServerFailure } from 'surrealdb';
+import { type ServerFailure, statementTarget } from 'surrealdb';
 
 import type { BindingUses } from '../analyze/uses.js';
 import type {
@@ -30,6 +30,7 @@ import type {
 	StatementUnexpectedThrow,
 	StatementWriteOutcomeError,
 } from '../client/errors.js';
+import { StatementScopeError } from '../client/errors.js';
 import { classify } from '../client/internal/classify.js';
 import {
 	changesOf,
@@ -177,7 +178,10 @@ export interface Statement<
 	 */
 	bind(
 		input: Input<P>,
-	): Effect.Effect<Readonly<Record<string, unknown>>, StatementEncodeError>;
+	): Effect.Effect<
+		Readonly<Record<string, unknown>>,
+		StatementEncodeError | StatementScopeError
+	>;
 	/** The result, from the answer of every statement of the text. */
 	decode(
 		results: ReadonlyArray<unknown>,
@@ -284,20 +288,46 @@ const protocol = (statement: AnyStatement): void => {
 		text: { value: statement.sql },
 		bind: {
 			value: (input: Readonly<Record<string, unknown>> = {}) =>
-				encode(statement, input).pipe(
-					Effect.tap((bindings) =>
-						checkValues(bindings, () => statement.name, undefined),
-					),
-				),
+				Effect.gen(function* () {
+					if (
+						statement.transactional &&
+						(yield* statementTarget) === 'transaction'
+					) {
+						return yield* Effect.fail(
+							new StatementScopeError({
+								statement: statement.name,
+								message:
+									'A statement with its own transaction cannot run on an interactive handle.',
+							}),
+						);
+					}
+					const bindings = yield* encode(statement, input);
+					yield* checkValues(
+						bindings,
+						() => statement.name,
+						undefined,
+					);
+					return bindings;
+				}),
 		},
 		decode: {
 			value: (results: ReadonlyArray<unknown>) =>
-				countOf(statement.name, results, statement.slots, writes).pipe(
-					Effect.flatMap((all) =>
-						decodeSlot(statement, all, 0, writes),
-					),
-					Effect.mapError(decodeOutcome(statement.name, writes)),
-				),
+				Effect.flatMap(statementTarget, (target) => {
+					// The caller can still cancel the surrounding transaction. A standalone
+					// invocation knows it ran on a session and can report an acknowledged write.
+					const changes = target === 'session' ? writes : 'none';
+					return countOf(
+						statement.name,
+						results,
+						statement.slots,
+						changes,
+					).pipe(
+						Effect.flatMap((all) =>
+							decodeSlot(statement, all, 0, changes),
+						),
+						Effect.mapError(decodeOutcome(statement.name, changes)),
+					);
+				}),
 		},
 		classify: {
 			value: (error: ServerFailure) =>

@@ -5,8 +5,9 @@
  * rejected before anything is generated.
  */
 import { Data, Effect, Schema, SchemaIssue } from 'effect';
-
 import type { DeclaredNames } from '../analyze/render.js';
+import type { IdAlias } from '../table.js';
+import { canonicalJson } from './canonical.js';
 
 const Name = Schema.String.check(Schema.isMinLength(1));
 const Expr = Schema.String;
@@ -592,6 +593,38 @@ export const keyParts = (table: Table): ReadonlyArray<KeyPart> | undefined => {
 	}));
 };
 
+/** Recognize only the complete, canonical expressions emitted by the v2
+ * compiler. A field's spelling, a cast or a dynamic subscript proves nothing. */
+export function keyAlias(table: Table, field: Field): IdAlias | undefined {
+	if (
+		field.path.length !== 1 ||
+		!table.idKey ||
+		table.view ||
+		field.optional ||
+		field.inline ||
+		field.flexible ||
+		(field.computed && field.value)
+	)
+		return;
+	const expr =
+		field.computed?.expr ??
+		(field.readonly && field.value?.readsInput === false
+			? field.value.expr
+			: undefined);
+	if (!expr) return;
+	const matches = (kind: Kind) =>
+		!field.kind || canonicalJson(field.kind) === canonicalJson(kind);
+	if (expr === 'record::id(id)' && matches(table.idKey))
+		return { kind: 'key' };
+	const match = /^record::id\(id\)\[(0|[1-9][0-9]*)\]$/u.exec(expr);
+	if (!match || table.idKey.kind !== 'tuple') return;
+	const position = Number(match[1]);
+	const item = table.idKey.items[position];
+	if (!item || !matches(item)) return;
+	const name = table.idKeyNames?.[position];
+	return { kind: 'component', position, ...(name !== undefined && { name }) };
+}
+
 /**
  * The SurrealQL text of a kind, printed from the document's structure:
  * `string`, `record<person | team>`, `option<int>`, `array<string, 3>`, …
@@ -739,6 +772,7 @@ export const declaredNames = (document: SchemaDocument): DeclaredNames => ({
 										part.name,
 										{
 											kind: kindText(part.kind),
+											write: 'derived' as const,
 											rejectsNone: true as const,
 										},
 									] as const,
@@ -754,6 +788,15 @@ export const declaredNames = (document: SchemaDocument): DeclaredNames => ({
 													field.optional,
 												),
 											}),
+											...(field.computed ||
+											(field.value &&
+												!field.value.readsInput)
+												? { write: 'derived' as const }
+												: field.readonly
+													? {
+															write: 'create' as const,
+														}
+													: {}),
 											...(rejectsNone(table, field) && {
 												rejectsNone: true as const,
 											}),

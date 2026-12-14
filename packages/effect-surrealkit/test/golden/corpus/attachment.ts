@@ -36,9 +36,9 @@ export type AttachmentVisibleEncoded = typeof AttachmentVisible.Encoded;
 
 /** Input for `CREATE attachment CONTENT` / `INSERT`. The record id is an operation argument. */
 export const AttachmentCreate = Schema.Struct({
-	any_file: Schema.optionalKey(AttachmentFields.any_file),
-	avatar: Schema.optionalKey(AttachmentFields.avatar),
-	files: Schema.optionalKey(AttachmentFields.files),
+	any_file: SurrealSchema.createKey(AttachmentFields.any_file),
+	avatar: SurrealSchema.createKey(AttachmentFields.avatar),
+	files: SurrealSchema.createKey(AttachmentFields.files),
 });
 export type AttachmentCreate = typeof AttachmentCreate.Type;
 export type AttachmentCreateEncoded = typeof AttachmentCreate.Encoded;

@@ -22,7 +22,18 @@ import {
 } from '../src/client/index.js';
 import { sdkTransport } from '../src/client/internal/transport.js';
 import * as SurrealSchema from '../src/index.js';
-import { eq, param, part, select, sequence } from '../src/statement/index.js';
+import {
+	block,
+	call,
+	create,
+	createInput,
+	eq,
+	object,
+	param,
+	part,
+	select,
+	sequence,
+} from '../src/statement/index.js';
 import {
 	acceptInvite,
 	pay,
@@ -47,6 +58,7 @@ import {
 } from './engine.js';
 import {
 	AccountId,
+	fn_payment_key,
 	InviteId,
 	InviteTable,
 	MembershipTable,
@@ -136,6 +148,71 @@ describe.skipIf(!engineConfigured)('blocks on a disposable engine', () => {
 		invite_id: invite(inviteKey),
 		now: new DateTime(),
 		account: account(accountKey),
+	});
+
+	it('checks a client projection and supplies the remaining payment fields in one transaction', async () => {
+		const supplied = createInput(PaymentTable, 'amount');
+		const payFromWallet = block()
+			.let('given', () => param('provided', supplied))
+			.let('wallet', () =>
+				select(WalletTable, param('wallet_id', WalletId))
+					.forUpdate()
+					.only()
+					.build(),
+			)
+			.throwIfNone('wallet', 'missing wallet')
+			.throwIf(($) => $.wallet.frozen, 'frozen wallet')
+			.let('payment', ($) =>
+				create(PaymentTable)
+					.content(
+						object({
+							amount: $.given.amount,
+							wallet: $.wallet.id,
+							key: call(
+								fn_payment_key,
+								$.wallet.id,
+								param('request', SurrealSchema.String),
+							),
+						}),
+					)
+					.build(),
+			)
+			.return(($) => $.payment.id)
+			.build('payment from projection');
+		const input = {
+			wallet_id: wallet('ann'),
+			provided: { amount: 7 },
+			request: 'projected',
+		};
+		const [payment] = await ok(
+			client.transaction([bind(payFromWallet, input)]),
+		);
+		expect(await ok(client.run(readPayment, { payment }))).toMatchObject({
+			wallet: input.wallet_id,
+			amount: 7,
+			key: 'wallet:ann/projected',
+		});
+		const extra = {
+			...input,
+			provided: { amount: 1, key: 'foreign' },
+			request: 'refused',
+		};
+		const refused = await failure(
+			client.transaction([bind(payFromWallet, extra)]),
+		);
+		expect(refused._tag).toBe('StatementEncodeError');
+		expect(
+			await ok(client.run(paymentByKey, { key: 'wallet:ann/refused' })),
+		).toEqual([]);
+		const frozen = await failure(
+			client.transaction([
+				bind(payFromWallet, { ...input, wallet_id: wallet('ice') }),
+			]),
+		);
+		expect(frozen._tag).toBe('StatementThrown');
+		expect(
+			await ok(client.run(paymentByKey, { key: 'wallet:ice/projected' })),
+		).toEqual([]);
 	});
 
 	describe('accepting an invite', () => {
