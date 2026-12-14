@@ -494,6 +494,27 @@ describe('generation rules', () => {
 		);
 	});
 
+	it('lists each relation once per endpoint, in name order and in both directions', async () => {
+		const document = example();
+		const edge = document.tables.find(({ name }) => name === 'member_of');
+		const type = {
+			kind: 'relation',
+			in: ['team', 'team'],
+			out: ['team'],
+			enforced: true,
+			lightweight: false,
+		};
+		document.tables.push(
+			{ ...edge, name: 'z_link', type },
+			{ ...edge, name: 'a_link', type },
+		);
+		const result = await run(generate(withDigest(document), corpusOptions));
+		const team = result.files.find(({ path }) => path === 'team.ts');
+		expect(team?.content).toContain(
+			'relations: { in: ["a_link", "z_link"], out: ["a_link", "member_of", "z_link"] }',
+		);
+	});
+
 	it('keeps declared id, in and out fields out of the relation field schemas', async () => {
 		const document = example();
 		const relation = document.tables.find(

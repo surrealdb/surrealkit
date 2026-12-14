@@ -6,10 +6,10 @@ that turns a SurrealKit schema document v2 into typed Effect modules, and
 typed statements built from those modules.
 
 ```sh
-npm i effect-surrealkit effect@4.1.7 surrealdb@3.0.0-alpha.6
+npm i github:benpsnyder/surrealkit#effect-surrealkit-1.0.0-rc.8 effect@4.1.7 github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.7
 ```
 
-The peers are `effect` 4.1.7 or later and `surrealdb` 3.0.0-alpha.6 or later
+The peers are `effect` 4.1.7 or later and `surrealdb` 3.0.0-alpha.7 or later
 (and `@surrealdb/node` 4 for the test kit's embedded engine), and the package
 needs Node 22.21.1 or later where it runs on Node.
 
@@ -250,8 +250,9 @@ ranges stay server-side.
   are no longer supported or tested; CI tests Node 22.21.1 and 24. 22.21.1 is
   the first Node 22 release on which the `.surql` imports work without a flag
   (see [the content mapper](#importing-surql-files-the-content-mapper)).
-- The `surrealdb` peer is the 3.0 SDK, `^3.0.0-alpha.6` (raised from
-  `^3.0.0-alpha.3` for `isSurrealError` and `deliveryOf`), and `@surrealdb/node`, the optional peer of the test kit's
+- The `surrealdb` peer is the 3.0 SDK, `^3.0.0-alpha.7`. The client uses
+  `isSurrealError` and `deliveryOf` to report request outcomes.
+  `@surrealdb/node`, the optional peer of the test kit's
   embedded engine, is `^4.0.0`. The client and the test kit run on the 3.0
   SDK, so a project on SDK 2.x moves to it.
 
@@ -312,7 +313,7 @@ encode instead of reaching SurrealDB (see
 an `effect-surrealkit` that exports `EmptyObject`.
 
 `manifest.ts` records under `peers` the versions the generated code is
-written and tested against, `effect` 4.2.1 and `surrealdb` 3.0.0-alpha.6
+written and tested against, `effect` 4.2.1 and `surrealdb` 3.0.0-alpha.7
 (`PEER_VERSIONS` of `effect-surrealkit/emitter`); 1.0.0-rc.6 recorded
 `effect` 4.1.7, and 1.0.0-rc.4 still recorded 4.1.5 and 2.2.2. A project
 that compares its generated files byte for byte (`surrealkit compile
@@ -3329,21 +3330,21 @@ JavaScript's safe range, decimals, NaN and infinities, datetimes and
 durations with nanoseconds, UUIDs, bytes, sets, geometry, composite
 record IDs, and nested lists and objects.
 
-| Capability | 4.0.2 embedded | 4.0.2 WebSocket | 4.0.2 HTTP | 3.3.4 WebSocket | 3.3.4 HTTP |
-| --- | --- | --- | --- | --- | --- |
-| JavaScript SDK | 3.0.0-alpha.6 | 3.0.0-alpha.6 | 3.0.0-alpha.6 | 3.0.0-alpha.5 | 3.0.0-alpha.5 |
-| `run` | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only |
-| `transaction` | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only |
-| `pipeline`, each statement | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing |
-| `pipeline`, each transaction | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing |
-| `stream` | 1 request, client timing only | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing |
-| `withTransaction`, one statement | 3 requests, server timing | 3 requests, server timing | Unsupported | 3 requests, server timing | Unsupported |
-| `liveScoped`, start and kill | 2 requests, client timing only | 2 requests, client timing only | Unsupported | 2 requests, client timing only | Unsupported |
-| `bulk`, two chunks, atomic | 4 requests, server timing | 4 requests, server timing | 1 request, client timing only | 4 requests, server timing | 1 request, client timing only |
-| `bulk`, two chunks, non-atomic | 2 requests, client timing only | 2 requests, client timing only | 2 requests, client timing only | 2 requests, client timing only | 2 requests, client timing only |
-| Checked `-0` binding | refused before dispatch | refused before dispatch | refused before dispatch | refused before dispatch | refused before dispatch |
-| Unchecked `-0` binding | returned -0 | returned -0 | returned -0 | returned -0 | returned -0 |
-| Engine float literal `-0.0f` | preserved | preserved | preserved | preserved | preserved |
+| Capability | 4.0.2 embedded | 4.0.2 WebSocket | 4.0.2 HTTP | 3.3.5 WebSocket | 3.3.5 HTTP | 3.3.4 WebSocket | 3.3.4 HTTP |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| JavaScript SDK | 3.0.0-alpha.7 | 3.0.0-alpha.7 | 3.0.0-alpha.7 | 3.0.0-alpha.7 | 3.0.0-alpha.7 | 3.0.0-alpha.7 | 3.0.0-alpha.7 |
+| `run` | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only |
+| `transaction` | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only |
+| `pipeline`, each statement | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing |
+| `pipeline`, each transaction | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing |
+| `stream` | 1 request, client timing only | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing |
+| `withTransaction`, one statement | 3 requests, server timing | 3 requests, server timing | Unsupported | 3 requests, server timing | Unsupported | 3 requests, server timing | Unsupported |
+| `liveScoped`, start and kill | 2 requests, client timing only | 2 requests, client timing only | Unsupported | 2 requests, client timing only | Unsupported | 2 requests, client timing only | Unsupported |
+| `bulk`, two chunks, atomic | 4 requests, server timing | 4 requests, server timing | 1 request, client timing only | 4 requests, server timing | 1 request, client timing only | 4 requests, server timing | 1 request, client timing only |
+| `bulk`, two chunks, non-atomic | 2 requests, client timing only | 2 requests, client timing only | 2 requests, client timing only | 2 requests, client timing only | 2 requests, client timing only | 2 requests, client timing only | 2 requests, client timing only |
+| Checked `-0` binding | refused before dispatch | refused before dispatch | refused before dispatch | refused before dispatch | refused before dispatch | refused before dispatch | refused before dispatch |
+| Unchecked `-0` binding | returned -0 | returned -0 | returned -0 | returned -0 | returned -0 | returned -0 | returned -0 |
+| Engine float literal `-0.0f` | preserved | preserved | preserved | preserved | preserved | preserved | preserved |
 
 The counts include begin and commit for an interactive transaction, and
 start and kill for a live query. The interactive example runs one
@@ -3944,9 +3945,9 @@ under `SURREAL_TRANSPORT=http`. Seven lanes are pinned: `embedded`,
 `binary-3.3`, `binary-3.3-http`, `remote-3.3`, `remote-3.3-http`,
 `remote-4.0` and `remote-4.0-http`. A lane is named by major and minor
 version, but its list is pinned against one exact release: `embedded` against
-the `@surrealdb/node` engine (4.0.2), the `binary-3.3` and `remote-3.3` lists
-against SurrealDB 3.3.4, and the `remote-4.0` lists against 4.0.2, the server
-the CI workflow starts. The transport matrix test compares with a golden named
+the `@surrealdb/node` engine (4.0.2), the `binary-3.3` lists against 3.3.4,
+the `remote-3.3` lists against both 3.3.4 and 3.3.5, and the `remote-4.0`
+lists against 4.0.2. CI starts 3.3.5 and 4.0.2. The transport matrix test compares with a golden named
 by the exact version (`test/golden/transports/<version>-<transport>.json`) and
 skips where there is none, so on another patch release of the same minor
 (a 4.0.0 server, say) it is skipped and `test:skips` reports it as skipped
@@ -3967,13 +3968,12 @@ SURREAL_URL=http://127.0.0.1:8000/rpc SURREAL_TRANSPORT=http bun run test:skips 
 UPDATE_SKIPS=1 SURREAL_BIN=/usr/local/bin/surreal bun run test:skips # rewrites test/skips/binary-3.3.txt
 ```
 
-A test that races a write against a statement sends the write with
-`Engine.aside` (`test/engine.ts`), on a connection of its own, and fails when
-the write lands after the statement has ended. Over HTTP the SDK sends
-through `fetch`, and on Node 26.7.0 (undici 8.9.0) a request to an origin can
-wait until another request to it has been answered, so a write sent through
-the client under test may not be concurrent at all; Node 22 and 24 send it at
-once.
+The block concurrency tests start an independent WebSocket writer before
+submitting the statement, including when the statement uses HTTP. The test
+server must support both protocols. The embedded engine uses the same client
+for concurrent queries. Each test checks the incremented balance and the
+number of committed payments while the first request is still outstanding.
+That last check catches a response delayed after the server committed.
 
 The content mapper has a suite of its own, because it needs TypeScript 7.1
 and the package's type check stays on TypeScript 5.9. `test/mapper-fixtures`

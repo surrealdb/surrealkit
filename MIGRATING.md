@@ -9,7 +9,7 @@ on an existing project re-applies nothing and prunes nothing.
 
 Seven things do need attention, 1.0.0-beta.6 adds five more (8 to 12), and
 1.0.0-beta.7 two more (13 and 14), 1.0.0-beta.8 five more (15 to 19),
-1.0.0-rc.1 three more (20 to 22), and 1.0.0-rc.7 two more (23 and 24). 1.0.0-rc.1 needs SurrealDB 4.0 (20); stay on
+1.0.0-rc.1 three more (20 to 22), 1.0.0-rc.7 two more (23 and 24), and 1.0.0-rc.8 another (25). 1.0.0-rc.1 needs SurrealDB 4.0 (20); stay on
 1.0.0-beta.8 while your servers run 3.x.
 Upgrading from 0.7.0 or any 1.0 beta carries existing state forward; CI checks
 that against every published release, written on SurrealDB 3.3 and carried on
@@ -627,6 +627,28 @@ deliveryOf(cause) : undefined`. Because `isSurrealError` checks `instanceof`,
 `delivery` is absent (`undefined`) when `cause` is a non-SDK error or comes
 from a second installed copy of `surrealdb` (unlike the shape-based
 `serverKind`).
+
+### 25. Seed files, index rebuilds and generated peers (1.0.0-rc.8)
+
+Inspect subdirectories of `seed/` before the first run. The CLI now reads
+nested `.surql` files in path order, like `embed_seed!`. Move archived or
+disabled scripts outside that directory. Previously applied top-level
+files keep their tracking keys. Test hooks are optional. Suites without
+hooks retain their existing setup and teardown order.
+
+An idle sync still skips files whose contents have not changed. Changing
+another statement in a tracked file can send `DEFINE INDEX OVERWRITE`
+again. On SurrealDB 4.0 the engine checks the current definition, storage
+layout and build state before it reuses a healthy index. Keep that check
+in place so a later sync can repair an outdated or unhealthy index.
+For a deliberate rebuild, use the server's index rebuild operation.
+The CLI still requires 4.0 or later. The 3.3.5 tests cover the schema
+reader and generated clients only.
+
+Use the SDK alpha.7 package with the rc.8 emitter. Rebuild generated modules
+from the same schema and check the manifest for SDK 3.0.0-alpha.7 and
+Effect 4.2.1. The Effect peer floor stays at 4.1.7. Use the matching Node
+wrapper for embedded tests and install the native engine separately.
 
 ## Opting into multiple schema modules
 

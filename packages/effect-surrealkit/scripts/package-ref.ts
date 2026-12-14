@@ -4,7 +4,7 @@
  * cannot install a package from a subdirectory of a git repository, and pnpm
  * both install it from git with no build step.
  *
- * From a clean clone of this repository at that commit it installs the
+ * From a clean archive of that commit it installs the
  * package's dependencies from its lockfile, with no lifecycle scripts, builds
  * it (`bun run build`), drops the manifest's scripts and development
  * dependencies, and packs the package's directory with `bun pm pack`. It then
@@ -218,10 +218,12 @@ const main = (argv: ReadonlyArray<string>): number => {
 		const commit = run(['git', 'rev-parse', '--verify', `${ref}^{commit}`], root);
 
 		work = mkdtempSync(join(tmpdir(), 'effect-surrealkit-package-ref-'));
-		const clone = join(work, 'clone');
-		run(['git', 'clone', '--quiet', '--no-checkout', root, clone], work);
-		run(['git', 'checkout', '--quiet', '--detach', commit], clone);
-		const directory = join(clone, directoryInRepo);
+		const source = join(work, 'source');
+		const archive = join(work, 'source.tar');
+		mkdirSync(source);
+		run(['git', 'archive', '--format=tar', '--output', archive, commit, '--', directoryInRepo], root);
+		run(['tar', '-xf', archive, '-C', source], work);
+		const directory = join(source, directoryInRepo);
 		const manifest = JSON.parse(
 			readFileSync(join(directory, 'package.json'), 'utf8'),
 		) as Record<string, unknown>;

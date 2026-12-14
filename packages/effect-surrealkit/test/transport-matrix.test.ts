@@ -509,6 +509,10 @@ it('README transport table matches every committed golden', () => {
 	expect(files).toEqual(
 		expect.arrayContaining([
 			'4.0.2-embedded.json',
+			'4.0.2-ws.json',
+			'4.0.2-http.json',
+			'3.3.5-ws.json',
+			'3.3.5-http.json',
 			'3.3.4-ws.json',
 			'3.3.4-http.json',
 		]),
@@ -516,6 +520,7 @@ it('README transport table matches every committed golden', () => {
 	const goldens = files.map((file) => {
 		const golden = readMatrix(readJson(new URL(file, directory)));
 		expect(file).toBe(`${golden.engine}-${golden.transport}.json`);
+		expect(golden.sdk).toBe(sdkVersion());
 		return golden;
 	});
 	const order = { embedded: 0, ws: 1, http: 2 } as const;

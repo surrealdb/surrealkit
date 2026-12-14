@@ -595,16 +595,19 @@ export const emit = (
 	const tables = [...document.tables].sort((a, b) => compare(a.name, b.name));
 	checkFieldOptions(document, options, warnings);
 
-	const relationsOf = (name: string) => {
-		const ins: string[] = [];
-		const outs: string[] = [];
-		for (const table of tables) {
-			if (table.type.kind !== 'relation') continue;
-			if (table.type.in.includes(name)) ins.push(table.name);
-			if (table.type.out.includes(name)) outs.push(table.name);
+	// Visit each endpoint once in sorted relation order. Repeating a table
+	// in an endpoint list must not duplicate the relation in its descriptor.
+	const relations = new Map<string, { in: string[]; out: string[] }>();
+	for (const { name, type } of tables) {
+		if (type.kind !== 'relation') continue;
+		for (const side of ['in', 'out'] as const) {
+			for (const endpoint of new Set(type[side])) {
+				const entry = relations.get(endpoint) ?? { in: [], out: [] };
+				entry[side].push(name);
+				relations.set(endpoint, entry);
+			}
 		}
-		return { in: ins, out: outs };
-	};
+	}
 
 	const files: GeneratedFile[] = [];
 	for (const table of tables) {
@@ -613,7 +616,7 @@ export const emit = (
 			table,
 			scope,
 			options,
-			relations: relationsOf(table.name),
+			relations: relations.get(table.name) ?? { in: [], out: [] },
 		});
 		const ownId = registry.table(table.name);
 		const reexport = `export { ${ownId} } from "./ids${ext}";`;

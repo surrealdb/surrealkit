@@ -98,6 +98,7 @@ fn the_corpus_reads_cleanly_through_every_structure_adapter() {
 	for (version, adapter) in [
 		("3.2.4", "structure-3.2"),
 		("3.3.0", "structure-3.3"),
+		("3.3.5", "structure-3.3"),
 		("4.0.0", "structure-4.0"),
 		("4.0.2", "structure-4.0"),
 	] {
@@ -456,6 +457,63 @@ async fn objects_without_fields_are_errors_because_the_engine_refuses_their_keys
 	assert_eq!(k, Some(1));
 }
 
+/// Record how the same versioned corpus behaves one statement at a time. Keep this
+/// separate from the module-by-module introspection test and from the schema data.
+async fn check_apply_report(exact: &str, experimental: bool, record: bool) {
+	let db = if experimental {
+		crate::test_db::fresh_experimental("corpus_apply").await
+	} else {
+		crate::test_db::fresh("corpus_apply").await
+	};
+	let version = db.version().await.expect("engine version");
+	let minor = format!("{}.{}", version.major, version.minor);
+	assert_eq!(format!("{minor}.{}", version.patch), exact);
+	let mut statements = 0usize;
+	let mut rejected = Vec::new();
+	for module in corpus_modules() {
+		if module.engines.as_ref().is_some_and(|e| !e.contains(&minor)) {
+			continue;
+		}
+		let path = corpus_dir().join(&module.path);
+		let sql = std::fs::read_to_string(&path).expect("corpus source");
+		for (index, stmt) in crate::surql_scan::scan(&sql).expect("scan corpus").iter().enumerate()
+		{
+			statements += 1;
+			let statement = stmt.text(&sql);
+			if let Err(err) = db.query(statement).await.and_then(|r| r.check()) {
+				assert!(!experimental && module.experimental, "{}: {err}", module.path);
+				let error = err.to_string();
+				assert!(error.contains("Parse error"), "{err}");
+				rejected.push(serde_json::json!({
+					"file": path.file_name().and_then(|f| f.to_str()).expect("module name"),
+					"index": index,
+					"statement": statement,
+					"status": "PARSE_ERR",
+					"error": error,
+				}));
+			}
+		}
+	}
+	let report = serde_json::json!({
+		"engine": format!("surrealdb-{exact}"),
+		"statements": statements,
+		"accepted": statements - rejected.len(),
+		"rejected": rejected,
+	});
+	let dir = corpus_dir().join("introspection").join(exact);
+	let file = if experimental {
+		"apply-report.json"
+	} else {
+		"default-capabilities.apply-report.json"
+	};
+	if record {
+		std::fs::create_dir_all(&dir).expect("create report directory");
+		std::fs::write(dir.join(file), snapshot_text(&report)).expect("write apply report");
+	} else {
+		assert_eq!(report, read_json(&dir.join(file)), "apply report {exact}/{file}");
+	}
+}
+
 #[tokio::test]
 async fn a_live_engine_agrees_with_its_snapshot_v2() {
 	let remote = crate::test_db::is_remote();
@@ -465,8 +523,27 @@ async fn a_live_engine_agrees_with_its_snapshot_v2() {
 	} else {
 		crate::test_db::fresh_experimental("typegen_corpus_v2").await
 	};
+	// Never enable remote recording with the embedded blessing switch.
+	// Check the requested version before applying the first module.
+	let record = if let Ok(expected) = std::env::var("SURREALKIT_CAPTURE_REMOTE") {
+		assert!(remote, "remote capture requires SURREALKIT_TEST_URL");
+		let version = db.version().await.expect("engine version");
+		let actual = format!("{}.{}.{}", version.major, version.minor, version.patch);
+		assert_eq!(actual, expected, "refusing to capture another engine version");
+		true
+	} else {
+		!remote && std::env::var_os("SURREALKIT_BLESS").is_some()
+	};
 	let exact = apply_corpus(&db, experimental).await;
-	if !remote && std::env::var_os("SURREALKIT_BLESS").is_some() {
+	// Reference reports were captured remotely for 3.3.5 and in process for
+	// 4.0.2. Older snapshots used a different reporting format.
+	if record || (remote && exact == "3.3.5") || (!remote && exact == "4.0.2") {
+		check_apply_report(&exact, experimental, record).await;
+		if !remote {
+			check_apply_report(&exact, false, record).await;
+		}
+	}
+	if record && experimental {
 		let captured = super::introspect_v2::capture(&db).await.expect("capture");
 		bless_snapshot(&exact, &captured);
 	}
@@ -481,18 +558,24 @@ async fn a_live_engine_agrees_with_its_snapshot_v2() {
 	assert_eq!(doc.semantic_digest, snapshot.semantic_digest);
 }
 
-/// `SURREALKIT_BLESS=1` on the embedded engine: rewrite `introspection/<version>/` with what
+/// After an explicit capture request, write `introspection/<version>/` with what
 /// the engine reports once the corpus is applied, in the files' form (keys sorted, tab
 /// indentation). Review the diff: a change to the corpus should move only what it defines.
 ///
 /// A bucket's `presign_nonce` is random for every definition and never read, so the captured
-/// ones are kept. The two `apply-report.json` files are counted by hand.
+/// ones are kept. The two apply reports are measured in separate databases.
 fn bless_snapshot(exact: &str, captured: &Snapshot) {
 	let dir = corpus_dir().join("introspection").join(exact);
 	let tables =
 		|pairs: &[(String, Value)]| -> Value { Value::Object(pairs.iter().cloned().collect()) };
 	let mut db_structure = captured.db_structure.clone().expect("a STRUCTURE reply");
-	let kept = read_json(&dir.join("db.structure.json"));
+	let previous = dir.join("db.structure.json");
+	let kept = if previous.exists() {
+		read_json(&previous)
+	} else {
+		Value::Null
+	};
+	std::fs::create_dir_all(&dir).expect("create introspection snapshot directory");
 	let nonce_of = |name: &Value| -> Option<Value> {
 		kept["buckets"]
 			.as_array()?
@@ -541,7 +624,7 @@ fn snapshot_text(value: &Value) -> String {
 /// only what the engine reports differently.
 #[test]
 fn the_snapshot_files_are_in_the_form_a_capture_writes() {
-	for version in ["4.0.0", "4.0.2"] {
+	for version in ["3.3.5", "4.0.0", "4.0.2"] {
 		let dir = corpus_dir().join("introspection").join(version);
 		for file in
 			["db.info.json", "db.structure.json", "tables.info.json", "tables.structure.json"]

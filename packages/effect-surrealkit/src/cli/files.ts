@@ -122,15 +122,17 @@ export const apply = async (
 	drift: Drift,
 ): Promise<number> => {
 	await mkdir(dir, { recursive: true });
+	const directories = new Set([join(dir)]);
+	const writes = new Set([...drift.missing, ...drift.changed]);
 	for (const file of files) {
-		if (
-			drift.missing.includes(file.path) ||
-			drift.changed.includes(file.path)
-		) {
-			const path = join(dir, file.path);
-			await mkdir(dirname(path), { recursive: true });
-			await writeAtomic(path, file.content);
+		if (!writes.has(file.path)) continue;
+		const path = join(dir, file.path);
+		const parent = dirname(path);
+		if (!directories.has(parent)) {
+			await mkdir(parent, { recursive: true });
+			directories.add(parent);
 		}
+		await writeAtomic(path, file.content);
 	}
 	for (const path of drift.stale) {
 		await rm(join(dir, path));

@@ -28,6 +28,7 @@ on:
   push:
     branches:
       - main
+      - v1-effect
     paths:
       - ".github/**"
   schedule:

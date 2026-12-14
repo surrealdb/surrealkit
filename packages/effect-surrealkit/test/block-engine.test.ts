@@ -3,16 +3,16 @@
  * `test/fixtures/scripts/schema` is applied to a disposable database, each
  * branch's result is decoded strictly by the block's derived codec, and each
  * guard's message arrives as a typed `StatementThrown`. Runs on whichever
- * engine `engine.ts` provides (SurrealDB 4.0.1 embedded, or 3.3.4 with
+ * engine `engine.ts` provides (SurrealDB 4.0.2 embedded, or 3.3.5 with
  * `SURREAL_BIN`).
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { Effect, Schedule, Schema } from 'effect';
-import { DateTime, RecordId } from 'surrealdb';
+import { BoundQuery, DateTime, RecordId } from 'surrealdb';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-
+import { makeWith } from '../src/client/client.js';
 import {
 	bind,
 	type Client,
@@ -20,6 +20,7 @@ import {
 	StatementConflict,
 	StatementThrown,
 } from '../src/client/index.js';
+import { sdkTransport } from '../src/client/internal/transport.js';
 import * as SurrealSchema from '../src/index.js';
 import { eq, param, part, select, sequence } from '../src/statement/index.js';
 import {
@@ -41,6 +42,7 @@ import {
 	engineConfigured,
 	engineSkipReason,
 	startEngine,
+	startWriter,
 	within,
 } from './engine.js';
 import {
@@ -299,41 +301,79 @@ describe.skipIf(!engineConfigured)('blocks on a disposable engine', () => {
 			);
 		const balance = () => ok(client.run(readBalance, { id: held }));
 
+		// Authenticate the independent writer before starting the race. A new
+		// Basic-authenticated /sql request can spend the entire pause signing in.
+		// Use a separate socket even when the block itself runs over HTTP.
+		let writer: Awaited<ReturnType<typeof startWriter>>;
 		beforeAll(async () => {
 			await engine.db.query(
 				'CREATE wallet:held SET owner = account:ann, balance = 100, frozen = false;',
 			);
+			writer = await startWriter(engine);
+		});
+		afterAll(async () => {
+			await writer?.close();
 		});
 
-		/**
-		 * Starts `effect`, whose block reads the wallet and then pauses,
-		 * adds one to the wallet's balance during the pause, and answers how
-		 * the effect ended. The write goes aside, on a connection of its
-		 * own: over HTTP, one sent by the client's own connection may wait
-		 * for the block to be answered (see `Engine.aside`). Fails when the
-		 * write did not land while the block was still running, since
-		 * nothing was then raced.
-		 */
-		const raced = async <A, E>(effect: Effect.Effect<A, E>) => {
+		// Only start the independent write once the real transport has begun
+		// the block. The server orders its short delay and update together, so a
+		// busy test runner cannot wake up too late to dispatch the write.
+		const raced = async <A, E>(
+			start: (db: Client) => Effect.Effect<A, E>,
+		) => {
+			const sdk = sdkTransport(engine.db);
 			let ended = false;
-			const running = Effect.runPromise(Effect.result(effect)).finally(
-				() => {
-					ended = true;
+			let notify = () => {};
+			const submitted = new Promise<void>((resolve) => {
+				notify = resolve;
+			});
+			const racing = makeWith({
+				...sdk,
+				collect(request, signal) {
+					const answer = sdk.collect(request, signal);
+					notify();
+					return answer;
 				},
-			);
-			await new Promise((resolve) => setTimeout(resolve, 120));
-			await engine.aside('UPDATE wallet:held SET balance += 1;');
-			expect(
-				ended,
-				'the write landed after the block ended: nothing was raced',
-			).toBe(false);
-			return within(running, 20_000);
+			});
+			// An unanswered request may have already committed. The writer
+			// must see no new payment even after its own UPDATE has committed.
+			const payments =
+				'RETURN count(SELECT id FROM payment WHERE wallet = wallet:held);';
+			const [recordedBefore] = await engine.db.query(payments);
+			const before = await balance();
+			const running = Effect.runPromise(
+				Effect.result(start(racing)),
+			).finally(() => {
+				ended = true;
+			});
+			try {
+				await Promise.race([submitted, running]);
+				expect(ended, 'the block ended before the write started').toBe(
+					false,
+				);
+				const sql = `SLEEP 120ms; UPDATE ONLY wallet:held SET balance += 1 RETURN AFTER; ${payments}`;
+				const observed = writer
+					? await writer.query(new BoundQuery(sql))
+					: await engine.db.query(sql);
+				expect(
+					ended,
+					'the write landed after the block ended: nothing was raced',
+				).toBe(false);
+				expect(observed).toMatchObject([
+					undefined,
+					{ balance: (before ?? 0) + 1 },
+					recordedBefore,
+				]);
+			} finally {
+				await within(running, 20_000);
+			}
+			return running;
 		};
 
 		it('without the lock the block commits, having recorded a balance that changed under it', async () => {
 			const before = await balance();
-			const outcome = await raced(
-				client.transaction([
+			const outcome = await raced((db) =>
+				db.transaction([
 					bind(recordBalanceUnlocked, {
 						wallet_id: held,
 						key: 'unlocked',
@@ -350,8 +390,8 @@ describe.skipIf(!engineConfigured)('blocks on a disposable engine', () => {
 
 		it('in a transaction the client reports a StatementConflict on SurrealDB 3 and 4, and nothing is written', async () => {
 			const before = await balance();
-			const outcome = await raced(
-				client.transaction([
+			const outcome = await raced((db) =>
+				db.transaction([
 					bind(recordBalance, { wallet_id: held, key: 'locked' }),
 				]),
 			);
@@ -400,7 +440,7 @@ describe.skipIf(!engineConfigured)('blocks on a disposable engine', () => {
 			key,
 		}) => {
 			const before = await balance();
-			const outcome = await raced(client.transaction([unlocked()]));
+			const outcome = await raced((db) => db.transaction([unlocked()]));
 			expect(outcome).toMatchObject({
 				_tag: 'Success',
 				success: [{ seen: before }],
@@ -416,7 +456,7 @@ describe.skipIf(!engineConfigured)('blocks on a disposable engine', () => {
 			key,
 		}) => {
 			const before = await balance();
-			const outcome = await raced(client.transaction([locked()]));
+			const outcome = await raced((db) => db.transaction([locked()]));
 			expect(outcome._tag).toBe('Failure');
 			const error = outcome._tag === 'Failure' ? outcome.failure : null;
 			expect(error).toBeInstanceOf(StatementConflict);
@@ -427,8 +467,8 @@ describe.skipIf(!engineConfigured)('blocks on a disposable engine', () => {
 
 		it('run alone, SurrealDB 3 reports the conflict and 4 retries the statement itself, reading the new balance', async () => {
 			const before = await balance();
-			const outcome = await raced(
-				client.run(recordBalance, { wallet_id: held, key: 'alone' }),
+			const outcome = await raced((db) =>
+				db.run(recordBalance, { wallet_id: held, key: 'alone' }),
 			);
 			if (engine.majorVersion >= 4) {
 				// A statement outside a transaction that loses a conflict is
@@ -456,12 +496,12 @@ describe.skipIf(!engineConfigured)('blocks on a disposable engine', () => {
 			const key = `retried ${form}`;
 			const input = { wallet_id: held, key };
 			const options = { retry: Schedule.recurs(3) };
-			const outcome = await raced(
+			const outcome = await raced((db) =>
 				form === 'transaction'
-					? client
+					? db
 							.transaction([bind(recordBalance, input)], options)
 							.pipe(Effect.map(([result]) => result))
-					: client.run(recordBalance, input, options),
+					: db.run(recordBalance, input, options),
 			);
 			expect(outcome).toMatchObject({
 				_tag: 'Success',

@@ -3434,6 +3434,20 @@ DEFINE ACCESS acc ON DATABASE TYPE RECORD
 		assert!(prepared.warnings.is_empty(), "{:?}", prepared.warnings);
 	}
 
+	// The server can tell a current online index from one needing repair. IF NOT
+	// EXISTS would bypass that decision, even if the stored text looked identical.
+	#[test_case("FIELDS body SEARCH ANALYZER words BM25" ; "search")]
+	#[test_case("FIELDS body FULLTEXT ANALYZER words BM25" ; "fulltext")]
+	#[test_case("FIELDS body" ; "plain")]
+	#[test_case("FIELDS body UNIQUE" ; "unique")]
+	fn index_replay_leaves_the_reuse_decision_to_the_server(clause: &str) {
+		for modifier in ["", "IF NOT EXISTS ", "OVERWRITE "] {
+			let prepared = prepare(&format!("DEFINE INDEX {modifier}i ON t {clause};"));
+			assert_eq!(prepared.statements, 1);
+			assert_eq!(prepared.sql.trim(), format!("DEFINE INDEX OVERWRITE i ON t {clause};"));
+		}
+	}
+
 	#[test]
 	fn an_explicit_sequence_overwrite_is_kept_and_warned_about() {
 		let prepared = prepare("DEFINE TABLE t;\nDEFINE SEQUENCE Overwrite s START 500;");

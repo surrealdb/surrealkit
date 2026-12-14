@@ -692,6 +692,11 @@ describe.skipIf(!engineConfigured)('statements on a disposable engine', () => {
 			event: 'batch_apply',
 			events: ['batch_apply', 'item_check'],
 		});
+		expect(JSON.parse(JSON.stringify(unexpected))).toEqual({
+			_tag: 'StatementUnexpectedThrow',
+			statement: 'add undeclared',
+			message: '`add undeclared` threw a message it does not declare',
+		});
 	});
 
 	it('applies a transaction entirely or not at all', async () => {

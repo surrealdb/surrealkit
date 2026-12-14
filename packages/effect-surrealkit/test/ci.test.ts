@@ -84,7 +84,7 @@ describe('the CI workflow', () => {
 			/image: surrealdb\/surrealdb:\$\{\{ matrix\.surrealdb \}\}/u,
 		);
 		expect(servers).toBeDefined();
-		expect(servers?.length).toBeGreaterThan(0);
+		expect(servers).toEqual(expect.arrayContaining(['v3.3.5', 'v4.0.2']));
 		for (const server of servers ?? [])
 			expect(server).toMatch(/^v\d+\.\d+\.\d+$/u);
 	});

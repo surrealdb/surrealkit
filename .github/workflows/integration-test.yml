@@ -6,12 +6,13 @@ name: Integration Test
 # rollout id was parsed as a --target name and every rollout subcommand failed
 # before connecting, with nothing in CI to catch it.
 #
-# Branches are tested through their pull request; pushes run only on main, so a
+# Branches are tested through their pull request; pushes run on main and v1-effect, so a
 # commit on a PR branch does not run this twice.
 on:
     push:
         branches:
             - main
+            - v1-effect
         paths: &integration_paths
             - "Cargo.toml"
             - "examples/testing/**"
@@ -65,6 +66,18 @@ jobs:
                 command: start --user root --pass secret memory
                 ports:
                     - 8000:8000
+            # Only the schema reader is tested on 3.x. Use separate engines so
+            # each report sees the capabilities that produced it.
+            corpus_default:
+                image: surrealdb/surrealdb:v3.3.5
+                command: start --user root --pass secret memory
+                ports:
+                    - 8001:8000
+            corpus_experimental:
+                image: surrealdb/surrealdb:v3.3.5
+                command: start --user root --pass secret --allow-experimental=files,surrealism memory
+                ports:
+                    - 8002:8000
         steps:
             - name: Verify root signin works
               shell: bash
@@ -173,6 +186,21 @@ jobs:
                     --no-default-features \
                     --features cli,kv-mem \
                     --locked
+
+            - name: Compare 3.3.5 introspection and both capability reports
+              shell: bash
+              run: |
+                set -euo pipefail
+                for pair in 8001:0 8002:1; do
+                    port="${pair%:*}"
+                    export SURREALKIT_TEST_EXPERIMENTAL="${pair#*:}"
+                    export SURREALKIT_TEST_URL="ws://127.0.0.1:$port"
+                    curl -fsS "http://127.0.0.1:$port/version" | grep -Fx 'surrealdb-3.3.5'
+                    cargo test --manifest-path crates/surrealkit/Cargo.toml \
+                        --lib --no-default-features --features cli,kv-mem --locked \
+                        a_live_engine_agrees_with_its_snapshot_v2 | tee "$RUNNER_TEMP/corpus-$port.log"
+                    grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/corpus-$port.log"
+                done
 
             # A feature dropped from the step above compiles those checks out, and
             # the step still passes; a live test that finds no server returns

@@ -9,7 +9,15 @@
  * version and asserts both, so a run on either engine fails when the engine
  * stops behaving as recorded here.
  */
-import { DateTime, Decimal, Duration, RecordId, Table } from 'surrealdb';
+import {
+	DateTime,
+	Decimal,
+	Duration,
+	deliveryOf,
+	isSurrealError,
+	RecordId,
+	Table,
+} from 'surrealdb';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
@@ -993,6 +1001,7 @@ describe.skipIf(!engineConfigured)('engine conformance', () => {
 		}
 		const shapeOf = (error: unknown): Shape => {
 			if (!(error instanceof Error)) throw error;
+			expect(isSurrealError(error) && deliveryOf(error)).toBe('answered');
 			const { details } = error as Error & {
 				readonly details?: unknown;
 			};
@@ -1270,6 +1279,9 @@ describe.skipIf(!engineConfigured)('engine conformance', () => {
 				await query(sql);
 			} catch (error) {
 				if (!(error instanceof Error)) throw error;
+				expect(isSurrealError(error) && deliveryOf(error)).toBe(
+					'answered',
+				);
 				return { kind: serverKind(error), message: error.message };
 			}
 			throw new Error(`expected \`${sql}\` to fail`);

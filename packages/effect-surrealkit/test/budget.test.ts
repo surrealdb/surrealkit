@@ -8,9 +8,10 @@
  * to check fails here: raise a limit only for a reason you can name.
  */
 import { join } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 
 import ts from 'typescript';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import { blockBudgetFixture } from './block-budget-fixture.js';
 import { budgetFixture } from './budget-fixture.js';
@@ -58,6 +59,10 @@ const measure = (count: number, fixture = budgetFixture, name = 'budget') => {
 };
 
 describe('type-check budget', () => {
+	// The compiler runs synchronously. Let the worker process pending test
+	// updates before the next pair of compiler runs occupies the event loop.
+	afterEach(() => setImmediate());
+
 	it(`checks ${statements} statements within the budget`, () => {
 		const base = measure(0);
 		const full = measure(statements);

@@ -728,7 +728,16 @@ SurrealKit's own `surrealdb` 4.0.0 dependency with `kv-mem`, and the embedded ch
 the same files again. `SURREALKIT_BLESS=1` on that check
 (`a_live_engine_agrees_with_its_snapshot_v2`) rewrites the snapshot of the embedded
 engine's version from what it reports, keeping each bucket's random `presign_nonce`, so a
-new module moves only the tables it defines; the two apply reports are counted by hand.
+new module moves only the tables it defines. The apply reports are measured on separate fresh databases.
+
+For a remote capture use a disposable in-memory server, never a shared store. Point
+`SURREALKIT_TEST_URL` at that server and set the test user and password. Run
+`cargo test --locked --all-features -p surrealkit --lib a_live_engine_agrees_with_its_snapshot_v2`
+with `SURREALKIT_CAPTURE_REMOTE=3.3.5` for the matching binary. The default server
+records the default-capabilities report. Repeat with a fresh server started with
+`--allow-experimental=files,surrealism` and `SURREALKIT_TEST_EXPERIMENTAL=1`
+to record the full report and introspection. Review the diff and rerun with the
+capture variable removed. Remote capture refuses a mismatched engine version.
 
 Coverage of `INFO … STRUCTURE` against the corpus: every field property the contract uses
 (`kind`, `flexible`, `readonly`, `inline`, `default`, `default_always`, `value`,

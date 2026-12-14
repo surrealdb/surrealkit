@@ -1053,6 +1053,106 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn an_unrelated_field_edit_reuses_a_healthy_index() {
+		// #100. On 4.0 the initial scan count distinguishes a reused index from a
+		// fresh build over the rows added after it. INFO does not expose the index id.
+		async fn assert_ready(db: &Surreal<Any>, initial: u64) {
+			let info = crate::rollout::info_json(db, "INFO FOR INDEX by_email ON person;", None)
+				.await
+				.unwrap();
+			assert_eq!(info["building"]["status"], "ready", "{info}");
+			assert_eq!(info["building"]["initial"], initial, "{info}");
+		}
+		async fn definition(db: &Surreal<Any>) -> String {
+			let info = crate::rollout::info_json(db, "INFO FOR TABLE person;", None).await.unwrap();
+			info["indexes"]["by_email"].as_str().unwrap().to_string()
+		}
+
+		let db = mem().await;
+		let original = "DEFINE TABLE person SCHEMALESS;
+			DEFINE SEQUENCE order_no BATCH 1 START 1;
+			DEFINE FIELD ticket ON person TYPE int DEFAULT sequence::nextval('order_no');
+			DEFINE INDEX by_email ON person FIELDS email UNIQUE COMMENT 'managed';";
+		let project = Project::new(original);
+		project.sync(&db).await.unwrap();
+		assert_ready(&db, 0).await;
+		exec_surql(
+			&db,
+			"CREATE person:one SET email = 'a', handle = 'first';
+			DEFINE INDEX OVERWRITE by_email ON person FIELDS email UNIQUE COMMENT 'external';",
+		)
+		.await
+		.unwrap();
+
+		// An unchanged file issues no index DDL. A field edit replays the index
+		// and restores its comment without scanning person:one again.
+		project.sync(&db).await.unwrap();
+		assert!(definition(&db).await.contains("external"));
+		let edited = format!("{original} DEFINE FIELD note ON person TYPE option<string>;");
+		project.write(&edited);
+		project.sync(&db).await.unwrap();
+		assert!(definition(&db).await.contains("managed"));
+		assert_ready(&db, 0).await;
+		exec_surql(&db, "CREATE person:two SET email = 'b', handle = 'second';").await.unwrap();
+		// Replay an exactly matching live definition with both rows now present.
+		project.write(&format!("{edited} DEFINE FIELD added ON person TYPE option<int>;"));
+		project.sync(&db).await.unwrap();
+		assert_ready(&db, 0).await;
+		let mut result = db
+			.query("SELECT VALUE ticket FROM person WITH INDEX by_email WHERE email = 'b'")
+			.await
+			.unwrap()
+			.check()
+			.unwrap();
+		assert_eq!(result.take::<Vec<i64>>(0).unwrap(), vec![2]);
+
+		// A changed key must actually build over both rows and enforce the new constraint.
+		project.write(&edited.replace("FIELDS email", "FIELDS handle"));
+		project.sync(&db).await.unwrap();
+		assert!(definition(&db).await.contains("FIELDS handle UNIQUE"));
+		assert_ready(&db, 2).await;
+		exec_surql(&db, "CREATE person:three SET email = 'a', handle = 'third';").await.unwrap();
+		let duplicate = exec_surql(&db, "CREATE person:four SET email = 'd', handle = 'first';")
+			.await
+			.expect_err("the new unique key must reject an existing handle");
+		assert!(duplicate.to_string().contains("by_email"), "{duplicate:#}");
+	}
+
+	#[tokio::test]
+	async fn sync_repairs_a_missing_or_drifted_index_and_applies_real_edits() {
+		async fn indexes(db: &Surreal<Any>) -> serde_json::Value {
+			crate::rollout::info_json(db, "INFO FOR TABLE $table;", Some("person")).await.unwrap()["indexes"].clone()
+		}
+		let db = mem().await;
+		let original = "DEFINE TABLE person SCHEMALESS; DEFINE INDEX IF NOT EXISTS by_name ON person FIELDS name;";
+		let mut project = Project::new(original);
+		project.sync(&db).await.unwrap();
+		let initial = indexes(&db).await;
+		assert_eq!(initial.as_object().unwrap().len(), 1);
+		exec_surql(&db, "REMOVE INDEX by_name ON person;").await.unwrap();
+		project.write(&format!("{original} DEFINE FIELD n ON person TYPE int;"));
+		project.sync(&db).await.unwrap();
+		assert_eq!(indexes(&db).await, initial);
+		exec_surql(&db, "DEFINE INDEX OVERWRITE by_name ON person FIELDS other;").await.unwrap();
+		assert_ne!(indexes(&db).await, initial);
+		project.write(original);
+		project.sync(&db).await.unwrap();
+		assert_eq!(indexes(&db).await, initial);
+
+		project.write(&original.replace("FIELDS name", "FIELDS name UNIQUE"));
+		project.sync(&db).await.unwrap();
+		assert!(indexes(&db).await["by_name"].as_str().unwrap().contains("UNIQUE"));
+		let template = original.replace("FIELDS name", "FIELDS ${FIELD}");
+		project.opts.vars.vars.insert("FIELD".to_string(), "name".to_string());
+		project.write(&template);
+		project.sync(&db).await.unwrap();
+		project.opts.vars.vars.insert("FIELD".to_string(), "other".to_string());
+		project.write(&format!("{template} DEFINE FIELD added ON person TYPE string;"));
+		project.sync(&db).await.unwrap();
+		assert!(indexes(&db).await["by_name"].as_str().unwrap().contains("FIELDS other"));
+	}
+
+	#[tokio::test]
 	async fn a_resync_does_not_rewind_a_sequence() {
 		// #93. Before, the re-sync sent `DEFINE SEQUENCE OVERWRITE order_no ...`,
 		// which SurrealDB 3.3 answers by putting the counter back to START.

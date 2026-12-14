@@ -15,8 +15,6 @@
  * when they are skipped.
  */
 import { type ChildProcess, spawn } from 'node:child_process';
-import { request as httpRequest } from 'node:http';
-import { request as httpsRequest } from 'node:https';
 import { createServer } from 'node:net';
 
 import { Effect, Layer, Redacted } from 'effect';
@@ -24,7 +22,9 @@ import {
 	AccessName,
 	Auth,
 	BoundQuery,
+	type Capability,
 	Database,
+	isWebSocketUrl,
 	Namespace,
 	type StatementAnswer,
 	Surreal,
@@ -343,15 +343,6 @@ export interface Engine {
 	 * namespace and database, and returns the last statement's JSON result.
 	 */
 	readonly http: (sql: string) => Promise<unknown>;
-	/**
-	 * Runs SurrealQL in the same namespace and database while requests of
-	 * `db` are still running, and answers when the engine has run it: a
-	 * test's concurrent write. A server engine gets it over a TCP connection
-	 * of its own, through `node:http`; `db` over HTTP sends through `fetch`,
-	 * and Node 26's `fetch` (undici 8.9.0) can hold a request to an origin
-	 * until another request to it has been answered.
-	 */
-	readonly aside: (sql: string) => Promise<void>;
 	readonly stop: () => Promise<void>;
 }
 
@@ -381,58 +372,29 @@ const httpSql =
 		return last.result;
 	};
 
-/** `POST /sql` on a fresh connection (`agent: false`), shared with nothing. */
-const asideSql =
-	(rpc: string, namespace: string) =>
-	(sql: string): Promise<void> =>
-		new Promise((resolve, reject) => {
-			const url = withTransport(rpc, 'http');
-			url.pathname = '/sql';
-			const send = url.protocol === 'https:' ? httpsRequest : httpRequest;
-			const request = send(
-				url,
-				{
-					method: 'POST',
-					agent: false,
-					headers: {
-						Accept: 'application/json',
-						Authorization: `Basic ${btoa('root:root')}`,
-						'surreal-ns': namespace,
-						'surreal-db': namespace,
-					},
-				},
-				(response) => {
-					let body = '';
-					response.setEncoding('utf8');
-					response.on('data', (chunk: string) => {
-						body += chunk;
-					});
-					response.on('end', () => {
-						const statements = JSON.parse(body) as ReadonlyArray<{
-							readonly status: string;
-						}>;
-						if (
-							Array.isArray(statements) &&
-							statements.every(({ status }) => status === 'OK')
-						)
-							resolve();
-						else reject(new Error(`HTTP /sql failed: ${body}`));
-					});
-					response.on('error', reject);
-				},
-			);
-			request.on('error', reject);
-			request.end(sql);
-		});
+/** A concurrent writer for tests. The embedded client already runs independent queries. */
+export const startWriter = async (
+	engine: Engine,
+): Promise<SurrealClient<Capability.All> | undefined> => {
+	if (!engine.rpcUrl) return undefined;
+	const url = withTransport(engine.rpcUrl, 'ws').href;
+	if (!isWebSocketUrl(url)) throw new Error('Invalid writer address');
+	return SurrealClient.connect(url, {
+		namespace: Namespace(engine.namespace),
+		database: Database(engine.namespace),
+		auth: () => ({ username: 'root', password: Redacted.make('root') }),
+	});
+};
 
 type EngineOptions = Record<never, never>;
 
 const connect = async (
 	url: string,
 	namespace: string,
-	_options: EngineOptions,
+	signal?: AbortSignal,
 ): Promise<Db> => {
 	const sdk = (await SurrealClient.connect(url as `ws://${string}`, {
+		signal,
 		// The server's root user, asked again after a reconnect.
 		auth: Auth.provider(
 			Effect.succeed({
@@ -441,14 +403,23 @@ const connect = async (
 			}),
 		),
 	})) as SdkClient;
-	await sdk.query(
-		`DEFINE NAMESPACE ${namespace}; USE NS ${namespace}; DEFINE DATABASE ${namespace};`,
-	);
-	await sdk.use({
-		namespace: Namespace(namespace),
-		database: Database(namespace),
-	});
-	return wrap(sdk);
+	try {
+		await sdk.query(
+			`DEFINE NAMESPACE ${namespace}; USE NS ${namespace}; DEFINE DATABASE ${namespace};`,
+			{ signal },
+		);
+		await sdk.use(
+			{
+				namespace: Namespace(namespace),
+				database: Database(namespace),
+			},
+			{ signal },
+		);
+		return wrap(sdk);
+	} catch (error) {
+		await sdk.close();
+		throw error;
+	}
 };
 
 const engineVersion = async (db: Db) => {
@@ -478,10 +449,6 @@ const startEmbedded = async (
 			http: async () => {
 				throw new Error(httpSkipReason);
 			},
-			// In process, a query runs while another is still running.
-			aside: async (sql) => {
-				await db.query(sql);
-			},
 			stop: async () => {
 				await db.close();
 			},
@@ -490,6 +457,72 @@ const startEmbedded = async (
 		await db.close();
 		throw error;
 	}
+};
+
+/** The remote endpoint can already exist but still be coming up. */
+const connectRemote = async (url: string, namespace: string): Promise<Db> => {
+	let lastError: unknown;
+	for (let attempt = 0; attempt < 100; attempt++) {
+		try {
+			return await connect(url, namespace);
+		} catch (error) {
+			lastError = error;
+			await delay(100);
+		}
+	}
+	throw new Error(
+		`could not reach the disposable engine at ${url}: ${String(lastError)}`,
+	);
+};
+
+/** A cold datastore can take longer to initialize than the remote retry window. */
+const connectBinary = async (
+	child: ChildProcess,
+	url: string,
+	namespace: string,
+): Promise<Db> => {
+	const startup = new AbortController();
+	const { signal } = startup;
+	const health = new URL('/health', withTransport(url, 'http'));
+	const failed = (error: Error) => startup.abort(error);
+	const exited = (code: number | null, reason: NodeJS.Signals | null) =>
+		failed(
+			new Error(
+				`SurrealDB exited during startup at ${url} (${reason ?? code})`,
+			),
+		);
+	child.once('error', failed);
+	child.once('exit', exited);
+	const deadline = setTimeout(
+		() => failed(new Error(`SurrealDB startup exceeded 45s at ${url}`)),
+		45_000,
+	);
+	try {
+		for (;;) {
+			signal.throwIfAborted();
+			const response = await fetch(health, { signal }).catch(
+				() => undefined,
+			);
+			await response?.body?.cancel();
+			if (response?.ok) break;
+			await delay(100);
+		}
+		return await connect(url, namespace, signal);
+	} finally {
+		clearTimeout(deadline);
+		child.off('error', failed);
+		child.off('exit', exited);
+	}
+};
+
+const stopChild = async (child?: ChildProcess) => {
+	if (!child?.pid || child.exitCode !== null || child.signalCode !== null)
+		return;
+	const exited = new Promise<void>((resolve) =>
+		child.once('exit', () => resolve()),
+	);
+	child.kill();
+	await exited;
 };
 
 export const startEngine = async (
@@ -524,45 +557,38 @@ export const startEngine = async (
 		url = withTransport(url, transport).href;
 	}
 	let db: Db | undefined;
-	let lastError: unknown;
-	for (let attempt = 0; attempt < 100 && db === undefined; attempt++) {
+	try {
+		const connected = child
+			? await connectBinary(child, url, namespace)
+			: await connectRemote(url, namespace);
+		db = connected;
+		return {
+			db: connected,
+			mode: engineMode,
+			transport,
+			rpcUrl: url,
+			namespace,
+			...(await engineVersion(connected)),
+			http: httpSql(url, namespace),
+			stop: async () => {
+				try {
+					await connected
+						.query(`REMOVE NAMESPACE IF EXISTS ${namespace}`)
+						.then(undefined, () => undefined);
+					await connected.close();
+				} finally {
+					await stopChild(child);
+				}
+			},
+		};
+	} catch (error) {
 		try {
-			db = await connect(url, namespace, options);
-		} catch (error) {
-			lastError = error;
-			await delay(100);
+			await db?.close();
+		} finally {
+			await stopChild(child);
 		}
+		throw error;
 	}
-	if (db === undefined) {
-		child?.kill();
-		throw new Error(
-			`could not reach the disposable engine at ${url}: ${String(lastError)}`,
-		);
-	}
-	const connected = db;
-	return {
-		db: connected,
-		mode: engineMode,
-		transport,
-		rpcUrl: url,
-		namespace,
-		...(await engineVersion(connected)),
-		http: httpSql(url, namespace),
-		aside: asideSql(url, namespace),
-		stop: async () => {
-			await connected
-				.query(`REMOVE NAMESPACE IF EXISTS ${namespace}`)
-				.then(undefined, () => undefined);
-			await connected.close();
-			if (child !== undefined && child.exitCode === null) {
-				const exited = new Promise((resolve) =>
-					child?.once('exit', resolve),
-				);
-				child.kill();
-				await exited;
-			}
-		},
-	};
 };
 
 /** Fails a promise that does not settle, instead of hanging the suite. */
