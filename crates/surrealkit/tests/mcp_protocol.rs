@@ -105,9 +105,79 @@ async fn every_advertised_tool_is_listed_once() {
 
 	let names: BTreeSet<String> = tools.iter().map(|t| t.name.to_string()).collect();
 	assert_eq!(names.len(), tools.len(), "duplicate tool names");
+	assert_eq!(names.len(), 22);
+	assert!(names.contains("compile"), "have: {names:?}");
 	assert!(names.contains("sync"), "have: {names:?}");
 	assert!(names.contains("rollout_status"), "have: {names:?}");
 	client.cancel().await.expect("shutdown");
+}
+
+#[cfg(feature = "kv-mem")]
+#[tokio::test]
+async fn compile_returns_v2_without_targets_commands_or_outputs() {
+	use std::fs;
+
+	use serde_json::json;
+	use surrealkit::typegen::canonical::semantic_digest;
+
+	let dir = TempDir::new().unwrap();
+	let root = dir.path();
+	fs::write(
+		root.join("surrealkit.toml"),
+		r#"[variables]
+entity = "entry"
+[schema.core]
+[schema.extra]
+depends_on = ["core"]
+[target.unused]
+pass_env = "UNUSED_COMPILE_TEST_SETTING"
+[typegen]
+schema_version = 1
+json = "out/schema.json"
+typescript = "out/types.ts"
+format = "nonexistent-compile-formatter"
+[typegen.emit.unused]
+command = ["nonexistent-compile-emitter"]
+out = "out/generated"
+"#,
+	)
+	.unwrap();
+	for (name, sql) in
+		[("core", "DEFINE TABLE ${entity} SCHEMAFULL;"), ("extra", "DEFINE TABLE note SCHEMAFULL;")]
+	{
+		let schema = root.join("custom/modules").join(name).join("schema");
+		fs::create_dir_all(&schema).unwrap();
+		fs::write(schema.join("item.surql"), sql).unwrap();
+	}
+	let client = connect(&dir).await;
+	let call = |no_deps| {
+		let args = json!({"schema":["extra"], "folder":"custom", "no_deps":no_deps});
+		call_params("compile", args.as_object().unwrap().clone())
+	};
+	let write = json!({"folder":"custom", "write":true});
+	let rejected =
+		client.call_tool(call_params("compile", write.as_object().unwrap().clone())).await.unwrap();
+	assert_eq!(rejected.is_error, Some(true), "{:?}", rejected.content);
+	assert!(rejected.structured_content.is_none());
+	let message = serde_json::to_string(&rejected.content).unwrap();
+	assert!(message.contains("unknown field") && message.contains("write"), "{message}");
+	let first = client.call_tool(call(false)).await.unwrap();
+	assert_ne!(first.is_error, Some(true), "{:?}", first.content);
+	let doc = first.structured_content.unwrap();
+	assert_eq!(doc["version"], 2);
+	assert_eq!(doc["semanticDigest"], semantic_digest(&doc).unwrap());
+	assert_eq!(doc["provenance"]["source"]["kind"], "compile");
+	assert_eq!(doc["provenance"]["source"]["modules"], json!(["core", "extra"]));
+	assert_eq!(doc["provenance"]["capabilities"]["network"], false);
+	assert_eq!(doc["tables"][0]["name"], "entry");
+	let repeated = client.call_tool(call(false)).await.unwrap();
+	assert_eq!(repeated.structured_content.as_ref(), Some(&doc));
+	let single = client.call_tool(call(true)).await.unwrap().structured_content.unwrap();
+	assert_eq!(single["provenance"]["source"]["modules"], json!(["extra"]));
+	assert_eq!(single["tables"].as_array().unwrap().len(), 1);
+	assert!(!root.join("out").exists());
+	assert!(!root.join("custom/types").exists());
+	client.cancel().await.unwrap();
 }
 
 #[tokio::test]

@@ -171,8 +171,18 @@ pub fn assemble(snapshot: &Snapshot, origin: Origin) -> Result<SchemaDocument> {
 pub async fn introspect(db: &Surreal<Any>, mode: EngineMode) -> Result<SchemaDocument> {
 	let snapshot = capture(db).await?;
 	let (namespace, database) = session(db).await.unwrap_or_default();
+	from_capture(&snapshot, mode, namespace, database)
+}
+
+/// Use an existing capture when one run also needs the v1 interface model.
+pub(super) fn from_capture(
+	snapshot: &Snapshot,
+	mode: EngineMode,
+	namespace: String,
+	database: String,
+) -> Result<SchemaDocument> {
 	assemble(
-		&snapshot,
+		snapshot,
 		Origin {
 			source: Source::Introspect {
 				namespace,

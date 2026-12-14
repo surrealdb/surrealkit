@@ -9,7 +9,8 @@ on an existing project re-applies nothing and prunes nothing.
 
 Seven things do need attention, 1.0.0-beta.6 adds five more (8 to 12), and
 1.0.0-beta.7 two more (13 and 14), 1.0.0-beta.8 five more (15 to 19),
-1.0.0-rc.1 three more (20 to 22), 1.0.0-rc.7 two more (23 and 24), 1.0.0-rc.8 another (25), and 1.0.0-rc.9 another (26). 1.0.0-rc.1 needs SurrealDB 4.0 (20); stay on
+1.0.0-rc.1 three more (20 to 22), 1.0.0-rc.7 two more (23 and 24), 1.0.0-rc.8 another (25), 1.0.0-rc.9 another (26), and 1.0.0-rc.10 three more (27 to 29).
+1.0.0-rc.1 needs SurrealDB 4.0 (20). Stay on
 1.0.0-beta.8 while your servers run 3.x.
 Upgrading from 0.7.0 or any 1.0 beta carries existing state forward; CI checks
 that against every published release, written on SurrealDB 3.3 and carried on
@@ -665,6 +666,79 @@ channel so that the opener cancels. Its `StatementDecodeError` now has
 `committed: false` inside the transaction. A missing commit reply still
 requires independent readback. See [shared transactions](packages/effect-surrealkit/README.md#sharing-an-sdk-transaction).
 
+### 27. Verify the database selected by each command (1.0.0-rc.10)
+
+Through rc.9, `setup`, `seed`, `status` and `apply` used the ambient connection
+even when a target was named. Check the actual databases before replaying an
+earlier operation. A seed may already have run, `apply` can contain arbitrary
+writes and even `status` can initialize the metadata tables.
+
+These commands now use the same single-target selection as online `typegen`.
+Name a target with `--target`. Without it, a primary or sole configured target
+takes precedence over the ambient connection. Unset target fields still inherit
+the connection flags and environment. If selection produces multiple targets,
+the command stops before connecting. Run one command per intended database.
+
+`test` creates separate databases per suite. It now refuses explicit `--target`
+and `--all` instead of silently ignoring them. Use an isolated test host.
+
+### 28. Bulk writes and lazy producers (1.0.0-rc.10)
+
+Upgrade to SDK 3.0.0-alpha.11 before installing `effect-surrealkit` rc.10.
+Regenerate the modules, manifest and checked layer together. Keep the
+previous generated files and lockfile together for a return to rc.9.
+
+To limit the encoded HTTP query body, create the connection with
+`HttpQueryBudget.layer` and use `httpBulk` with `maxRequestBytes`.
+An oversized atomic request fails before dispatch. Reduce the input or
+raise the limit explicitly. The client never splits an atomic write
+to meet the limit. Headers and response bodies are outside this budget.
+
+On rc.9, a generator could change `atomic` on the caller's options
+during the first pull. A batch prepared as atomic could then commit its
+first chunk and fail on a later chunk. Check stored rows before retrying
+a failed batch that used mutable options. Keep options stable on older
+clients. The new client captures the transaction mode and hooks before
+the first pull. A transaction-scoped call always uses its existing handle.
+
+Keep arrays, sets and maps stable until execution ends. A size mismatch
+or an iterator that produces a different number of rows now stops the
+write. Each `beforeChunk` hook gets a separate array containing the same
+row objects. Values are read lazily. A change to the array in the hook
+cannot extend the batch.
+
+For independent commits, pass `atomic: false` and `onOutcome` on the
+root client. Use the final counts for acknowledged, rejected, uncertain
+and unsent rows. An interrupted unsized source has an unknown remaining
+count. A decoding failure can follow a successful write. For a missing
+reply, check the database before replay. A timeout before dispatch now
+reports `StatementRequestError` with `delivery: 'never-sent'`. An atomic
+request or commit that timed out after dispatch still reports
+`TransactionOutcomeUnknown`. See the
+[client guide](packages/effect-surrealkit/README.md#bulk-writes).
+
+### 29. MCP commands and offline schema inspection (1.0.0-rc.10)
+
+Editors that generated files through MCP may now receive a refusal.
+If the project uses a configured formatter or emitter, review the project
+and follow the [two approval steps](README.md#configured-commands) for
+writing `typegen` and applying `sync`. Existing pruning confirmation
+does not authorize a command. The CLI keeps its own generation behavior.
+
+For a document from local files use [MCP `compile`](README.md#inspect-a-schema-offline).
+Its result is always schema document v2, even when the project's live
+`typegen` output uses v1. There is no output path to set. Enable `kv-mem`
+when embedding the server to provide the offline engine. The engine uses
+system temporary storage even though no project outputs are written.
+With no named modules, `--all` now compiles the default schema and refuses
+a missing or empty source. Nested CLI invocations read template variables
+from the same discovered project configuration as the MCP compiler.
+
+Rust callers constructing `SyncInput` or `TypegenInput` must now set
+`confirm_commands`. Use `false` for the default. A server created with
+`SurrealKitMcp::new(config)` keeps commands disabled unless the embedding
+application opts in with `.with_configured_commands()`.
+
 ## Opting into multiple schema modules
 
 Adopting modules is additive. Your existing schema stays in the default module
@@ -725,8 +799,8 @@ surrealkit sync --all --keep-going # don't stop at the first failing target
 ```
 
 Targets are applied one at a time and there is no cross-database transaction, so
-a failing run can leave some targets applied and others not. Every operation is
-idempotent, so re-running after a fix is safe.
+a failing run can leave some targets applied and others not. Check which targets completed before retrying. Do not assume that a seed or
+a file passed to `apply` can be repeated.
 
 ## If you use the tester
 

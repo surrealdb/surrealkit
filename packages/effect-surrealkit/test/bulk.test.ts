@@ -13,12 +13,14 @@ import {
 	Database,
 	Namespace,
 	SurrealCallTerminatedError,
+	SurrealTimeoutError,
 } from 'surrealdb';
 import { SurrealClient as SdkClient } from 'surrealdb/promise';
 import { describe, expect, it } from 'vitest';
 
 import { makeWith } from '../src/client/client.js';
 import {
+	type BulkOutcome,
 	BulkWriteError,
 	make as makeClient,
 	StatementConflict,
@@ -609,6 +611,60 @@ describe('bulk writes', () => {
 				false,
 			]);
 		}
+	});
+
+	it.each([
+		false,
+		true,
+	])('preserves atomic timeout delivery when sent is %s', async (sent) => {
+		const timeout = new SurrealTimeoutError({ sent });
+		const { send, stream } = scriptedTransport({
+			numbers: collectRows,
+		}).transport;
+		let attempts = 0;
+		const client = makeWith({
+			send,
+			stream,
+			collect: async () => {
+				attempts++;
+				throw timeout;
+			},
+		});
+		const options = {
+			over: 'rows',
+			chunk: 2,
+			retry: Schedule.recurs(2),
+		} as const;
+		const atomic = await flip(client.bulk(list, input, options));
+		const outcomes: BulkOutcome[] = [];
+		const chunk = await flip(
+			client.bulk(multiSlot, input, {
+				...options,
+				atomic: false,
+				onOutcome: (outcome) =>
+					Effect.sync(() => {
+						outcomes.push(outcome);
+					}),
+			}),
+		);
+		const refused = {
+			_tag: 'StatementRequestError',
+			delivery: 'never-sent',
+			cause: timeout,
+		};
+		const unknown = { _tag: 'TransactionOutcomeUnknown', cause: timeout };
+		expect(atomic).toMatchObject(sent ? unknown : refused);
+		expect(chunk).toMatchObject(
+			sent ? unknown : { _tag: 'BulkWriteError', cause: refused },
+		);
+		expect(outcomes).toMatchObject([
+			{
+				rowsCommitted: 0,
+				rowsUncertain: sent ? 2 : 0,
+				rowsUnsent: sent ? 3 : 5,
+			},
+		]);
+		expect(attempts).toBe(2);
 	});
 
 	it('reports unknown interactive and atomic-batch commits without replay', async () => {

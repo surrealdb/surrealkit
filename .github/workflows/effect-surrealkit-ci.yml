@@ -84,7 +84,7 @@ jobs:
               run: npm run build
 
             - name: Compare generator output and cost with rc.8
-              if: matrix.node == '24' && (github.head_ref == 'feat/rc.9' || github.ref == 'refs/heads/v1-effect')
+              if: matrix.node == '24' && (startsWith(github.head_ref, 'feat/rc.') || github.ref == 'refs/heads/v1-effect')
               run: |
                   curl --fail --silent --show-error --retry 3 \
                       https://raw.githubusercontent.com/benpsnyder/surrealkit/3a7d30d5546b33216fe5479bf2c2b0dd16440797/dist/cli.js \
@@ -245,6 +245,57 @@ jobs:
             - name: Generated files compile
               working-directory: examples/effect-typegen
               run: npm run typecheck
+
+    hosts:
+        name: Browser and Worker transports (SurrealDB ${{ matrix.server }})
+        runs-on: ubuntu-latest
+        timeout-minutes: 12
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - server: "3.3.5"
+                      digest: "8f3bc163405085343fc6db9746a8e0cd55503c939802ad2b35a466675a9c09cf"
+                    - server: "4.0.2"
+                      digest: "e68d53a556a2ab6cfdba2a91caefc9914de9d4f851af969a234ecbd380c77f8c"
+        defaults:
+            run:
+                working-directory: packages/effect-surrealkit
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+
+            - name: Setup Node.js
+              uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f
+              with:
+                  node-version: 24
+
+            - name: Setup Bun
+              uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+              with:
+                  bun-version: 1.4.5
+
+            - name: Build the client and install the pinned Worker runtime
+              run: |
+                  bun ci --ignore-scripts
+                  npm run build
+                  cd test/runtime/workerd
+                  bun ci --ignore-scripts
+
+            - name: Verify the database archive and exercise HTTP and WebSocket
+              env:
+                  EXPECTED_SERVER: ${{ matrix.server }}
+                  EXPECTED_DIGEST: ${{ matrix.digest }}
+              run: |
+                  set -euo pipefail
+                  archive="$RUNNER_TEMP/surreal.tgz"
+                  curl --proto '=https' --tlsv1.2 --retry 3 -fsSL "https://github.com/surrealdb/surrealdb/releases/download/v$EXPECTED_SERVER/surreal-v$EXPECTED_SERVER.linux-amd64.tgz" -o "$archive"
+                  echo "$EXPECTED_DIGEST  $archive" | sha256sum --check -
+                  tar -xzf "$archive" -C "$RUNNER_TEMP" surreal
+                  export SURREAL_BIN="$RUNNER_TEMP/surreal"
+                  export WORKERD_BIN="$PWD/test/runtime/workerd/node_modules/@cloudflare/workerd-linux-64/bin/workerd"
+                  export CHROME_BIN=/usr/bin/google-chrome
+                  bun scripts/test-hosts.mjs
 
     engine:
         name: Disposable-engine round trips (SurrealDB ${{ matrix.surrealdb }})

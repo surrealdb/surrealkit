@@ -361,7 +361,22 @@ fn engine_mismatch(expected: Option<&str>, version: &str) -> Result<Option<Diagn
 pub async fn compile(modules: &[CompileModule], opts: &CompileOpts) -> Result<Compiled> {
 	let (features, experimental) = experimental_features(&opts.experimental)?;
 	let db = engine(&features).await?;
+	// Dropping the last handle only schedules shutdown. A stdio client may
+	// close immediately, so join cleanup on both success and error before replying.
+	let result = compile_on(&db, modules, opts, experimental).await;
+	let shutdown = db.shutdown().await.context("closing the offline compile engine");
+	drop(db);
+	let compiled = result?;
+	shutdown?;
+	Ok(compiled)
+}
 
+async fn compile_on(
+	db: &Surreal<Any>,
+	modules: &[CompileModule],
+	opts: &CompileOpts,
+	experimental: Vec<String>,
+) -> Result<Compiled> {
 	let files: Vec<&SchemaFile> = modules.iter().flat_map(|m| m.files.iter()).collect();
 	let mut diagnostics = duplicate_diagnostics(&files, opts.strict_duplicates, false)?;
 	let mut params = Vec::new();
@@ -387,14 +402,14 @@ pub async fn compile(modules: &[CompileModule], opts: &CompileOpts) -> Result<Co
 		}
 	}
 
-	let snapshot = capture(&db).await.context("reading the compiled schema")?;
-	let (v1, v1_diagnostics) = crate::typegen::generate_with_diagnostics(&db)
+	let snapshot = capture(db).await.context("reading the compiled schema")?;
+	let (v1, v1_diagnostics) = crate::typegen::generate_with_diagnostics(db)
 		.await
 		.context("reading the compiled schema")?;
 	diagnostics.extend(engine_mismatch(opts.expected_engine.as_deref(), &snapshot.version)?);
-	diagnostics.extend(outside_the_database(&db).await?);
+	diagnostics.extend(outside_the_database(db).await?);
 	// Last: it defines the params again, changing what the engine holds.
-	diagnostics.extend(nondeterministic_params(&db, &params, &snapshot.db_info).await?);
+	diagnostics.extend(nondeterministic_params(db, &params, &snapshot.db_info).await?);
 
 	let mut module_names: Vec<String> = modules.iter().map(|m| m.name.clone()).collect();
 	module_names.sort();
@@ -429,6 +444,29 @@ pub async fn compile(modules: &[CompileModule], opts: &CompileOpts) -> Result<Co
 	})
 }
 
+/// Read the selected modules and compile them without invoking an output writer.
+pub(crate) async fn compile_project(
+	project: &crate::project::ProjectConfig,
+	folder: &str,
+	modules: &[crate::module::Module],
+	opts: &CompileOpts,
+) -> Result<Compiled> {
+	// With --all, the selection matrix lists declared modules only.
+	// An ordinary project with no declarations still has its default schema.
+	// Resolve it here so this does not broaden any live command's targets.
+	let default = [crate::module::Module::default_module()];
+	let modules = if modules.is_empty() && project.schema.is_empty() {
+		&default[..]
+	} else {
+		modules
+	};
+	let collected = modules
+		.iter()
+		.map(|module| collect_module(project, folder, module))
+		.collect::<Result<Vec<_>>>()?;
+	compile(&collected, opts).await
+}
+
 /// The `compile` command: collect `modules` (in dependency order) from `folder`, compile
 /// them, and write or check the outputs `outputs` configures — schema document v2 as the
 /// JSON, and the TypeScript interfaces when configured. `outputs.strict` fails on any error
@@ -441,11 +479,7 @@ pub async fn run_compile(
 	opts: &CompileOpts,
 	outputs: &crate::typegen::TypegenOpts,
 ) -> Result<Compiled> {
-	let collected = modules
-		.iter()
-		.map(|module| collect_module(project, folder, module))
-		.collect::<Result<Vec<_>>>()?;
-	let compiled = compile(&collected, opts).await?;
+	let compiled = compile_project(project, folder, modules, opts).await?;
 	crate::typegen::report_diagnostics(
 		&compiled.document.diagnostics,
 		outputs.strict,

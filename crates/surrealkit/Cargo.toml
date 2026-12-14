@@ -47,7 +47,7 @@ rmcp = { version = '1.7.0', default-features = false, features = ['server', 'mac
 
 [features]
 # The published CLI binary bundles only the in-memory engine, keeping the
-# prebuilt artifact light. Remote connections (protocol-http/jwks) are always
+# prebuilt artifact light. Remote connections (protocol-http) are always
 # available. Build the CLI with --features kv-surrealkv (or `embedded`) for an
 # embedded build.
 #
@@ -56,18 +56,18 @@ rmcp = { version = '1.7.0', default-features = false, features = ['server', 'mac
 # `surrealdb/kv-surrealkv` in your own crate is enough for SurrealKit's
 # `Surreal<Any>` to open `surrealkv://`.
 default = ['kv-mem', 'cli']
-# The `surrealkit` binary. On by default so `cargo install surrealkit` works, but
-# `default-features = false` drops clap, inquire, rustls (and its aws-lc-rs
-# backend) and tempfile from a library consumer's dependency tree -- none of them
-# are used by the library itself.
-cli = ['templates', 'dep:clap', 'dep:inquire', 'dep:rustls']
+# The CLI owns interactive prompts and enables engine JWKS support.
+# The HTTP client can still bring TLS dependencies into library builds.
+cli = ['templates', 'jwks', 'dep:clap', 'dep:inquire', 'dep:rustls']
+# The CLI retains JWKS support. Library consumers may opt in separately.
+jwks = ['surrealdb/jwks']
 # `surrealkit init`'s template engine. Shared by the CLI and the MCP server, so it
 # lives in the library rather than the binary. Interactive feature selection needs
 # `inquire` and is compiled only under `cli`; every other consumer is
 # non-interactive, which is what a server needs.
 templates = ['dep:tempfile']
 # The `surrealkit mcp` MCP server, over stdio. Deliberately does NOT imply `cli`:
-# a library consumer can embed the server without pulling in clap/inquire/rustls.
+# an application can embed the server without the CLI or interactive prompts.
 # (A stateless streamable-HTTP transport is deferred until its auth story is
 # designed -- in stateless mode MCP requires no handshake, so an unauthenticated
 # port would expose arbitrary SurrealQL execution.)
@@ -84,6 +84,8 @@ required-features = ['cli']
 
 [dev-dependencies]
 tempfile = '3'
+# Rollout tests parse RFC 3339 timestamps even in builds without the local engine.
+time = { version = '0.3', features = ['parsing'] }
 # Paused time, so the conflict-retry tests do not sleep through real backoffs.
 tokio = { version = '1.47', features = ['test-util'] }
 test-case = '3'

@@ -109,6 +109,7 @@ const refusals: ReadonlySet<unknown> = new Set([
 /** The engine rejected the request, or the SDK refused it before dispatch. */
 export const isDefiniteRejection = (cause: unknown): boolean =>
 	serverKind(cause) !== undefined ||
+	(isSurrealError(cause) && deliveryOf(cause) === 'never-sent') ||
 	refusals.has(tagOf(cause)) ||
 	cause instanceof UnsupportedCapability;
 

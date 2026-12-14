@@ -146,7 +146,7 @@ export const makeStream =
 				const frames = Stream.fromAsyncIterable(
 					{
 						async *[Symbol.asyncIterator]() {
-							yield* transport.stream(request, signal);
+							yield* transport.stream(request, signal, true);
 						},
 					},
 					classifyError,
@@ -214,9 +214,22 @@ export const makeStream =
 						}),
 					),
 				);
+				// Keep the SDK's own chunk, but expose and validate only the row
+				// requested. A bad row cannot retract an earlier successful pull.
+				let batch: ReadonlyArray<unknown> | undefined;
+				let position = 0;
 				const nextRow = Effect.gen(function* () {
 					while (true) {
-						const [frame] = yield* checkedFrame;
+						const frame =
+							batch === undefined
+								? (yield* checkedFrame)[0]
+								: {
+										kind: 'row' as const,
+										slot: index,
+										value: batch[position++],
+									};
+						if (batch !== undefined && position === batch.length)
+							batch = undefined;
 						const { slot } = frame;
 						if (
 							(frame.kind === 'done' || frame.kind === 'error') &&
@@ -258,6 +271,13 @@ export const makeStream =
 							if (slot === index || frame.value !== undefined)
 								yield* validate(slot, frame.value);
 							none.add(slot);
+						} else if (frame.kind === 'rows') {
+							if (slot !== index)
+								yield* validate(slot, frame.values);
+							else if (frame.values.length !== 0) {
+								batch = frame.values;
+								position = 0;
+							}
 						} else if (frame.kind === 'row') {
 							if (slot !== index) {
 								yield* validate(slot, [frame.value]);

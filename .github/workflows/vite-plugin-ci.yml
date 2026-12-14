@@ -13,7 +13,11 @@ on:
             # The `surql` option loads effect-surrealkit's mapper.
             - "packages/effect-surrealkit/src/**"
             - "packages/effect-surrealkit/package.json"
+            - "packages/effect-surrealkit/bun.lock"
+            - "packages/effect-surrealkit/test/fixtures/**"
+            - "crates/surrealkit/tests/fixtures/typegen_corpus/**"
             - ".github/workflows/vite-plugin-ci.yml"
+            - ".github/workflows/publish-vite-plugin.yml"
     pull_request:
         paths: *vite_paths
     workflow_dispatch:
@@ -43,21 +47,20 @@ jobs:
               with:
                   node-version: ${{ matrix.node }}
 
-            # The `surql` option's tests link the sibling package's build into
-            # node_modules (it is no dependency of the plugin), so it is built
-            # first, and SURQL_TESTS=required below makes them fail without it.
+            - name: Setup Bun
+              uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+              with:
+                  bun-version: 1.4.5
+
+            # Link the actual sibling build into the mapper tests on both paths.
             - name: Build effect-surrealkit
               working-directory: packages/effect-surrealkit
               run: |
-                  npm install
+                  bun ci --ignore-scripts
                   npm run build
 
-            # NOTE: the package commits a bun.lock but no package-lock.json, so
-            # `npm ci` is impossible and installs here are unpinned. Matches what
-            # publish-vite-plugin.yml already does; converging on one package
-            # manager is tracked separately.
             - name: Install dependencies
-              run: npm install
+              run: bun ci --ignore-scripts
 
             - name: Lint
               run: npm run lint
@@ -72,5 +75,7 @@ jobs:
                   SURQL_TESTS: required
               run: npm test
 
-            - name: Build
-              run: npm run build
+            - name: Build and check package contents
+              run: |
+                  npm run build
+                  npm pack --ignore-scripts --dry-run

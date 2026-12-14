@@ -325,13 +325,15 @@ export class BulkWriteError<
 	readonly chunk: number;
 	readonly chunksCommitted: number;
 	readonly rowsCommitted: number;
+	/** Final counts, including the current chunk if acknowledged but undecodable. */
+	readonly outcome?: import('./bulk.js').BulkOutcome;
 	readonly cause: StatementError<Throws, Unique>;
 }> {}
 
 /** The live query ended without the caller closing it. */
 export class LiveQueryClosed extends Data.TaggedError('LiveQueryClosed')<{
 	readonly statement: string;
-	readonly reason: 'killed' | 'disconnected';
+	readonly reason: 'killed' | 'disconnected' | 'gap' | 'overflow';
 	readonly message: string;
 }> {}
 
@@ -343,6 +345,7 @@ export class WatchQueryClosed extends Data.TaggedError('WatchQueryClosed')<{
 		| 'session-closed'
 		| 'identity-changed'
 		| 'authentication'
+		| 'source-gap'
 		| 'source-overflow';
 	readonly message: string;
 }> {}

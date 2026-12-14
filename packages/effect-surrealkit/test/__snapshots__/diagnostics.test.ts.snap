@@ -241,6 +241,12 @@ exports[`type diagnostics > bulk-row-kind 1`] = `
 ]
 `;
 
+exports[`type diagnostics > bulk-scoped-limit 1`] = `
+[
+  "TS2353: Object literal may only specify known properties, and 'maxRequestBytes' does not exist in type 'Omit<BulkOptions<"rows", number, never, never>, "retry" | "atomic" | "onOutcome">'.",
+]
+`;
+
 exports[`type diagnostics > bulk-stream-kind 1`] = `
 [
   "TS2345: Argument of type '{ rows: Stream.Stream<"wrong", never, never>; label: string; }' is not assignable to parameter of type 'BulkInput<{ readonly rows: $Array<declareConstructor<number, number, readonly [], number>>; readonly label: String; }, "rows", never, never>'.
@@ -714,6 +720,36 @@ exports[`type diagnostics > group/ungrouped-field 1`] = `
 ]
 `;
 
+exports[`type diagnostics > http-bulk/engine 1`] = `
+[
+  "TS2379: Argument of type 'Effect<BulkSummary<readonly number[]>, StatementUnsupported | TransactionOutcomeUnknown | StatementError<never, never> | BulkWriteError<...>, Surreal | ... 1 more ... | HttpQueryBudget>' is not assignable to parameter of type 'Effect<BulkSummary<readonly number[]>, StatementUnsupported | TransactionOutcomeUnknown | StatementError<never, never> | BulkWriteError<...>, Surreal | EngineCapabilities>' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the types of the target's properties.
+  Type 'Surreal | Endpoints | HttpQueryBudget' is not assignable to type 'Surreal | EngineCapabilities'.
+    Type 'Endpoints' is not assignable to type 'Surreal | EngineCapabilities'.
+      Type 'Shape<"surrealdb/Capability/Endpoints", EndpointsShape>' is not assignable to type 'Transfer'.
+        Type '"surrealdb/Capability/Endpoints"' is not assignable to type '"surrealdb/Capability/Transfer"'.",
+]
+`;
+
+exports[`type diagnostics > http-bulk/not-granted 1`] = `
+[
+  "TS2379: Argument of type 'Effect<BulkSummary<readonly number[]>, StatementUnsupported | TransactionOutcomeUnknown | StatementError<never, never> | BulkWriteError<...>, Surreal | ... 1 more ... | HttpQueryBudget>' is not assignable to parameter of type 'Effect<BulkSummary<readonly number[]>, StatementUnsupported | TransactionOutcomeUnknown | StatementError<never, never> | BulkWriteError<...>, Surreal | ... 1 more ... | Transfer>' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the types of the target's properties.
+  Type 'Surreal | Endpoints | HttpQueryBudget' is not assignable to type 'Surreal | Endpoints | Transfer'.
+    Type 'HttpQueryBudget' is not assignable to type 'Surreal | Endpoints | Transfer'.
+      Type 'Shape<"surrealdb/HttpQueryBudget", HttpQueryBudgetShape>' is not assignable to type 'Transfer'.
+        Type '"surrealdb/HttpQueryBudget"' is not assignable to type '"surrealdb/Capability/Transfer"'.",
+]
+`;
+
+exports[`type diagnostics > http-bulk/websocket 1`] = `
+[
+  "TS2379: Argument of type 'Effect<BulkSummary<readonly number[]>, StatementUnsupported | TransactionOutcomeUnknown | StatementError<never, never> | BulkWriteError<...>, Surreal | ... 1 more ... | HttpQueryBudget>' is not assignable to parameter of type 'Effect<BulkSummary<readonly number[]>, StatementUnsupported | TransactionOutcomeUnknown | StatementError<never, never> | BulkWriteError<...>, Surreal | All>' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the types of the target's properties.
+  Type 'Surreal | Endpoints | HttpQueryBudget' is not assignable to type 'Surreal | All'.
+    Type 'HttpQueryBudget' is not assignable to type 'Surreal | All'.
+      Type 'Shape<"surrealdb/HttpQueryBudget", HttpQueryBudgetShape>' is not assignable to type 'Transfer'.
+        Type '"surrealdb/HttpQueryBudget"' is not assignable to type '"surrealdb/Capability/Transfer"'.",
+]
+`;
+
 exports[`type diagnostics > insert/extra-field 1`] = `
 [
   "TS2345: Argument of type 'Expr<Struct<{ readonly bogus: declareConstructor<string, string, readonly [], string>; readonly address: StructWithRest<Struct<{ readonly city: declareConstructor<string, string, readonly [], string>; }>, readonly [...]>; ... 15 more ...; readonly updated_at: decodeTo<...>; }>, { ...; }>' is not assignable to parameter of type '"\`bogus\` is not a field \`person\` accepts in INSERT"'.",
@@ -740,13 +776,19 @@ exports[`type diagnostics > insert-relation/wrong-endpoint 1`] = `
 
 exports[`type diagnostics > interactive-no-bulk-atomic 1`] = `
 [
-  "TS2353: Object literal may only specify known properties, and 'atomic' does not exist in type 'Omit<BulkOptions<"values", number, never, never>, "retry" | "atomic">'.",
+  "TS2353: Object literal may only specify known properties, and 'atomic' does not exist in type 'Omit<BulkOptions<"values", number, never, never>, "retry" | "atomic" | "onOutcome">'.",
+]
+`;
+
+exports[`type diagnostics > interactive-no-bulk-outcome 1`] = `
+[
+  "TS2353: Object literal may only specify known properties, and 'onOutcome' does not exist in type 'Omit<BulkOptions<"values", number, never, never>, "retry" | "atomic" | "onOutcome">'.",
 ]
 `;
 
 exports[`type diagnostics > interactive-no-bulk-retry 1`] = `
 [
-  "TS2353: Object literal may only specify known properties, and 'retry' does not exist in type 'Omit<BulkOptions<"values", number, never, never>, "retry" | "atomic">'.",
+  "TS2353: Object literal may only specify known properties, and 'retry' does not exist in type 'Omit<BulkOptions<"values", number, never, never>, "retry" | "atomic" | "onOutcome">'.",
 ]
 `;
 

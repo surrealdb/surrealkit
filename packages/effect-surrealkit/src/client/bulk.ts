@@ -2,12 +2,21 @@ import {
 	Cause,
 	Duration,
 	Effect,
+	Exit,
 	Pull,
 	type Schedule,
 	type Scope,
 	Stream,
 } from 'effect';
 
+import {
+	BoundQuery,
+	type Capability,
+	deliveryOf,
+	HttpQueryBudget,
+	isSurrealError,
+	type Surreal,
+} from 'surrealdb';
 import type { ElementOf } from '../statement/expr.js';
 import type {
 	AnyStatement,
@@ -79,11 +88,66 @@ export interface BulkProgress {
 	readonly total: number | undefined;
 }
 
+/** A disjoint accounting of non-atomic input rows. Unknown totals stay unknown. */
+export interface BulkOutcome {
+	readonly rowsCommitted: number;
+	readonly chunksCommitted: number;
+	readonly rowsFailed: number;
+	readonly rowsUncertain: number;
+	readonly rowsUnsent: number | undefined;
+	readonly interrupted: boolean;
+}
+
+const unsent = (cause: unknown) =>
+	cause instanceof StatementScopeError ||
+	(isSurrealError(cause) && deliveryOf(cause) === 'never-sent');
+
+class Accounting {
+	committed = 0;
+	chunks = 0;
+	failed = 0;
+	uncertain = 0;
+
+	start(rows: number) {
+		this.failed = 0;
+		this.uncertain = rows;
+	}
+	acknowledge() {
+		this.committed += this.uncertain;
+		this.chunks++;
+		this.uncertain = 0;
+	}
+	reject(cause: unknown) {
+		if (unsent(cause)) this.uncertain = 0;
+		else if (definiteRejection(cause)) {
+			this.failed = this.uncertain;
+			this.uncertain = 0;
+		}
+	}
+	view(total: number | undefined, interrupted = false): BulkOutcome {
+		return {
+			rowsCommitted: this.committed,
+			chunksCommitted: this.chunks,
+			rowsFailed: this.failed,
+			rowsUncertain: this.uncertain,
+			rowsUnsent:
+				total === undefined
+					? undefined
+					: total - this.committed - this.failed - this.uncertain,
+			interrupted,
+		};
+	}
+}
+
 export interface BulkOptions<K extends string, Row, E = never, R = never> {
 	/** The list binding that holds the rows. */
 	readonly over: K;
 	/** Rows per request. A positive integer; defaults to 500. */
 	readonly chunk?: number;
+	/** Non-atomic root only. After preflight, runs once on success, failure or interruption. */
+	readonly onOutcome?: (
+		outcome: BulkOutcome,
+	) => Effect.Effect<void, never, R>;
 	/** Commit all chunks together (default) or each chunk separately. */
 	readonly atomic?: boolean;
 	/** Called with the original rows before sending each chunk. Its failure stops the write. */
@@ -100,6 +164,33 @@ export interface BulkOptions<K extends string, Row, E = never, R = never> {
 	readonly unsafeSkipValueCheck?: boolean;
 }
 
+/** Capture the declared fields once, including prototype accessors.
+ * Methods still belong to the supplied options instance. */
+const captureOptions = <K extends string, Row, E, R>(
+	settings: BulkOptions<K, Row, E, R>,
+): BulkOptions<K, Row, E, R> => {
+	const {
+		over,
+		chunk,
+		atomic,
+		retry,
+		unsafeSkipValueCheck,
+		beforeChunk,
+		onProgress,
+		onOutcome,
+	} = settings;
+	return {
+		over,
+		...(chunk !== undefined && { chunk }),
+		...(atomic !== undefined && { atomic }),
+		...(retry !== undefined && { retry }),
+		...(unsafeSkipValueCheck !== undefined && { unsafeSkipValueCheck }),
+		...(beforeChunk && { beforeChunk: beforeChunk.bind(settings) }),
+		...(onProgress && { onProgress: onProgress.bind(settings) }),
+		...(onOutcome && { onOutcome: onOutcome.bind(settings) }),
+	};
+};
+
 export interface BulkSummary<A> {
 	readonly rows: number;
 	readonly chunks: number;
@@ -107,8 +198,15 @@ export interface BulkSummary<A> {
 	readonly results: ReadonlyArray<A>;
 }
 
+export interface HttpBulkLimits {
+	/** Inclusive ceiling on the complete encoded HTTP query RPC body. */
+	readonly maxRequestBytes: number;
+	/** Required for unsized atomic input. */
+	readonly maxAtomicRows?: number;
+}
 type RootSender = {
-	readonly transport: Pick<Transport, 'begin' | 'collect' | 'send'>;
+	readonly transport: Pick<Transport, 'begin' | 'collect'>;
+	readonly limits?: HttpBulkLimits;
 };
 type ScopedSender = {
 	readonly transaction: Pick<TransactionHandle, 'send'>;
@@ -128,6 +226,8 @@ type Next<Row, E> = Effect.Effect<Rows<Row> | undefined, E>;
 interface Job<Row, E, R> {
 	readonly statement: AnyStatement;
 	readonly input: Readonly<Record<string, unknown>>;
+	readonly accounting: Accounting | undefined;
+	readonly cap: number | undefined;
 	readonly options: BulkOptions<string, Row, E, R>;
 	readonly total: number | undefined;
 }
@@ -148,12 +248,36 @@ const streamChunks = <Row, E, R>(
 		),
 	);
 
-const iterableChunks = <Row>(
+type SizeError = StatementScopeError | BulkWriteError<string, string>;
+
+const iterableChunks = <Row, E, R>(
 	source: Iterable<Row>,
 	size: number,
-): Effect.Effect<Next<Row, never>, never, Scope.Scope> =>
+	{ total, cap, statement, accounting }: Job<Row, E, R>,
+): Effect.Effect<Next<Row, SizeError>, never, Scope.Scope> =>
 	Effect.gen(function* () {
 		let done = false;
+		// A reported size is checked as we go. Read at most the first
+		// excess element even if a sized collection has an infinite iterator.
+		let left = total ?? cap ?? Number.POSITIVE_INFINITY;
+		const mismatch = () => {
+			const cause = limitError(
+				statement.name,
+				'bulk input does not match its initial size',
+			);
+			return Effect.fail(
+				accounting === undefined
+					? cause
+					: new BulkWriteError({
+							statement: statement.name,
+							chunk: accounting.chunks,
+							chunksCommitted: accounting.chunks,
+							rowsCommitted: accounting.committed,
+							outcome: accounting.view(total),
+							cause,
+						}),
+			);
+		};
 		const iterator = yield* Effect.acquireRelease(
 			Effect.sync(() => source[Symbol.iterator]()),
 			(cursor) =>
@@ -161,15 +285,20 @@ const iterableChunks = <Row>(
 					if (!done) cursor.return?.();
 				}),
 		);
-		return Effect.sync(() => {
-			if (done) return undefined;
+		return Effect.suspend((): Next<Row, SizeError> => {
+			if (total !== undefined && totalOf(source) !== total)
+				return mismatch();
+			if (done) return Effect.succeed(undefined);
 			const head = iterator.next();
 			if (head.done) {
 				done = true;
-				return undefined;
+				return total !== undefined && left !== 0
+					? mismatch()
+					: Effect.succeed(undefined);
 			}
 			const chunk: [Row, ...Array<Row>] = [head.value];
-			while (chunk.length < size) {
+			const target = Math.min(size, left + 1);
+			while (chunk.length < target) {
 				const row = iterator.next();
 				if (row.done) {
 					done = true;
@@ -177,7 +306,13 @@ const iterableChunks = <Row>(
 				}
 				chunk.push(row.value);
 			}
-			return chunk;
+			left -= chunk.length;
+			if (
+				total !== undefined &&
+				(left < 0 || (done && left !== 0) || totalOf(source) !== total)
+			)
+				return mismatch();
+			return Effect.succeed(chunk);
 		});
 	});
 
@@ -277,17 +412,22 @@ const submit = <Row, E, R>(
 							options,
 						);
 					}
-					return { ...request, sdkRetry: false } as const;
+					return {
+						...request,
+						sdkRetry: false,
+					} as const;
 				}),
 			);
+			let observed: StatementConflict | undefined;
+			let dispatched = false;
 			const sendFailure = (cause: unknown) => {
+				dispatched = !unsent(cause);
+				job.accounting?.reject(cause);
 				const error = failureOf(statement, atomic, cause);
-				if (
-					scoped &&
-					error instanceof StatementConflict &&
-					error !== cause
-				)
-					sender.conflicts?.add(error);
+				if (error instanceof StatementConflict && error !== cause) {
+					if (scoped) sender.conflicts?.add(error);
+					else observed = error;
+				}
 				return error;
 			};
 			let raw: unknown;
@@ -310,13 +450,26 @@ const submit = <Row, E, R>(
 				raw = yield* sending(
 					recorder.wait(
 						Effect.tryPromise({
-							try: (signal) =>
-								sender.transport.collect(request, signal),
+							try: (signal) => {
+								dispatched = true;
+								observed = undefined;
+								job.accounting?.start(chunks[0]?.length ?? 0);
+								return sender.transport.collect(
+									request,
+									signal,
+								);
+							},
 							catch: sendFailure,
 						}),
+						sender.limits === undefined
+							? undefined
+							: () => dispatched,
 					),
 					options,
+					(error) => error === observed,
 				);
+				// A successful RPC acknowledges the chunk even if the row decoder fails.
+				job.accounting?.acknowledge();
 			}
 			return yield* recorder.decode(
 				Effect.gen(function* () {
@@ -380,7 +533,8 @@ const sequential = <Row, E, R>(
 			chunk = yield* next
 		) {
 			const index = results.length;
-			yield* options.beforeChunk?.({ index, rows: chunk }) ?? Effect.void;
+			yield* options.beforeChunk?.({ index, rows: chunk.slice() }) ??
+				Effect.void;
 			const [result] = yield* submit(sender, job, [chunk], atomic).pipe(
 				Effect.mapError((cause) =>
 					'transaction' in sender ||
@@ -391,6 +545,9 @@ const sequential = <Row, E, R>(
 								chunk: index,
 								chunksCommitted: index,
 								rowsCommitted: rows,
+								...(job.accounting && {
+									outcome: job.accounting.view(total),
+								}),
 								cause,
 							}),
 				),
@@ -415,14 +572,23 @@ const batched = <Row, E, R>(
 	Effect.gen(function* () {
 		const { options, total } = job;
 		const chunks: Array<Rows<Row>> = [];
+		let collected = 0;
 		for (
 			let chunk: Rows<Row> | undefined = first;
 			chunk !== undefined;
 			chunk = yield* next
 		) {
+			collected += chunk.length;
+			if (job.cap !== undefined && collected > job.cap)
+				return yield* Effect.fail(
+					limitError(
+						job.statement.name,
+						'atomic input exceeds maxAtomicRows',
+					),
+				);
 			yield* options.beforeChunk?.({
 				index: chunks.length,
-				rows: chunk,
+				rows: chunk.slice(),
 			}) ?? Effect.void;
 			chunks.push(chunk);
 		}
@@ -465,6 +631,10 @@ const fromOneShot = <Row, E>(
 	};
 };
 
+const limitError = (statement: string, message: string) =>
+	new StatementScopeError({ statement, message });
+const validLimit = (value: number | undefined) =>
+	value === undefined || (Number.isSafeInteger(value) && value > 0);
 export function makeBulk(sender: ScopedSender): TransactionClient['bulk'];
 export function makeBulk(sender: RootSender): Client['bulk'];
 export function makeBulk(sender: BulkSender): Client['bulk'];
@@ -480,9 +650,12 @@ export function makeBulk(sender: BulkSender): Client['bulk'] {
 	>(
 		statement: Statement<P, R, T, U>,
 		input: BulkInput<P, K, E, C>,
-		options: BulkOptions<K, ElementOf<P[K]['Type']>, E, C>,
+		settings: BulkOptions<K, ElementOf<P[K]['Type']>, E, C>,
 	) => {
 		type Row = ElementOf<P[K]['Type']>;
+		// A lazy source can run user code on the first pull. Capture the
+		// transaction policy, binding and hooks before handing it control.
+		const options = captureOptions(settings);
 		const size = options.chunk ?? 500;
 		if (!Number.isInteger(size) || size <= 0) {
 			return Effect.die(
@@ -498,94 +671,168 @@ export function makeBulk(sender: BulkSender): Client['bulk'] {
 				}),
 			);
 		}
-		return Effect.scoped(
-			Effect.gen(function* () {
-				const source = input[options.over];
-				const next: Next<Row, E> = Stream.isStream(source)
-					? yield* streamChunks(
-							source as Stream.Stream<Row, E, C>,
-							size,
-						)
-					: yield* iterableChunks(source, size);
-				const first = yield* next;
-				if (first === undefined)
-					return { chunks: 0, rows: 0, results: [] };
-				const total = totalOf(source);
-				const job = { statement, input, options, total };
-				if ('transaction' in sender || options.atomic === false) {
-					return yield* sequential(sender, job, first, next);
-				}
-				if (sender.transport.begin === undefined) {
-					return yield* batched(sender, job, first, next);
-				}
-				const replay = fromOneShot(
-					first,
-					next,
-					options.retry !== undefined,
+		return Effect.suspend(() => {
+			const source = input[options.over];
+			const rootAtomic =
+				!('transaction' in sender) && options.atomic !== false;
+			const partial =
+				!('transaction' in sender) && options.atomic === false;
+			const total = totalOf(source);
+			const limits = 'transaction' in sender ? undefined : sender.limits;
+			const limit = limits?.maxAtomicRows;
+			const bytes = limits?.maxRequestBytes;
+			const invalid = (message: string) =>
+				Effect.fail(limitError(statement.name, message));
+			if (
+				total !== undefined &&
+				(!Number.isSafeInteger(total) || total < 0)
+			)
+				return invalid(
+					'bulk input size must be a nonnegative safe integer',
 				);
-				let bodyStarted = false;
-				const before = options.beforeChunk;
-				const progress = options.onProgress;
-				const scoped = makeWithTransaction(sender.transport)(
-					(tx) => {
-						bodyStarted = true;
-						return tx.bulk<P, R, T, K, SourceFailure<E>, C, U>(
-							statement,
-							inputWith(
-								input,
-								options.over,
-								replay(),
-							) as BulkInput<P, K, SourceFailure<E>, C>,
-							{
-								over: options.over,
-								chunk: size,
-								...(options.unsafeSkipValueCheck !==
-									undefined && {
-									unsafeSkipValueCheck:
-										options.unsafeSkipValueCheck,
-								}),
-								...(before !== undefined && {
-									beforeChunk: (chunk) =>
-										before(chunk).pipe(
-											Effect.mapError(
-												(error) =>
-													new SourceFailure(error),
-											),
-										),
-								}),
-								...(progress !== undefined && {
-									onProgress: (value) =>
-										progress({ ...value, total }),
-								}),
-							},
-						);
-					},
-					options.retry === undefined
-						? undefined
-						: { retry: options.retry },
+			if (!validLimit(bytes) || !validLimit(limit))
+				return invalid('bulk limits must be positive safe integers');
+			if (options.onOutcome && !partial)
+				return invalid('onOutcome requires a non-atomic root write');
+			if (limit !== undefined && (!rootAtomic || bytes === undefined))
+				return invalid(
+					'maxAtomicRows requires byte-bounded root atomic HTTP',
 				);
-				return yield* scoped.pipe(
-					Effect.catch(
-						(
-							error,
-						): Effect.Effect<
-							BulkSummary<unknown>,
-							BulkFailure<E>,
-							C
-						> => {
-							if (error instanceof SourceFailure)
-								return Effect.fail(error.error);
-							if (
-								!bodyStarted &&
-								error instanceof StatementUnsupported
+			if (limits && bytes === undefined)
+				return invalid('maxRequestBytes is required');
+			if ('maxRequestBytes' in settings || 'maxAtomicRows' in settings)
+				return invalid('Use httpBulk for encoded limits');
+			if (bytes !== undefined) {
+				if (rootAtomic && total === undefined && limit === undefined)
+					return invalid(
+						'maxAtomicRows is required for an unsized atomic input',
+					);
+				if (limit !== undefined && total !== undefined && total > limit)
+					return invalid('atomic input exceeds maxAtomicRows');
+			}
+			const accounting = partial ? new Accounting() : undefined;
+			// Bound even a sized input that grows while callbacks run.
+			const cap =
+				rootAtomic && bytes !== undefined
+					? (limit ?? total)
+					: undefined;
+			const write = Effect.scoped(
+				Effect.gen(function* () {
+					const job = {
+						statement,
+						input,
+						options,
+						cap,
+						total,
+						accounting,
+					};
+					const next: Next<Row, E | SizeError> = Stream.isStream(
+						source,
+					)
+						? yield* streamChunks(
+								(cap === undefined
+									? source
+									: Stream.take(
+											source,
+											cap + 1,
+										)) as Stream.Stream<Row, E, C>,
+								size,
 							)
-								return batched(sender, job, first, next);
-							return Effect.fail(error);
+						: yield* iterableChunks(source, size, job);
+					const first = yield* next;
+					if (first === undefined)
+						return { chunks: 0, rows: 0, results: [] };
+					if ('transaction' in sender || partial) {
+						return yield* sequential(sender, job, first, next);
+					}
+					if (
+						bytes !== undefined ||
+						sender.transport.begin === undefined
+					) {
+						return yield* batched(sender, job, first, next);
+					}
+					type InputFailure = SourceFailure<E | SizeError>;
+					const replay = fromOneShot(
+						first,
+						next,
+						options.retry !== undefined,
+					);
+					let bodyStarted = false;
+					const before = options.beforeChunk;
+					const progress = options.onProgress;
+					const scoped = makeWithTransaction(sender.transport)(
+						(tx) => {
+							bodyStarted = true;
+							return tx.bulk<P, R, T, K, InputFailure, C, U>(
+								statement,
+								inputWith(
+									input,
+									options.over,
+									replay(),
+								) as BulkInput<P, K, InputFailure, C>,
+								{
+									over: options.over,
+									chunk: size,
+									...(options.unsafeSkipValueCheck !==
+										undefined && {
+										unsafeSkipValueCheck:
+											options.unsafeSkipValueCheck,
+									}),
+									...(before !== undefined && {
+										beforeChunk: (chunk) =>
+											before(chunk).pipe(
+												Effect.mapError(
+													(error) =>
+														new SourceFailure(
+															error,
+														),
+												),
+											),
+									}),
+									...(progress !== undefined && {
+										onProgress: (value) =>
+											progress({ ...value, total }),
+									}),
+								},
+							);
 						},
+						options.retry === undefined
+							? undefined
+							: { retry: options.retry },
+					);
+					return yield* scoped.pipe(
+						Effect.catch(
+							(
+								error,
+							): Effect.Effect<
+								BulkSummary<unknown>,
+								BulkFailure<E>,
+								C
+							> => {
+								if (error instanceof SourceFailure)
+									return Effect.fail(error.error);
+								if (
+									!bodyStarted &&
+									error instanceof StatementUnsupported
+								)
+									return batched(sender, job, first, next);
+								return Effect.fail(error);
+							},
+						),
+					);
+				}),
+			);
+			const report = options.onOutcome;
+			if (!report || !accounting) return write;
+			return Effect.onExit(write, (exit) =>
+				report(
+					accounting.view(
+						Exit.isSuccess(exit) ? exit.value.rows : total,
+						Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause),
 					),
-				);
-			}),
-		) as Effect.Effect<
+				),
+			);
+		}) as Effect.Effect<
 			BulkSummary<R['Type']>,
 			| StatementError<T, U>
 			| BulkWriteError<T, U>
@@ -596,3 +843,51 @@ export function makeBulk(sender: BulkSender): Client['bulk'] {
 		>;
 	};
 }
+
+/** An opt-in HTTP bulk operation. The ordinary Client and transaction
+ * methods do not acquire any new service requirements. */
+export const httpBulk = <
+	P extends Params,
+	R extends Codec,
+	T extends string,
+	K extends ListBindingsOf<P>,
+	E = never,
+	C = never,
+	U extends string = never,
+>(
+	statement: Statement<P, R, T, U>,
+	input: BulkInput<P, K, E, C>,
+	options: BulkOptions<K, ElementOf<P[K]['Type']>, E, C> & HttpBulkLimits,
+) => {
+	const { maxRequestBytes, maxAtomicRows } = options;
+	const ordinary = captureOptions(options);
+	return Effect.flatMap(
+		Effect.context<Surreal | Capability.Endpoints | HttpQueryBudget>(),
+		(context) => {
+			const limits = {
+				maxRequestBytes,
+				...(maxAtomicRows === undefined ? {} : { maxAtomicRows }),
+			};
+			const collect: Transport['collect'] = (request, signal) =>
+				Effect.runPromiseWith(context)(
+					HttpQueryBudget.send({
+						statement: new BoundQuery(request.sql, {
+							...request.bindings,
+						}),
+						mode: request.mode,
+						maxBytes: maxRequestBytes,
+					}),
+					{ signal },
+				);
+			return makeBulk({ transport: { collect }, limits })<
+				P,
+				R,
+				T,
+				K,
+				E,
+				C,
+				U
+			>(statement, input, ordinary);
+		},
+	);
+};

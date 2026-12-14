@@ -1,11 +1,21 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { Effect, Schedule, Schema, Stream } from 'effect';
-import { RecordId, SurrealCallTerminatedError } from 'surrealdb';
+import { Effect, Redacted, Schedule, Schema, Stream } from 'effect';
+import {
+	Auth,
+	Database,
+	HttpQueryBudget,
+	isHttpUrl,
+	Namespace,
+	RecordId,
+	SurrealCallTerminatedError,
+} from 'surrealdb';
+import { SurrealClient as SDK } from 'surrealdb/promise';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { makeWith } from '../src/client/client.js';
 import {
 	BulkWriteError,
+	httpBulk,
 	make as makeClient,
 	StatementThrown,
 	TransactionOutcomeUnknown,
@@ -286,6 +296,99 @@ describe.skipIf(!engineConfigured)('bulk writes on a disposable engine', () => {
 		expect(
 			await engine.db.query('SELECT VALUE n FROM bulk_row ORDER BY n;'),
 		).toEqual([[1, 2, 3, 4]]);
+	});
+
+	it('enforces HTTP request bytes without splitting an atomic write or guessing on other transports', async () => {
+		await reset();
+		const client = makeClient(engine.db);
+		const rows = [
+			{ id: rowId('first'), n: 1 },
+			{ id: rowId('long'.repeat(512)), n: 2 },
+			{ id: rowId('last'), n: 3 },
+		];
+		const options = {
+			over: 'rows',
+			chunk: 1,
+			maxRequestBytes: 512,
+		} as const;
+		if (engine.transport !== 'http') {
+			expect(
+				await failed(client.bulk(write, { rows }, options)),
+			).toMatchObject({ _tag: 'StatementScopeError' });
+			expect(await counts()).toEqual([0]);
+			return;
+		}
+		const url = engine.rpcUrl;
+		if (!url || !isHttpUrl(url))
+			throw new Error('expected a disposable HTTP engine');
+		const db = await SDK.connect(
+			HttpQueryBudget.layer(url, {
+				namespace: Namespace(engine.namespace),
+				database: Database(engine.namespace),
+				auth: Auth.provider(
+					Effect.succeed({
+						username: 'root',
+						password: Redacted.make('root'),
+					}),
+				),
+			}),
+		);
+		try {
+			const submit = (maxRequestBytes: number, atomic: boolean) =>
+				httpBulk(
+					write,
+					{ rows },
+					{ ...options, maxRequestBytes, atomic },
+				);
+			const failure = await db.runEffect(Effect.flip(submit(512, true)));
+			expect(await counts()).toEqual([0]);
+			expect(failure).toMatchObject({
+				_tag: 'StatementRequestError',
+				delivery: 'never-sent',
+			});
+			const partial = await db.runEffect(Effect.flip(submit(512, false)));
+			expect(partial).toMatchObject({
+				_tag: 'BulkWriteError',
+				outcome: {
+					rowsCommitted: 1,
+					chunksCommitted: 1,
+					rowsFailed: 0,
+					rowsUncertain: 0,
+					rowsUnsent: 2,
+				},
+			});
+			expect(
+				await engine.db.query(
+					'SELECT VALUE n FROM bulk_row ORDER BY n;',
+				),
+			).toEqual([[1]]);
+			await reset();
+			const summary = await db.runEffect(submit(8192, true));
+			expect(summary).toMatchObject({ chunks: 3, rows: 3 });
+			expect(
+				await engine.db.query(
+					'SELECT VALUE n FROM bulk_row ORDER BY n;',
+				),
+			).toEqual([[1, 2, 3]]);
+		} finally {
+			await db.close();
+		}
+	});
+
+	it('keeps an atomic write together if the producer changes the original options', async () => {
+		await reset();
+		const client = makeClient(engine.db);
+		const options = { over: 'rows' as const, chunk: 1, atomic: true };
+		function* produce() {
+			options.atomic = false;
+			yield { id: rowId('first'), n: 1 };
+			yield { id: rowId('refused'), n: -1 };
+		}
+		const error = await failed(
+			client.bulk(write, { rows: produce() }, options),
+		);
+		expect(await counts()).toEqual([0]);
+		expect(error).not.toBeInstanceOf(BulkWriteError);
 	});
 
 	it('sends exactly 10 non-atomic requests, 12 interactive or 1 HTTP atomic for 5,000 rows', async () => {

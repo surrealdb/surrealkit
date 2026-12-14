@@ -23,7 +23,9 @@ use super::types::{FieldType, SchemaTypes};
 
 /// The embedded engine's minor, and the version its `introspection/` snapshot was captured
 /// from. A `surrealdb` bump that changes either needs a new capture.
+#[cfg(feature = "kv-mem")]
 pub(crate) const EMBEDDED_MINOR: &str = "4.0";
+#[cfg(feature = "kv-mem")]
 pub(crate) const EMBEDDED_VERSION: &str = "4.0.2";
 
 pub(crate) fn corpus_dir() -> PathBuf {

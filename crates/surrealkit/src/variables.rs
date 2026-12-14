@@ -267,6 +267,22 @@ impl EmitterCommand {
 }
 
 impl TypegenConfig {
+	/// Resolve configured destinations next to surrealkit.toml, before applying CLI overrides.
+	/// Keep empty paths intact for the regular configuration diagnostics.
+	#[doc(hidden)]
+	pub fn resolve_output_paths(&mut self, root: &Path) {
+		for path in self
+			.json
+			.iter_mut()
+			.chain(&mut self.typescript)
+			.chain(self.emit.values_mut().map(|emitter| &mut emitter.out))
+		{
+			if path.is_relative() && !path.as_os_str().is_empty() {
+				*path = root.join(&*path);
+			}
+		}
+	}
+
 	/// `[typegen] acknowledge`, validated: every code and every reason is non-empty.
 	pub fn acknowledgements(&self) -> Result<std::collections::BTreeMap<String, String>> {
 		for (code, reason) in &self.acknowledge {

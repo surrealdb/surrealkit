@@ -504,3 +504,23 @@ fn compile_and_sync_and_typegen_honor_strict_duplicates_before_connecting() {
 		assert!(!text.contains("127.0.0.1:1"), "{args:?} must fail before connecting: {text}");
 	}
 }
+
+#[test]
+fn compile_all_in_a_subdirectory_uses_the_parent_variables_and_default_module() {
+	let dir = tempfile::TempDir::new().unwrap();
+	let root = dir.path();
+	let cwd = root.join("sub");
+	write(&root.join("surrealkit.toml"), "[variables]\nentity = 'example'\n");
+	let file = cwd.join("database/schema/table.surql");
+	write(&file, "DEFINE TABLE ${entity} SCHEMAFULL;");
+	let (code, output) = surrealkit(&cwd, &["--all", "compile"]);
+	assert_eq!(code, Some(0), "{output}");
+	let doc: serde_json::Value =
+		serde_json::from_slice(&fs::read(cwd.join("database/types/schema.json")).unwrap()).unwrap();
+	assert_eq!(doc["tables"][0]["name"], "example");
+	assert_eq!(doc["provenance"]["source"]["modules"], serde_json::json!(["default"]));
+	fs::remove_file(file).unwrap();
+	let (code, output) = surrealkit(&cwd, &["--all", "compile"]);
+	assert_ne!(code, Some(0));
+	assert!(output.contains("no .surql files"), "{output}");
+}

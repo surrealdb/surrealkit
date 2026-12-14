@@ -169,7 +169,10 @@ impl CallContext {
 			)?,
 		};
 
-		let typegen = project.typegen.clone();
+		let mut typegen = project.typegen.clone();
+		if let Some(root) = config_path.as_deref().and_then(Path::parent) {
+			typegen.resolve_output_paths(root);
+		}
 		Ok(Self {
 			root: server.root.clone(),
 			config_path,

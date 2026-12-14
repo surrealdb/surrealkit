@@ -34,18 +34,33 @@ fn project() -> TempDir {
 fn drive(dir: &TempDir, requests: &[&str], verbose: bool) -> (String, String) {
 	// A host that cannot be reached is fine: the point is what the server writes,
 	// not whether the database answered.
-	drive_on(dir, requests, verbose, "http://127.0.0.1:9")
+	drive_on(dir, requests, verbose, "http://127.0.0.1:9", false)
 }
 
 /// As [`drive`], against `host`. Tools that only misbehave once they reach a
 /// database (a formatter runs after typegen succeeds) need a real one: `mem://`.
-fn drive_on(dir: &TempDir, requests: &[&str], verbose: bool, host: &str) -> (String, String) {
+fn drive_on(
+	dir: &TempDir,
+	requests: &[&str],
+	verbose: bool,
+	host: &str,
+	allow_commands: bool,
+) -> (String, String) {
 	let mut cmd = Command::new(env!("CARGO_BIN_EXE_surrealkit"));
 	cmd.arg("mcp").current_dir(dir.path());
+	if allow_commands {
+		cmd.arg("--allow-configured-commands");
+	}
 	if verbose {
 		cmd.arg("--verbose");
 	}
-	cmd.env("SURREALDB_HOST", host);
+	// Exercise the binary as an editor starts it, without Cargo's test stack.
+	cmd.env("SURREALDB_HOST", host).env_remove("RUST_MIN_STACK");
+	// A separate temporary root lets compile tests observe the engine's
+	// cleanup even when the host closes stdin immediately after its request.
+	let tmp = dir.path().join("engine-temp");
+	std::fs::create_dir_all(&tmp).expect("isolated engine temp directory");
+	cmd.env("TMPDIR", &tmp).env("TEMP", &tmp).env("TMP", &tmp);
 
 	let mut child = cmd
 		.stdin(Stdio::piped())
@@ -204,10 +219,11 @@ fn a_formatter_that_prints_to_stdout_keeps_stdout_pure() {
 		&[
 			INITIALIZE,
 			INITIALIZED,
-			r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"typegen","arguments":{"write":true}}}"#,
+			r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"typegen","arguments":{"write":true,"confirm_commands":true}}}"#,
 		],
 		false,
 		"mem://",
+		true,
 	);
 	let messages = assert_pure(&stdout);
 	assert_eq!(messages.len(), 2, "expected one response per request, got {messages:#?}");
@@ -237,4 +253,178 @@ fn the_servers_own_startup_logging_goes_to_stderr() {
 		stderr.contains("serving"),
 		"the server should say what it is serving, on stderr: {stderr:?}"
 	);
+}
+
+#[cfg(all(unix, feature = "kv-mem"))]
+mod commands {
+	use super::*;
+	use serde_json::{Value, json};
+	use std::fs;
+
+	fn call(dir: &TempDir, allow: bool, name: &str, arguments: Value) -> Value {
+		let request = json!({"jsonrpc":"2.0", "id":2, "method":"tools/call",
+			"params":{"name":name, "arguments":arguments}})
+		.to_string();
+		let (stdout, _) =
+			drive_on(dir, &[INITIALIZE, INITIALIZED, &request], false, "mem://", allow);
+		let frames = assert_pure(&stdout);
+		assert_eq!(frames.len(), 2);
+		let result = frames.iter().find(|m| m["id"] == 2).expect("tool response");
+		result.get("result").expect("tool result").clone()
+	}
+
+	fn project_with_emitter() -> std::io::Result<TempDir> {
+		let dir = TempDir::new()?;
+		fs::create_dir_all(dir.path().join("database/schema"))?;
+		fs::write(dir.path().join("database/schema/task.surql"), "DEFINE TABLE task SCHEMALESS;")?;
+		fs::write(
+			dir.path().join("surrealkit.toml"),
+			r#"
+[typegen]
+schema_version = 2
+json = "out/schema.json"
+[typegen.emit.demo]
+command = ["sh", "emit.sh"]
+out = "out/demo"
+"#,
+		)?;
+		fs::write(
+			dir.path().join("emit.sh"),
+			r#"cat >/dev/null
+echo ran >> calls
+echo '{"protocol":1,"files":[{"path":"marker.txt","contents":"generated"}]}'
+"#,
+		)?;
+		Ok(dir)
+	}
+
+	#[test]
+	fn configured_emitters_require_both_approvals_before_any_output() {
+		for (tool, args) in [("sync", json!({"no_prune":true})), ("typegen", json!({"write":true}))]
+		{
+			let dir = project_with_emitter().unwrap();
+			for (startup, confirm) in [(false, false), (true, false), (false, true)] {
+				let mut input = args.clone();
+				if confirm {
+					input["confirm_commands"] = json!(true);
+				}
+				let result = call(&dir, startup, tool, input);
+				assert_eq!(result["isError"], true, "{result}");
+				let text = result["content"][0]["text"].as_str().unwrap();
+				assert!(
+					text.contains("--allow-configured-commands")
+						&& text.contains("confirm_commands"),
+					"{text}"
+				);
+				assert!(!dir.path().join("out").exists());
+				assert!(!dir.path().join("calls").exists());
+			}
+			let mut input = args;
+			input["confirm_commands"] = json!(true);
+			let result = call(&dir, true, tool, input);
+			assert_ne!(result["isError"], true, "{result}");
+			assert_eq!(fs::read_to_string(dir.path().join("calls")).unwrap(), "ran\n");
+			assert_eq!(
+				fs::read_to_string(dir.path().join("out/demo/marker.txt")).unwrap(),
+				"generated"
+			);
+			assert!(dir.path().join("out/schema.json").is_file());
+		}
+	}
+
+	#[test]
+	fn preview_and_read_skip_commands_and_command_approval_never_permits_pruning() {
+		let dir = project_with_emitter().unwrap();
+		for (name, args) in [("sync", json!({"dry_run":true})), ("typegen", json!({}))] {
+			let result = call(&dir, false, name, args);
+			assert_ne!(result["isError"], true, "{result}");
+		}
+		let result = call(&dir, true, "sync", json!({"confirm_commands":true}));
+		assert_eq!(result["isError"], true, "{result}");
+		assert!(result["content"][0]["text"].as_str().unwrap().contains("prune"));
+		assert!(!dir.path().join("out").exists());
+		assert!(!dir.path().join("calls").exists());
+	}
+
+	#[test]
+	fn pruning_permission_alone_cannot_launch_the_formatter() {
+		let dir = project();
+		configure_noisy_formatter(&dir);
+		for (name, args) in [("sync", json!({"confirm":true})), ("typegen", json!({"write":true}))]
+		{
+			let result = call(&dir, true, name, args);
+			assert_eq!(result["isError"], true, "{result}");
+			assert!(result["content"][0]["text"].as_str().unwrap().contains("confirm_commands"));
+			assert!(!dir.path().join("out").exists());
+			assert!(!dir.path().join("database/types/schema.json").exists());
+		}
+	}
+
+	#[test]
+	fn offline_compile_matches_the_cli_even_when_commands_are_enabled() {
+		let dir = project_with_emitter().unwrap();
+		let config = dir.path().join("surrealkit.toml");
+		let settings = fs::read_to_string(&config).unwrap();
+		fs::write(&config, "[typegen]\nschema_version = 2\n").unwrap();
+		let output = Command::new(env!("CARGO_BIN_EXE_surrealkit"))
+			.args(["compile", "--stdout"])
+			.current_dir(dir.path())
+			.output()
+			.unwrap();
+		assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+		let expected: Value = serde_json::from_slice(&output.stdout).unwrap();
+		fs::write(&config, settings).unwrap();
+		for allow in [false, true] {
+			let result = call(&dir, allow, "compile", json!({"all":true}));
+			assert_ne!(result["isError"], true, "{result}");
+			assert_eq!(result["structuredContent"], expected);
+			assert_eq!(
+				serde_json::from_str::<Value>(
+					result["content"].as_array().unwrap().last().unwrap()["text"].as_str().unwrap()
+				)
+				.unwrap(),
+				expected
+			);
+			assert!(!dir.path().join("out").exists());
+			assert!(!dir.path().join("calls").exists());
+			assert!(!dir.path().join("database/types").exists());
+			let temp = dir.path().join("engine-temp/surrealdb");
+			if temp.exists() {
+				assert_eq!(fs::read_dir(temp).unwrap().count(), 0, "engine files survived exit");
+			}
+		}
+	}
+
+	#[test]
+	fn command_confirmation_does_not_carry_to_another_call() {
+		let dir = project_with_emitter().unwrap();
+		let allowed = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"typegen","arguments":{"write":true,"confirm_commands":true}}}"#;
+		let denied = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"typegen","arguments":{"write":true}}}"#;
+		let (stdout, _) =
+			drive_on(&dir, &[INITIALIZE, INITIALIZED, allowed, denied], false, "mem://", true);
+		let messages = assert_pure(&stdout);
+		assert_eq!(messages.len(), 3);
+		let reply = |id| &messages.iter().find(|m| m["id"] == id).unwrap()["result"];
+		assert_ne!(reply(2)["isError"], true);
+		assert_eq!(reply(3)["isError"], true);
+		assert!(reply(3)["content"][0]["text"].as_str().unwrap().contains("confirm_commands"));
+		assert_eq!(fs::read_to_string(dir.path().join("calls")).unwrap(), "ran\n");
+	}
+
+	#[test]
+	fn an_unused_formatter_does_not_require_command_approval() {
+		let dir = project_with_emitter().unwrap();
+		fs::write(
+			dir.path().join("surrealkit.toml"),
+			"[typegen]\njson = 'out/schema.json'\nformat = 'sh emit.sh'\n",
+		)
+		.unwrap();
+		for (name, args) in [("sync", json!({"no_prune":true})), ("typegen", json!({"write":true}))]
+		{
+			let result = call(&dir, false, name, args);
+			assert_ne!(result["isError"], true, "{result}");
+			fs::remove_file(dir.path().join("out/schema.json")).unwrap();
+			assert!(!dir.path().join("calls").exists());
+		}
+	}
 }

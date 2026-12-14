@@ -14,6 +14,7 @@ import {
 	Surreal,
 	SurrealCallTerminatedError,
 	SurrealQueryError,
+	SurrealTimeoutError,
 	SurrealTransactionOutcomeUnknownError,
 } from 'surrealdb';
 import { describe, expect, it } from 'vitest';
@@ -536,6 +537,37 @@ describe('interactive transactions', () => {
 		expect(unknown).toMatchObject({ cause: lost });
 		expect(attempts).toBe(1);
 		expect(cancels).toBe(1);
+	});
+
+	it.each([
+		false,
+		true,
+	])('preserves commit timeout delivery when sent is %s', async (sent) => {
+		const timeout = new SurrealTimeoutError({ sent });
+		let attempts = 0;
+		const client = usingHandle({
+			send: async () => [],
+			commit: async () => {
+				attempts++;
+				throw timeout;
+			},
+			cancel: async () => {},
+		});
+		const error = await fail(
+			client.withTransaction(() => Effect.void, {
+				retry: Schedule.recurs(2),
+			}),
+		);
+		expect(error).toMatchObject(
+			sent
+				? { _tag: 'TransactionOutcomeUnknown', cause: timeout }
+				: {
+						_tag: 'StatementRequestError',
+						delivery: 'never-sent',
+						cause: timeout,
+					},
+		);
+		expect(attempts).toBe(1);
 	});
 
 	it('keeps the SDK commit cause and never borrows it for another transaction', async () => {

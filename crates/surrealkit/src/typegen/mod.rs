@@ -279,52 +279,80 @@ fn now_rfc3339() -> Result<String> {
 /// and it would corrupt the JSON there.
 #[doc(hidden)]
 pub async fn run_typegen(db: &Surreal<Any>, folder: &str, opts: TypegenOpts) -> Result<()> {
-	if opts.schema_version == SchemaVersion::V2 {
-		return run_typegen_v2(db, folder, opts).await;
-	}
-	let (mut doc, diagnostics) = generate_with_diagnostics(db).await?;
-	report_diagnostics(&diagnostics, opts.strict, &opts.acknowledge)?;
-	let json_path = if opts.stdout {
-		None
+	typegen_document(db, Some(folder), opts).await.map(drop)
+}
+
+/// Obtain the requested document once. With no output folder this is read-only.
+/// The caller retains exactly the document passed to the JSON writer.
+#[doc(hidden)]
+pub async fn typegen_document(
+	db: &Surreal<Any>,
+	folder: Option<&str>,
+	opts: TypegenOpts,
+) -> Result<LoadedDocument> {
+	let v2_json = opts.schema_version == SchemaVersion::V2;
+	let need_v2 = v2_json || (folder.is_some() && !opts.emitters.is_empty());
+	let (mut v1, v2) = if need_v2 {
+		let snapshot = introspect_v2::capture(db).await?;
+		let session = introspect_v2::session(db).await.unwrap_or_default();
+		let (v1, v2) = from_snapshot(&snapshot, session, &opts)?;
+		(v1, Some(v2))
 	} else {
-		Some(opts.out.clone().unwrap_or_else(|| crate::constants::typegen_output_path(folder)))
+		// Keep the plain INFO reader for v1-only runs on older engines.
+		let (v1, diagnostics) = generate_with_diagnostics(db).await?;
+		report_diagnostics(&diagnostics, opts.strict, &opts.acknowledge)?;
+		(v1, None)
 	};
-	if !opts.omit_generated_at {
-		// A check compares content, not the clock: it reuses the timestamp already
-		// on disk, so an unchanged schema is up to date however long ago it ran.
-		let on_disk = if opts.check {
-			json_path.as_deref().and_then(generated_at_on_disk)
-		} else {
-			None
-		};
-		doc.generated_at = match on_disk {
+	if !v2_json && !opts.omit_generated_at {
+		// A check compares content, not the clock. Reuse the existing stamp.
+		let previous = folder.filter(|_| opts.check && !opts.stdout).and_then(|folder| {
+			let path =
+				opts.out.clone().unwrap_or_else(|| crate::constants::typegen_output_path(folder));
+			generated_at_on_disk(&path)
+		});
+		v1.generated_at = match previous {
 			Some(stamp) => stamp,
 			None => now_rfc3339()?,
 		};
 	}
-
-	// External emitters read v2 whatever version the JSON is.
-	let v2 = if opts.emitters.is_empty() {
-		None
-	} else {
-		let v2 = generate_v2(db).await?;
-		report_diagnostics(&v2.diagnostics, opts.strict, &opts.acknowledge)?;
-		Some(v2)
-	};
-	produce(&doc, v2.as_ref(), folder, &opts)
+	if let Some(folder) = folder {
+		produce(&v1, v2.as_ref(), folder, &opts)?;
+	}
+	match (opts.schema_version, v2) {
+		(SchemaVersion::V2, Some(doc)) => Ok(LoadedDocument::V2(Box::new(doc))),
+		(SchemaVersion::V2, None) => bail!("schema document v2 was not generated"),
+		(SchemaVersion::V1, _) => Ok(LoadedDocument::V1(Box::new(v1))),
+	}
 }
 
-/// `run_typegen` with `[typegen] schema_version = 2`: the JSON output is schema document
-/// v2, and strictness applies to its diagnostics. Configured TypeScript is still the v1
-/// interface emitter's output, unchanged.
-async fn run_typegen_v2(db: &Surreal<Any>, folder: &str, opts: TypegenOpts) -> Result<()> {
-	let v2 = introspect_v2::introspect(db, document::EngineMode::Remote).await?;
-	report_diagnostics(&v2.diagnostics, opts.strict, &opts.acknowledge)?;
-	let v1 = match opts.ts_out {
-		Some(_) => v1_for_typescript(db, opts.strict, &opts.acknowledge).await?,
-		None => empty_v1(),
+/// A v2 capture includes the plain INFO read by the v1 interface generator.
+/// Derive both outputs from that capture so a second read cannot see later DDL.
+fn from_snapshot(
+	snapshot: &introspect_v2::Snapshot,
+	(namespace, database): (String, String),
+	opts: &TypegenOpts,
+) -> Result<(SchemaTypes, SchemaDocument)> {
+	let (v1, diagnostics) = if opts.schema_version == SchemaVersion::V1 || opts.ts_out.is_some() {
+		introspect::assemble(
+			&snapshot.db_info,
+			&snapshot.tables_info,
+			Some(namespace.clone()).filter(|name| !name.is_empty()),
+			Some(database.clone()).filter(|name| !name.is_empty()),
+		)
+	} else {
+		(empty_v1(), Vec::new())
 	};
-	produce(&v1, Some(&v2), folder, &opts)
+	let v2 =
+		introspect_v2::from_capture(snapshot, document::EngineMode::Remote, namespace, database)?;
+	// Report the requested JSON format's diagnostics first, as in a single-output run.
+	let groups = match opts.schema_version {
+		SchemaVersion::V1 => [&diagnostics, &v2.diagnostics],
+		SchemaVersion::V2 => [&v2.diagnostics, &diagnostics],
+	};
+	for group in groups {
+		report_diagnostics(group, opts.strict, &opts.acknowledge)?;
+	}
+	Ok((v1, v2))
 }
 
 /// Write (or, with `check`, compare) the configured outputs of documents already generated:
@@ -411,8 +439,9 @@ pub(crate) async fn v1_for_typescript(
 	Ok(v1)
 }
 
-/// A schema document read from a file: version 1 or 2.
-#[derive(Debug, Clone)]
+/// A schema document read from a file or a database, serialized in its original format.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(untagged)]
 pub enum LoadedDocument {
 	V1(Box<SchemaTypes>),
 	V2(Box<SchemaDocument>),
@@ -853,6 +882,27 @@ mod tests {
 			configs: vec![],
 			models: vec![],
 			users: vec![],
+		}
+	}
+
+	#[test]
+	fn both_outputs_use_the_captured_schema() {
+		let opts = TypegenOpts {
+			schema_version: SchemaVersion::V2,
+			ts_out: Some("interfaces.ts".into()),
+			..TypegenOpts::default()
+		};
+		for version in ["3.2.4", "3.3.5", "4.0.2"] {
+			let snapshot = corpus_v2_tests::fixture_snapshot(version);
+			let session = ("corpus".into(), "corpus".into());
+			let (v1, v2) = from_snapshot(&snapshot, session, &opts).expect("shared capture");
+			let expected = corpus_v2_tests::fixture_document(version);
+			assert_eq!(v2.semantic_digest, expected.semantic_digest);
+			assert!(!v1.tables.is_empty());
+			assert_eq!(
+				v1.tables.iter().map(|t| &t.name).collect::<Vec<_>>(),
+				v2.tables.iter().map(|t| &t.name).collect::<Vec<_>>()
+			);
 		}
 	}
 

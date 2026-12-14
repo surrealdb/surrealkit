@@ -1,0 +1,15 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "effect-surrealkit-workerd-tests",
+      "devDependencies": {
+        "@cloudflare/workerd-linux-64": "1.20261128.1",
+      },
+    },
+  },
+  "packages": {
+    "@cloudflare/workerd-linux-64": ["@cloudflare/workerd-linux-64@1.20261128.1", "", { "os": "linux", "cpu": "x64" }, "sha512-2X5ZxOiJ/iRSuEFXtwm8jZASGL9HtCgOF6quvl4mZqsqbDCYUMdDxkQxHfHe5avwtuGd6dEpjUhp9XRSoxWzSA=="],
+  }
+}

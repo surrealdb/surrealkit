@@ -112,7 +112,10 @@ export const traced = <A, E extends { readonly _tag: string }>(
 export interface Recorder {
 	readonly encode: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, E>;
 	/** Measures one client transport attempt. Wrap this effect in the retry, if any. */
-	readonly wait: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, E>;
+	readonly wait: <A, E>(
+		effect: Effect.Effect<A, E>,
+		dispatched?: () => boolean,
+	) => Effect.Effect<A, E>;
 	readonly decode: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, E>;
 	/** Registers the next statement, whether or not its duration is available. */
 	readonly server: (
@@ -230,16 +233,12 @@ const startRecording = (kind: RequestKind, name: string) =>
 				measure(effect, (elapsed) => {
 					encode = Duration.sum(encode, elapsed);
 				}),
-			wait: (effect) =>
-				measure(
-					effect,
-					(elapsed) => {
-						wait = elapsed;
-					},
-					() => {
-						sends++;
-					},
-				),
+			wait: (effect, dispatched) =>
+				measure(effect, (elapsed) => {
+					if (dispatched && !dispatched()) return;
+					wait = elapsed;
+					sends++;
+				}),
 			pull: (effect) =>
 				measure(
 					effect,

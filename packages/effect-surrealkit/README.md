@@ -6,10 +6,10 @@ that turns a SurrealKit schema document v2 into typed Effect modules, and
 typed statements built from those modules.
 
 ```sh
-npm i github:benpsnyder/surrealkit#effect-surrealkit-1.0.0-rc.9 effect@4.1.7 github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.10
+npm i github:benpsnyder/surrealkit#effect-surrealkit-1.0.0-rc.10 effect@4.1.7 github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.11
 ```
 
-The peers are `effect` 4.1.7 or later and `surrealdb` 3.0.0-alpha.10 or later
+The peers are `effect` 4.1.7 or later and `surrealdb` 3.0.0-alpha.11 or later
 (and `@surrealdb/node` 4 for the test kit's embedded engine), and the package
 needs Node 22.21.1 or later where it runs on Node.
 
@@ -297,7 +297,7 @@ ranges stay server-side.
   are no longer supported or tested; CI tests Node 22.21.1 and 24. 22.21.1 is
   the first Node 22 release on which the `.surql` imports work without a flag
   (see [the content mapper](#importing-surql-files-the-content-mapper)).
-- The `surrealdb` peer is the 3.0 SDK, `^3.0.0-alpha.10`. The client uses
+- The `surrealdb` peer is the 3.0 SDK, `^3.0.0-alpha.11`. The client uses
   `isSurrealError` and `deliveryOf` to report request outcomes.
   `@surrealdb/node`, the optional peer of the test kit's
   embedded engine, is `^4.0.0`. The client and the test kit run on the 3.0
@@ -360,7 +360,7 @@ encode instead of reaching SurrealDB (see
 an `effect-surrealkit` that exports `EmptyObject`.
 
 `manifest.ts` records under `peers` the versions the generated code is
-written and tested against, `effect` 4.2.1 and `surrealdb` 3.0.0-alpha.10
+written and tested against, `effect` 4.2.1 and `surrealdb` 3.0.0-alpha.11
 (`PEER_VERSIONS` of `effect-surrealkit/emitter`); 1.0.0-rc.6 recorded
 `effect` 4.1.7, and 1.0.0-rc.4 still recorded 4.1.5 and 2.2.2. A project
 that compares its generated files byte for byte (`surrealkit compile
@@ -3190,7 +3190,7 @@ Read the data back before deciding whether to run the body again.
 #### Sharing an SDK transaction
 
 A protocol-v1 statement can join a transaction in either direction. With
-SDK alpha.10 or later, use the Effect transaction handle directly when
+SDK alpha.11 or later, use the Effect transaction handle directly when
 the application already owns the transaction.
 
 ```ts
@@ -3266,11 +3266,62 @@ const wrote = client.bulk(insertPeople, { people }, { over: 'people', chunk: 250
 
 By default, embedded and WebSocket sessions begin one interactive
 transaction, send each chunk, then commit. An HTTP session sends one
-atomic batch containing **every chunk**, so the request size is unbounded
-by `chunk`. A stream is collected before sending that batch. The client
+atomic batch containing **every chunk**. The `chunk` option limits rows in
+each part, so it cannot bound the size of the combined HTTP request. A
+stream is collected before sending that batch. The client
 peeks one chunk so empty input sends nothing. If begin is unsupported it
 reuses that chunk and runs the hooks only on the fallback. Inside an
 existing transaction, `tx.bulk` uses its handle.
+
+Upgrade the SDK to a release exporting `HttpQueryBudget` before upgrading
+the Kit client. For a per-request HTTP byte ceiling, opt in when creating
+the connection.
+The ordinary HTTP, WebSocket and engine layers do not provide this operation.
+Use `httpBulk` from `effect-surrealkit/client` with the lists defined above.
+
+```ts
+import { HttpQueryBudget } from 'surrealdb';
+import { SurrealClient as SdkClient } from 'surrealdb/promise';
+import { httpBulk } from 'effect-surrealkit/client';
+
+const db = await SdkClient.connect(
+  HttpQueryBudget.layer('http://127.0.0.1:8000/rpc'),
+);
+try {
+  await db.runEffect(httpBulk(insertPeople, { people }, {
+    over: 'people', chunk: 250, maxRequestBytes: 65536, maxAtomicRows: 1000,
+  }));
+} finally {
+  await db.close();
+}
+```
+
+The ceiling must be a positive safe integer.
+The SDK checks the final encoded query RPC body before dispatch. This
+includes its ID, the transaction wrapper, renamed bindings, session
+variables and the negotiated codec. HTTP headers are outside the limit.
+An oversized atomic batch sends no write. The client never silently splits
+it or retries a smaller request. Use ordinary `client.bulk` for the original
+behavior. A grant from another connection fails before dispatch.
+
+For byte-bounded atomic input, streams and unsized iterables also need
+`maxAtomicRows`. Without it the operation refuses the input before
+pulling. An array or set can use its own size. An iterator stops at the
+first excess row and closes. Effect streams receive a take bound of the
+row limit plus one. Producers own any internal prefetch and should
+register resource cleanup with their stream scope. Neither limit can
+bound the size of an individual object in memory before encoding.
+
+The operation captures its options before it pulls input. Each run
+records the initial size of an array, set or map. The client
+reads values lazily and checks that size before pulling the next chunk.
+A size change, early end or excess row stops the operation. A non-atomic
+write reports the acknowledged prefix and counts the unsubmitted part
+of the initial size as unsent. An unexpected extra row is never submitted.
+Keep the source and its values stable until the operation ends.
+`beforeChunk` receives a separate array with the original row objects.
+Changing the array cannot add rows to a request. Objects are shared,
+so changing a row can still change its contents.
 
 With `atomic: false`, the client sends each chunk in one request and waits
 for its acknowledgement before pulling the next chunk. A chunk containing
@@ -3283,6 +3334,18 @@ counts for preceding chunks. A single-statement chunk with a lost response
 can have written, as can a chunk whose acknowledged result fails decoding.
 An unacknowledged atomic commit raises `TransactionOutcomeUnknown`, including
 when that commit covered one multi-statement chunk. Read back before replaying.
+
+For a non-atomic root write, use `onOutcome` for the final disjoint
+row counts on success, failure or interruption after preflight. `rowsCommitted` counts
+acknowledged input rows, including a chunk whose response failed decoding.
+`rowsFailed` counts confirmed refusals, `rowsUncertain` counts a chunk
+whose delivery could not be established, and `rowsUnsent` includes a
+chunk refused locally by the byte guard. An interrupted or failed unsized
+producer has an unknown tail, reported as `undefined`. Read back uncertain
+writes before deciding how to continue. `BulkWriteError.outcome` carries
+the same counts when that error is returned. Its original top-level counts
+still refer to earlier chunks. The callback runs as a finalizer, so keep
+it short and do not fail it.
 
 `beforeChunk` sees the original rows and can stop the operation with its
 own error. `onProgress` runs after acknowledgement, with a total for
@@ -3485,7 +3548,7 @@ record IDs, and nested lists and objects.
 
 | Capability | 4.0.2 embedded | 4.0.2 WebSocket | 4.0.2 HTTP | 3.3.5 WebSocket | 3.3.5 HTTP | 3.3.4 WebSocket | 3.3.4 HTTP |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| JavaScript SDK | 3.0.0-alpha.10 | 3.0.0-alpha.10 | 3.0.0-alpha.10 | 3.0.0-alpha.10 | 3.0.0-alpha.10 | 3.0.0-alpha.10 | 3.0.0-alpha.10 |
+| JavaScript SDK | 3.0.0-alpha.11 | 3.0.0-alpha.11 | 3.0.0-alpha.11 | 3.0.0-alpha.11 | 3.0.0-alpha.11 | 3.0.0-alpha.11 | 3.0.0-alpha.11 |
 | `run` | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only |
 | `transaction` | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only |
 | `pipeline`, each statement | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing |
@@ -4176,3 +4239,35 @@ SURREALDB_HOST=ws://127.0.0.1:8000 SURREALDB_USER=root SURREALDB_PASSWORD=root \
 `scripts/roundtrip.mjs` compiles the corpus's portable modules, then runs
 `surrealkit test --exec`; the suite's first check is that the prepared
 database's `SURREALKIT_EXEC_SCHEMA_DIGEST` equals the compiled `semanticDigest`.
+
+### Browser, Worker and stream checks
+
+The CI host tests run on Linux x64 with a fresh in-memory server. Build the
+client with `bun ci --ignore-scripts` followed by `npm run build`. Set
+`SURREAL_BIN` to a 3.3.5 or 4.0.2 executable, `EXPECTED_SERVER` to that
+version and `CHROME_BIN` to a local Chromium executable. Then run
+
+```sh
+(cd test/runtime/workerd && bun ci --ignore-scripts)
+export WORKERD_BIN="$PWD/test/runtime/workerd/node_modules/@cloudflare/workerd-linux-64/bin/workerd"
+bun scripts/test-hosts.mjs
+```
+
+Each host checks native values, interruption, recovery and an uncertain write
+over WebSocket and HTTP. Both hosts use the built modules. A missing host or a
+missing check fails the command. To compare the same projection and decoder
+with raw SDK execution, use Node 26.13.1 on Linux with the same database
+settings. Keep both output files for comparison.
+
+```sh
+node scripts/bench-execution.mjs > measurements.jsonl
+node scripts/bench-report.mjs < measurements.jsonl > summary.json
+```
+
+The timing script uses fresh processes, 1, 128 and 1,024 rows, and 0, 10 and
+40 ms of added delay. It distinguishes first-row latency, completion, V8
+allocation and process peak RSS. Time to first row can regress even when
+total allocations fall. The [keyset test](test/keyset-engine.test.ts)
+also requires an independently known, immutable prefix. An ordinary page
+cursor alone cannot exclude inserts below that cursor. Refetch a complete
+snapshot when the application cannot prove continuity.

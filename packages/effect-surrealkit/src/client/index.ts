@@ -6,10 +6,12 @@
 export type { StoreManifest } from '../internal/store-pin.js';
 export type {
 	BulkOptions,
+	BulkOutcome,
 	BulkProgress,
 	BulkSummary,
 	ListBindingsOf,
 } from './bulk.js';
+export { type HttpBulkLimits, httpBulk } from './bulk.js';
 export {
 	type Bound,
 	type BoundStatements,

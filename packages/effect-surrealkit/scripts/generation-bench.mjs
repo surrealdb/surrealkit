@@ -72,10 +72,10 @@ function snapshot(out, side) {
 			// Only the emitter release and advertised SDK peer may change.
 			const normalized = bytes
 				.toString()
-				.replace('version: "1.0.0-rc.8"', 'version: "1.0.0-rc.9"')
+				.replace('version: "1.0.0-rc.8"', 'version: "1.0.0-rc.10"')
 				.replace(
 					'surrealdb: "3.0.0-alpha.7"',
-					'surrealdb: "3.0.0-alpha.10"',
+					'surrealdb: "3.0.0-alpha.11"',
 				);
 			rows.push([file, sha(normalized)]);
 		}
@@ -183,7 +183,7 @@ function benchmark(tmp) {
 		sha(baseline),
 		'd9b21730ae6cd7dd2c6a3a09dd592e3ea43b97ba198e24a65c1f5ed25ad3072d',
 	);
-	assert.equal(version('surrealdb'), '3.0.0-alpha.10');
+	assert.equal(version('surrealdb'), '3.0.0-alpha.11');
 	assert.equal(version('effect'), '4.2.1');
 	console.log(process.version, sha(baseline), sha(current), limits);
 	fs.symlinkSync(resolve('node_modules'), join(tmp, 'node_modules'), 'dir');

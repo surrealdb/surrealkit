@@ -62,14 +62,18 @@ database, so the database options (`targets`, `all`, `syncArgs`,
   would otherwise miss a generation running in its own process group. On
   Windows the whole process tree is ended (`taskkill /T /F`). Emitters write
   atomically, and the next run regenerates.
-- Vite's per-file updates for `generatedDirs` are always suppressed, and while
-  a generation runs no per-file update goes out at all, so a half-published
-  module set never reaches the browser whether or not `generatedDirs` is set.
-  After a successful generation that changed those files, or during which
-  updates were held back, one full reload is sent; a failed generation never
-  reloads (held-back updates are logged; reload to apply them). Without
-  `generatedDirs`, every successful generation reloads. Set
-  `reloadOnGenerate: false` to reload only for held-back updates.
+- Use dedicated `generatedDirs` for generated modules. The plugin suppresses
+  their individual updates and checks regular file names and contents after
+  successful generation. Rewriting the same bytes does not trigger a reload.
+  A failed run triggers none. The next successful run compares against the
+  files from before the failure, even if a retry can reuse the partial output.
+- While generation runs, a change to another loaded module is held until a
+  single reload on success. A file outside the module graph has no pending
+  module update and does not force a reload. Vite handles HTML navigation
+  separately. After a failure, reapply any held application edits when the
+  generated files are safe to use.
+- Without `generatedDirs`, every successful generation reloads. Set
+  `reloadOnGenerate: false` to reload only for held module updates.
 - With `include: ['build']`, `vite build` generates before bundling and fails
   if generation fails (`failBuildOnError`).
 
@@ -164,3 +168,18 @@ plugin once per environment and runs `surrealkit sync` once per environment.
 harmful. There is no shared state between those instances to deduplicate
 through; set `include: ['serve']` (the default) if you would rather not sync
 during builds at all.
+
+## Testing from a checkout
+
+Use Bun 1.4.5 to install both committed locks and Node 22.21.1 or later
+to run the plugin. From this directory, build the mapper sibling first.
+
+```sh
+(cd ../effect-surrealkit && bun ci --ignore-scripts && npm run build)
+bun ci --ignore-scripts
+npm run lint
+npm run typecheck
+SURQL_TESTS=required npm test
+npm run build
+npm pack --ignore-scripts --dry-run
+```

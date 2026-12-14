@@ -195,13 +195,22 @@ pub fn read(ctx: &CallContext, uri: &str) -> Result<Vec<ResourceContents>> {
 			return Ok(vec![text(uri, &redact_toml(&std::fs::read_to_string(&config)?))]);
 		}
 		"types" => {
-			let generated = folder.join("types").join("schema.json");
-			let raw = std::fs::read_to_string(&generated).with_context(|| {
-				format!(
-					"{} has not been generated yet; call the `typegen` tool with write: true",
-					generated.display()
-				)
-			})?;
+			let generated = ctx
+				.typegen
+				.json_path()?
+				.unwrap_or_else(|| crate::constants::typegen_output_path(&ctx.folder));
+			let relative = generated.strip_prefix(&ctx.root).context(
+				"the generated document is outside the MCP server root. Start the server from the project root",
+			)?;
+			let relative = relative.to_str().context("the schema document path is not UTF-8")?;
+			let raw = safe_join(&ctx.root, relative)
+				.and_then(|path| Ok(std::fs::read_to_string(path)?))
+				.with_context(|| {
+					format!(
+						"cannot read {}. Generate the document with the `typegen` tool and write: true",
+						generated.display()
+					)
+				})?;
 			return Ok(vec![text(uri, &raw)]);
 		}
 		"schema" => (folder.join("schema"), false),

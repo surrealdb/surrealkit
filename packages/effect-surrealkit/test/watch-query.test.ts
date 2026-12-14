@@ -124,10 +124,7 @@ it.each([
 				expect(readValues).toEqual(blockedRead === 1 ? [0] : [0, 1]);
 				expect(concurrentReads).toBe(1);
 				finishRefresh.release();
-				const fresh = yield* Effect.repeat(next, {
-					until: (state) =>
-						state._tag === 'Current' && state.value[0]?.n === 2,
-				});
+				const fresh = yield* next;
 				expect(fresh).toEqual(current(2));
 				expect(
 					yield* next.pipe(Effect.timeoutOption('50 millis')),

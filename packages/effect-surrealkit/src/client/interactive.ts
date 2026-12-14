@@ -110,7 +110,7 @@ export interface TransactionClient {
 		input: BulkInput<P, K, E, C>,
 		options: Omit<
 			BulkOptions<K, ElementOf<P[K]['Type']>, E, C>,
-			'retry' | 'atomic'
+			'retry' | 'atomic' | 'onOutcome'
 		>,
 	) => Effect.Effect<
 		BulkSummary<R['Type']>,
@@ -462,8 +462,9 @@ export const makeWithTransaction =
 const contextClient = (tx: TransactionClient): Client => ({
 	run: tx.run,
 	transaction: tx.transaction,
-	bulk: (statement, input, { atomic: _atomic, retry: _retry, ...options }) =>
-		tx.bulk(statement, input, options),
+	// The scoped sender always uses the existing transaction and its retry
+	// policy. Preserve the caller's hook methods and their receiver.
+	bulk: tx.bulk,
 	pipeline: () => Effect.fail(scopeError('pipeline')),
 	withTransaction: () => Effect.fail(scopeError(name)),
 	stream: () => Stream.fail(scopeError('stream')),

@@ -35,8 +35,30 @@ jobs:
             - name: Lint
               run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
-            # The library must keep building without the `cli` feature, which is what
-            # lets a library consumer drop clap/inquire/rustls from their tree.
+            - name: Check remote library and CLI dependency boundaries
+              run: |
+                  set -euo pipefail
+                  for mode in remote mcp cli; do
+                      features=()
+                      if [[ "$mode" != remote ]]; then features=(--features "$mode"); fi
+                      cargo tree -p surrealkit --locked --no-default-features "${features[@]}" -e normal --prefix none --format '{p} {f}' > "$RUNNER_TEMP/$mode.tree"
+                  done
+                  for mode in remote mcp; do
+                      if grep -E '^(clap|inquire|surrealdb-core|surrealdb-engine-local|surrealdb-datastore) ' "$RUNNER_TEMP/$mode.tree"; then
+                          echo "Unexpected interactive or local engine dependency in $mode"
+                          exit 1
+                      fi
+                  done
+                  grep -E '^rmcp ' "$RUNNER_TEMP/mcp.tree"
+                  grep -E '^surrealdb .*[, ]jwks(,| |$)' "$RUNNER_TEMP/cli.tree"
+                  cargo check --locked -p surrealkit --lib --no-default-features
+                  cargo check --locked -p surrealkit --lib --no-default-features --features mcp
+
+            - name: Check MCP without the CLI or local engine
+              run: |
+                  cargo test --locked -p surrealkit --no-default-features --features mcp --lib --no-run
+                  cargo test --locked -p surrealkit --no-default-features --features mcp --test mcp_contract
+
             - name: Lint (library only)
               run: cargo clippy -p surrealkit --lib --no-default-features --features kv-mem --locked -- -D warnings
 

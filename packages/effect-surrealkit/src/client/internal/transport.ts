@@ -70,12 +70,20 @@ export interface TransactionHandle {
 	readonly cancel: () => PromiseLike<void>;
 }
 
+interface LiveMessage {
+	readonly action:
+		| 'CREATE'
+		| 'UPDATE'
+		| 'DELETE'
+		| 'KILLED'
+		| 'GAP'
+		| 'OVERFLOW';
+	readonly id?: unknown;
+	readonly value?: unknown;
+}
+
 export interface LiveHandle {
-	readonly messages: AsyncIterable<{
-		readonly action: 'CREATE' | 'UPDATE' | 'DELETE' | 'KILLED';
-		readonly id?: unknown;
-		readonly value?: unknown;
-	}>;
+	readonly messages: AsyncIterable<LiveMessage>;
 	readonly kill: () => PromiseLike<void>;
 }
 
@@ -88,6 +96,11 @@ export type WatchConnectionEvent =
 	| 'authentication';
 
 export type StreamFrame =
+	| {
+			readonly kind: 'rows';
+			readonly slot: number;
+			readonly values: ReadonlyArray<unknown>;
+	  }
 	| {
 			readonly kind: 'row' | 'value';
 			readonly slot: number;
@@ -119,6 +132,8 @@ export interface Transport {
 	readonly stream: (
 		request: Request,
 		signal: Signal,
+		/** Only an opting-in reader understands batches of undecoded rows. */
+		batchRows?: boolean,
 	) => AsyncIterable<StreamFrame>;
 	/** Absent when the connection cannot do it. */
 	readonly begin?: (signal: Signal) => PromiseLike<TransactionHandle>;
@@ -464,40 +479,42 @@ export const sdkTransport = (source: Runner | EffectRunner): Transport => {
 					connectionSignal,
 				);
 				signal.throwIfAborted();
-				const queue: Array<{
-					readonly action: 'CREATE' | 'UPDATE' | 'DELETE' | 'KILLED';
-					readonly id?: unknown;
-					readonly value?: unknown;
-				}> = [];
+				const queue: LiveMessage[] = [];
 				let wake: (() => void) | undefined;
 				let done = false;
 				const reader = Effect.runFork(
 					Stream.runForEach(handle.events, (event) =>
 						Effect.sync(() => {
-							if (event.action === 'GAP') return;
-							queue.push({
-								action: event.action as
-									| 'CREATE'
-									| 'UPDATE'
-									| 'DELETE',
-								id: event.id,
-								value: event.value,
-							});
+							if (event.action === 'GAP') {
+								// liveOf never restarts. Preserve a gap explicitly if a
+								// future source reports it after the buffered prefix.
+								queue.push({ action: 'GAP' });
+							} else
+								queue.push({
+									action: event.action,
+									id: event.id,
+									value: event.value,
+								});
 							wake?.();
 						}),
 					).pipe(
-						// The server's kill ends the messages with KILLED; a lost
-						// connection, or any other end, ends them as they are.
+						// Surface overflow after events the SDK already delivered.
+						// A reader must not infer continuity from a normal end.
 						Effect.onExit((exit) =>
 							Effect.sync(() => {
-								const reason = Exit.isSuccess(exit)
-									? 'killed'
-									: (
-											Cause.squash(exit.cause) as {
-												readonly reason?: unknown;
-											}
-										).reason;
-								if (reason === 'killed')
+								const failure = Exit.isFailure(exit)
+									? Cause.findErrorOption(exit.cause)
+									: Option.none();
+								if (
+									Option.isSome(failure) &&
+									failure.value.reason === 'overflow'
+								) {
+									queue.push({ action: 'OVERFLOW' });
+								} else if (
+									Exit.isSuccess(exit) ||
+									(Option.isSome(failure) &&
+										failure.value.reason === 'killed')
+								)
 									queue.push({ action: 'KILLED' });
 								done = true;
 								wake?.();
@@ -545,7 +562,7 @@ export const sdkTransport = (source: Runner | EffectRunner): Transport => {
 				throw error;
 			}
 		},
-		stream: async function* (request, signal) {
+		stream: async function* (request, signal, batchRows = false) {
 			// The value slot arrives row by row as the server sends its rows,
 			// where the connection streams; otherwise from the whole answer.
 			const part = request.parts[0];
@@ -574,11 +591,7 @@ export const sdkTransport = (source: Runner | EffectRunner): Transport => {
 				switch (chunk.kind) {
 					case 'rows':
 						if (slot === valueSlot)
-							return chunk.rows.map((value) => ({
-								kind: 'row',
-								slot,
-								value,
-							}));
+							return [{ kind: 'rows', slot, values: chunk.rows }];
 						held.set(slot, [
 							...(held.get(slot) ?? []),
 							...chunk.rows,
@@ -592,11 +605,7 @@ export const sdkTransport = (source: Runner | EffectRunner): Transport => {
 						} as const;
 						if (slot === valueSlot && Array.isArray(chunk.value))
 							return [
-								...chunk.value.map((value) => ({
-									kind: 'row' as const,
-									slot,
-									value,
-								})),
+								{ kind: 'rows', slot, values: chunk.value },
 								done,
 							];
 						return [
@@ -677,12 +686,17 @@ export const sdkTransport = (source: Runner | EffectRunner): Transport => {
 				for (;;) {
 					const next = queue.shift();
 					if (next !== undefined) {
+						// Resume only on a new pull. A rows frame may still have
+						// unread values when the caller receives it.
+						if (next.kind === 'rows' && !batchRows) {
+							for (const value of next.values)
+								yield { kind: 'row', slot: next.slot, value };
+						} else yield next;
 						if (queue.length === 0) {
 							const go = resume;
 							resume = undefined;
 							go?.();
 						}
-						yield next;
 						continue;
 					}
 					if (ended !== undefined) {
@@ -715,8 +729,11 @@ export const sdkTransport = (source: Runner | EffectRunner): Transport => {
 					continue;
 				}
 				if (slot === valueSlot && Array.isArray(answer.value)) {
-					for (const value of answer.value)
-						yield { kind: 'row', slot, value };
+					if (batchRows)
+						yield { kind: 'rows', slot, values: answer.value };
+					else
+						for (const value of answer.value)
+							yield { kind: 'row', slot, value };
 				} else {
 					yield { kind: 'value', slot, value: answer.value };
 				}
@@ -733,6 +750,8 @@ export const sdkTransport = (source: Runner | EffectRunner): Transport => {
 export const sending = <A, E extends { readonly _tag: string }>(
 	send: Effect.Effect<A, E>,
 	options: RunOptions | undefined,
+	eligible: (error: E) => boolean = (error) =>
+		error._tag === 'StatementConflict',
 ): Effect.Effect<A, E> =>
 	options?.retry === undefined
 		? send
@@ -742,6 +761,6 @@ export const sending = <A, E extends { readonly _tag: string }>(
 						unknown,
 						E
 					>,
-					while: (error: E) => error._tag === 'StatementConflict',
+					while: eligible,
 				}),
 			);
