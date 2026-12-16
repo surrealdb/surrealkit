@@ -9,7 +9,7 @@ on an existing project re-applies nothing and prunes nothing.
 
 Seven things do need attention, 1.0.0-beta.6 adds five more (8 to 12), and
 1.0.0-beta.7 two more (13 and 14), 1.0.0-beta.8 five more (15 to 19),
-1.0.0-rc.1 three more (20 to 22), 1.0.0-rc.7 two more (23 and 24), 1.0.0-rc.8 another (25), 1.0.0-rc.9 another (26), 1.0.0-rc.10 three more (27 to 29), and 1.0.0-rc.11 one more (30).
+1.0.0-rc.1 three more (20 to 22), 1.0.0-rc.7 two more (23 and 24), 1.0.0-rc.8 another (25), 1.0.0-rc.9 another (26), 1.0.0-rc.10 three more (27 to 29), 1.0.0-rc.11 one more (30), and 1.0.0-rc.12 one more (31).
 1.0.0-rc.1 needs SurrealDB 4.0 (20). Stay on
 1.0.0-beta.8 while your servers run 3.x.
 Upgrading from 0.7.0 or any 1.0 beta carries existing state forward; CI checks
@@ -762,6 +762,29 @@ mind. The [stream tests](packages/effect-surrealkit/test/stream.test.ts)
 check the timing and interruption paths. The
 [large-page tests](packages/effect-surrealkit/test/sdk-stream-page.test.ts)
 check demand, ordered output and the position of a malformed row.
+
+### 31. Source builds and generated peers (1.0.0-rc.12)
+
+Regenerate with the matching CLI and emitter. The manifests now record SDK
+alpha.13 and Effect 4.2.1. The runtime peer minimums are unchanged. Keep
+the rc.11 modules and their lockfile together if you need to roll back.
+
+For Git installs that run `prepare` and builds with tsup 9, use Node
+22.21.1 or later on 22.x, 24.11.0 or later on 24.x, or 26 or later.
+Built packages still require Node 22.21.1 or later on Node.
+
+Review authored blocks that run inside `client.transaction` or
+`pipeline` with `each: 'transaction'`. On SurrealDB 3.3.5 a nested
+`RETURN` can finish the transaction while later writes are still
+pending. The earlier writes can commit. For a branch value write
+`IF $ready { 1 } ELSE { 0 }`. Use `THROW` to reject the transaction.
+
+The client now rejects a detected early exit with `StatementScopeError`
+before dispatch, including on 4.x. It checks both branches without
+evaluating their conditions. A final value and a write output clause
+such as `UPDATE item:one SET n = 1 RETURN AFTER` remain valid. If a
+past call reported fewer results than expected, check the stored
+records before deciding whether to repeat a write.
 
 ## Opting into multiple schema modules
 

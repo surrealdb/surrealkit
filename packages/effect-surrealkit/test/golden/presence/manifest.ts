@@ -4,9 +4,9 @@
 export const manifest = {
 	store: "presence",
 	semanticDigest: "sha256:299548cede4bcbc1040fa3f1bb9310b5cbe887ac41289c1a406faee0d35d5984",
-	emitter: { name: "effect-surrealkit", version: "1.0.0-rc.11" },
+	emitter: { name: "effect-surrealkit", version: "1.0.0-rc.12" },
 	profile: { int: "safe-number", datetime: "sdk" },
-	peers: { effect: "4.2.1", surrealdb: "3.0.0-alpha.12" },
+	peers: { effect: "4.2.1", surrealdb: "3.0.0-alpha.13" },
 	source: {
 		kind: "compile",
 		modules: ["field_presence"],

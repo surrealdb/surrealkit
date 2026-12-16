@@ -2278,6 +2278,14 @@ describe.skipIf(!engineConfigured)('engine conformance', () => {
 			expect(await query('IF true { RETURN 1 }; 2;')).toStrictEqual([
 				1, 2,
 			]);
+			// Pin the engine independently of SDK transaction admission.
+			expect(
+				await query('BEGIN; IF true { RETURN 1 }; 2; COMMIT;'),
+			).toStrictEqual(
+				engine.majorVersion >= 4
+					? [undefined, 1, 2, undefined]
+					: [undefined, 1, undefined],
+			);
 			// The SDK refuses only a top-level RETURN, so it sends this.
 			const results = await within(
 				db.transaction<unknown[]>(['IF true { RETURN 1 };', '2;']),

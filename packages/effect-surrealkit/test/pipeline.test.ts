@@ -247,6 +247,141 @@ describe('pipeline result boundaries', () => {
 		]);
 	});
 
+	it('refuses early branch returns before a wrapped member or atomic batch can commit a prefix', async () => {
+		const client = fake({ first: 1, last: true });
+		const authored = (sql: string, slots = 1) =>
+			bind(
+				make({
+					name: 'first',
+					sql,
+					...(sql.startsWith('LET $a') && { defines: ['a'] }),
+					slots,
+					params: {},
+					result: Schema.Number,
+				}),
+			);
+		for (const branch of [
+			'IF true { RETURN 1 }',
+			'1 + (IF true { RETURN 1 })',
+			'LET $a: int = IF true { RETURN 1 }',
+			'LET $a = 1 + (IF true { RETURN 1 })',
+			'<int>(IF true { RETURN 1 })',
+			'math::abs((IF true { RETURN 1 }))',
+			'array::len([IF true { RETURN 1 }])',
+			'SELECT VALUE (IF true { RETURN 1 }) FROM [1]',
+			'SELECT n, (IF true { RETURN 1 }) AS val FROM probe:counter',
+			'(SELECT n, (IF true { RETURN 1 }) AS val FROM probe:counter)',
+			'SELECT n FROM probe:counter WHERE (IF true { RETURN true })',
+			'LET $a = SELECT VALUE (IF true { RETURN 1 }) FROM probe:counter',
+			'IF true { 2 + (IF true { RETURN 1 }) }',
+			'LET $a = [IF true { RETURN 1 }]',
+			'LET $a = { a: IF true { RETURN 1 } }',
+			'LET $a = [0, { a: 1, b: [IF true { RETURN 1 }] }]',
+			'IF true { [IF true { RETURN 1 }]; NONE }',
+			'(IF true { RETURN 1 })',
+			'IF true THEN (RETURN 1) END',
+			'IF true { -- skip comment\rRETURN 1 }',
+			'FOR $v IN [1] { RETURN $v }',
+			'IF true { IF false { 1 } ELSE { RETURN 1 } }',
+			'IF true { RETURN 1 }; -- trailing\n',
+		]) {
+			const bounds = [authored(branch), bind(last)] as const;
+			expect(
+				await run(Effect.flip(client.transaction(bounds))),
+			).toBeInstanceOf(StatementScopeError);
+			const member = authored(
+				branch + (branch.endsWith('\n') ? '2;' : '; 2;'),
+				2,
+			);
+			expect(
+				await run(
+					Effect.flip(
+						client.pipeline([member], { each: 'transaction' }),
+					),
+				),
+			).toBeInstanceOf(StatementScopeError);
+			expect(
+				await run(Effect.flip(client.transaction([member]))),
+			).toBeInstanceOf(StatementScopeError);
+		}
+		expect(
+			await run(
+				Effect.flip(
+					client.pipeline([authored('RETURN 1; 2;', 2)], {
+						each: 'transaction',
+					}),
+				),
+			),
+		).toBeInstanceOf(StatementScopeError);
+		expect(client.calls).toHaveLength(0);
+		const update = 'UPDATE a SET n = IF true { RETURN 1 } RETURN VALUE n';
+		expect(
+			await run(client.transaction([authored(update), bind(last)])),
+		).toEqual([1, true]);
+		expect(
+			await run(client.transaction([authored(update + '; 2;', 2)])),
+		).toEqual([1]);
+		const terminal = [
+			authored('IF true { RETURN 1 };'),
+			bind(last),
+		] as const;
+		for (const each of ['statement', 'transaction'] as const)
+			expect(await run(client.pipeline(terminal, { each }))).toEqual([
+				Result.succeed(1),
+				Result.succeed(true),
+			]);
+		for (const sql of [
+			'IF true { 1 };',
+			'IF true { 1 }; -- RETURN 1',
+			'IF true { "RETURN" };',
+			'LET $a = [IF true { 1 }];',
+			'IF true { LET $a = [IF true { RETURN 1 }]; NONE };',
+			'IF true { LET $a = { RETURN 1 }; $a };',
+			'IF true { array::map([1], |$x: int| -> int { RETURN $x }); NONE };',
+			'IF true { function() { return 1; }; NONE };',
+			'IF true { SELECT return AS name FROM t };',
+			'IF true { LET $f = |$a: int| -> int { RETURN $a }; $f(1) };',
+			'IF true { UPDATE test:one SET n = 1 RETURN NONE; 1 };',
+			'IF true { LET $f = |$a| { RETURN $a }; $f(1) };',
+		])
+			expect(
+				await run(client.transaction([authored(sql), bind(last)])),
+			).toEqual([1, true]);
+	});
+
+	it('guards authored writes before dispatch while preserving each pipeline boundary', async () => {
+		const sql =
+			'LET $first = (UPDATE probe:counter SET n = 1 RETURN NONE); IF true { RETURN NONE }; UPDATE probe:counter SET n = 2 RETURN NONE;';
+		const bound = bind(
+			make({
+				name: 'counter',
+				sql,
+				slots: 3,
+				defines: ['first'],
+				params: {},
+				result: Schema.Unknown,
+				writes: true,
+			}),
+		);
+		const { transport } = scriptedTransport({ counter: [] });
+		const send = vi.fn(transport.send);
+		const collect = vi.fn(transport.collect);
+		const client = makeWith({ ...transport, send, collect });
+		expect(
+			await run(Effect.flip(client.transaction([bound]))),
+		).toBeInstanceOf(StatementScopeError);
+		expect(
+			await run(
+				Effect.flip(client.pipeline([bound], { each: 'transaction' })),
+			),
+		).toBeInstanceOf(StatementScopeError);
+		expect(send).not.toHaveBeenCalled();
+		expect(collect).not.toHaveBeenCalled();
+		await run(client.pipeline([bound]));
+		expect(send).toHaveBeenCalledOnce();
+		expect(send.mock.calls[0]?.[0].sql).toEqual(sql);
+	});
+
 	it('refuses nested transaction controls before sending and accepts them in statement mode', async () => {
 		const client = fake({ 'own transaction': 2, last: true });
 		const bounds = [bind(opensOwnTransaction), bind(last)] as const;

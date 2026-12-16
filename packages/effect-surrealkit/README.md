@@ -6,7 +6,7 @@ that turns a SurrealKit schema document v2 into typed Effect modules, and
 typed statements built from those modules.
 
 ```sh
-npm i github:benpsnyder/surrealkit#effect-surrealkit-1.0.0-rc.11 effect@4.1.7 github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.12
+npm i github:benpsnyder/surrealkit#effect-surrealkit-1.0.0-rc.12 effect@4.1.7 github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.13
 ```
 
 Use a single SDK and Effect installation with the embedded Node engine.
@@ -23,8 +23,13 @@ synthetic page. It measures allocation during the operation. Check first
 row, completion and allocated bytes separately. No database is involved.
 
 The peers are `effect` 4.1.7 or later and `surrealdb` 3.0.0-alpha.11 or later
-(and `@surrealdb/node` 4 for the test kit's embedded engine), and the package
-needs Node 22.21.1 or later where it runs on Node.
+(and `@surrealdb/node` 4 for the test kit's embedded engine). On Node, the
+built package requires `>=22.21.1`.
+
+Git installs that run `prepare` and local builds use tsup 9. To build from
+source, use Node 22.21.1 or later on 22.x, 24.11.0 or later on 24.x, or
+26 or later. We tested the build and embedded suite on Node 22.21.1 and
+24.22.3.
 
 A statement of effect-surrealkit is also a typed statement of the SDK's
 protocol, version 1 (`"~surrealdb/statement": 1`, `text`, `bind`, `decode`,
@@ -378,7 +383,7 @@ encode instead of reaching SurrealDB (see
 an `effect-surrealkit` that exports `EmptyObject`.
 
 `manifest.ts` records under `peers` the versions the generated code is
-written and tested against, `effect` 4.2.1 and `surrealdb` 3.0.0-alpha.12
+written and tested against, `effect` 4.2.1 and `surrealdb` 3.0.0-alpha.13
 (`PEER_VERSIONS` of `effect-surrealkit/emitter`); 1.0.0-rc.6 recorded
 `effect` 4.1.7, and 1.0.0-rc.4 still recorded 4.1.5 and 2.2.2. A project
 that compares its generated files byte for byte (`surrealkit compile
@@ -2978,6 +2983,28 @@ Read back the receipt or record before deciding to replay. This outcome does
 not prove that a row changed: permissions and conditional writes can yield
 empty results.
 
+#### Returning a value inside a batch
+
+Keep a branch’s value as its final expression. For example, use
+`IF $ready { 1 } ELSE { 0 }` when more work follows. On SurrealDB
+3.3.5, `IF $ready { RETURN 1 }` can end the transaction and commit
+only the earlier writes. On 4.0.2 the same branch leaves the later
+statements reachable.
+
+For portability, `client.transaction` and a pipeline with
+`each: 'transaction'` reject a possible early branch return with
+`StatementScopeError` before sending on either version. The check
+uses the authored text, so even an untaken branch can trigger it.
+The same rule applies in an arithmetic expression, a function argument,
+a `SELECT` projection or a filter. In 3.3.5 the effect of returning
+inside a projection can depend on the input records. Prefer a branch
+value even if a test over a literal list happened to pass.
+Each wrapped pipeline member has its own transaction. A final
+`RETURN` in one member may precede the next member. A write’s
+`RETURN AFTER` clause also remains valid. Use `THROW` for a failure
+that should roll back the transaction. This scope check supplements
+testing the actual query on every supported engine.
+
 #### Several statements in one request: pipelines
 
 `pipeline` sends statements paired with their inputs by `bind` in one
@@ -3580,7 +3607,7 @@ record IDs, and nested lists and objects.
 
 | Capability | 4.0.2 embedded | 4.0.2 WebSocket | 4.0.2 HTTP | 3.3.5 WebSocket | 3.3.5 HTTP | 3.3.4 WebSocket | 3.3.4 HTTP |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| JavaScript SDK | 3.0.0-alpha.12 | 3.0.0-alpha.12 | 3.0.0-alpha.12 | 3.0.0-alpha.12 | 3.0.0-alpha.12 | 3.0.0-alpha.12 | 3.0.0-alpha.12 |
+| JavaScript SDK | 3.0.0-alpha.13 | 3.0.0-alpha.13 | 3.0.0-alpha.13 | 3.0.0-alpha.13 | 3.0.0-alpha.13 | 3.0.0-alpha.13 | 3.0.0-alpha.13 |
 | `run` | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only |
 | `transaction` | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only |
 | `pipeline`, each statement | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing |

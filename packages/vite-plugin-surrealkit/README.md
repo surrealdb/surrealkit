@@ -171,8 +171,13 @@ during builds at all.
 
 ## Testing from a checkout
 
-Use Bun 1.4.5 to install both committed locks and Node 22.21.1 or later
-to run the plugin. From this directory, build the mapper sibling first.
+The built plugin requires Node `>=22.21.1`. Both the plugin build and the
+mapper sibling's `prepare` script use tsup 9. To build from source, use
+Node 22.21.1 or later on 22.x, 24.11.0 or later on 24.x, or 26 or later.
+We tested the build and plugin suite on Node 22.21.1 and 24.22.3.
+
+Use Bun 1.4.5 to install both committed locks. From this directory, build
+the mapper sibling first.
 
 ```sh
 (cd ../effect-surrealkit && bun ci --ignore-scripts && npm run build)

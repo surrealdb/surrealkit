@@ -49,7 +49,21 @@ jobs:
                           exit 1
                       fi
                   done
-                  grep -E '^rmcp ' "$RUNNER_TEMP/mcp.tree"
+                  # Keep the standalone server and the CLI on the same stdio-only profile.
+                  # Inspect resolved features, including ones enabled by another dependency.
+                  cargo tree -p surrealkit --locked --features mcp -e normal --prefix none --format '{p} {f}' > "$RUNNER_TEMP/bundled.tree"
+                  for mode in mcp bundled; do
+                      awk '
+                          $1 == "rmcp" {
+                              found = 1
+                              if ($3 != "macros,server,transport-async-rw,transport-io") {
+                                  print "Unexpected MCP features in " FILENAME ": " $3
+                                  exit 1
+                              }
+                          }
+                          END { if (!found) exit 1 }
+                      ' "$RUNNER_TEMP/$mode.tree"
+                  done
                   grep -E '^surrealdb .*[, ]jwks(,| |$)' "$RUNNER_TEMP/cli.tree"
                   cargo check --locked -p surrealkit --lib --no-default-features
                   cargo check --locked -p surrealkit --lib --no-default-features --features mcp
