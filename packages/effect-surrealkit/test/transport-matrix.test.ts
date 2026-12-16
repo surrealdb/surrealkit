@@ -5,8 +5,6 @@ import {
 	readFileSync,
 	writeFileSync,
 } from 'node:fs';
-import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
 import { inspect } from 'node:util';
 
 import { Cause, Effect, Exit, Result, Schema, Stream } from 'effect';
@@ -47,6 +45,7 @@ import {
 	liveQueries,
 	startEngine,
 } from './engine.js';
+import { sdkVersion } from './sdk-version.js';
 
 const read = make({
 	name: 'matrix read',
@@ -123,18 +122,6 @@ const readJson = (file: URL): unknown => JSON.parse(readFileSync(file, 'utf8'));
 const readMatrix = Schema.decodeUnknownSync(matrix, {
 	onExcessProperty: 'error',
 });
-const sdkVersion = () => {
-	const entry = pathToFileURL(
-		createRequire(import.meta.url).resolve('surrealdb'),
-	);
-	return Schema.decodeUnknownSync(
-		Schema.Struct({
-			name: Schema.Literal('surrealdb'),
-			version: Schema.String,
-		}),
-	)(readJson(new URL('../package.json', entry))).version;
-};
-
 const observe = (engine: Engine) => {
 	const sdk = sdkTransport(engine.db);
 	const counts = { requests: 0, attempts: 0, serverTiming: false };

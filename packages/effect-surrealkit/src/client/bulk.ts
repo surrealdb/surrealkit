@@ -858,7 +858,15 @@ export const httpBulk = <
 	statement: Statement<P, R, T, U>,
 	input: BulkInput<P, K, E, C>,
 	options: BulkOptions<K, ElementOf<P[K]['Type']>, E, C> & HttpBulkLimits,
-) => {
+): Effect.Effect<
+	BulkSummary<R['Type']>,
+	| StatementError<T, U>
+	| BulkWriteError<T, U>
+	| StatementUnsupported
+	| TransactionOutcomeUnknown
+	| E,
+	Surreal | Capability.Endpoints | HttpQueryBudget | C
+> => {
 	const { maxRequestBytes, maxAtomicRows } = options;
 	const ordinary = captureOptions(options);
 	return Effect.flatMap(

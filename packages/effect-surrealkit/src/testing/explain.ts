@@ -138,11 +138,15 @@ const sourcesOf = (plan: unknown): ReadonlyArray<string> => {
 	return found;
 };
 
+export const canExplain = (
+	statement: Statement<Params, Codec, string, string>,
+): boolean => statement.slots === 1 && /^SELECT\s/iu.test(statement.sql.trim());
+
 const explainable = (
 	statement: Statement<Params, Codec, string, string>,
 ): string => {
 	const text = statement.sql.trim();
-	if (statement.slots !== 1 || !/^SELECT\s/iu.test(text)) {
+	if (!canExplain(statement)) {
 		throw new TypeError(
 			`\`${statement.name}\` is not a single SELECT, so the engine has no plan of it to read`,
 		);

@@ -11,7 +11,7 @@
         "@types/node": "^24.3.0",
         "ajv": "8.20.0",
         "effect": "4.2.1",
-        "surrealdb": "github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.13",
+        "surrealdb": "github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.14",
         "tsup": "^9.0.0",
         "typescript": "^5.9.2",
         "vitest": "^5.1.2",
@@ -283,7 +283,7 @@
 
     "sucrase": ["sucrase@3.35.1", "", { "dependencies": { "@jridgewell/gen-mapping": "^0.3.2", "commander": "^4.0.0", "lines-and-columns": "^1.1.6", "mz": "^2.7.0", "pirates": "^4.0.1", "tinyglobby": "^0.2.11", "ts-interface-checker": "^0.1.9" }, "bin": { "sucrase": "bin/sucrase", "sucrase-node": "bin/sucrase-node" } }, "sha512-DhuTmvZWux4H1UOnWMB3sk0sbaCVOoQZjv8u1rDoTV0HTdGem9hkAZtl4JZy8P2z4Bg0nT+YMeOFyVr4zcG5Tw=="],
 
-    "surrealdb": ["surrealdb@github:benpsnyder/surrealdb.js#618fa3f", { "dependencies": { "@surrealdb/cbor": "2.0.0-alpha.4", "uuidv7": "^1.0.1" }, "peerDependencies": { "effect": "^4.1.7", "typescript": "^5.9.0 || ^6.0.0 || ^7.0.0 || 7.1.0-beta || 7.1.1-rc" } }, "benpsnyder-surrealdb.js-618fa3f", "sha512-e/ZDxVOy/tl4cS7M+NDCE7j/rHmp0AOPhN+hf4HUrVojwnORwncGweax4/9VrtkZSlukjfwzh4JYEJFWWufycQ=="],
+    "surrealdb": ["surrealdb@github:benpsnyder/surrealdb.js#53022d0", { "dependencies": { "@surrealdb/cbor": "2.0.0-alpha.4", "uuidv7": "^1.0.1" }, "peerDependencies": { "effect": "^4.1.7", "typescript": "^5.9.0 || ^6.0.0 || ^7.0.0 || 7.1.0-beta || 7.1.1-rc" } }, "benpsnyder-surrealdb.js-53022d0", "sha512-QozJ6aNjfvyODajmQDbGwc4j0aOQYl8JLcoJXuWBgNaXShs8IH4s8JWUUb2w7xpA1q2p/PKSUv4dYF2JYdEC/A=="],
 
     "thenify": ["thenify@3.3.1", "", { "dependencies": { "any-promise": "^1.0.0" } }, "sha512-RVZSIV5IG10Hk3enotrhvz0T9em6cyHBLkH/YAZuKqd8hRkKhSfCGIcP2KUY0EPxndzANBmNllzWPwak+bheSw=="],
 

@@ -61,6 +61,11 @@ export {
 	thrown,
 	unsupported,
 } from './fake.js';
+export {
+	expectOperation,
+	expectRollback,
+	OperationExpectationError,
+} from './operation.js';
 export { conflictingSession } from './session.js';
 export {
 	StatementVerificationError,

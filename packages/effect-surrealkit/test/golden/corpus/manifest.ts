@@ -4,9 +4,9 @@
 export const manifest = {
 	store: "corpus",
 	semanticDigest: "sha256:497c2482b5f371669af7f76be3945d5523928b438da2933dd2144b03f7bf7ff1",
-	emitter: { name: "effect-surrealkit", version: "1.0.0-rc.12" },
+	emitter: { name: "effect-surrealkit", version: "1.0.0-rc.13" },
 	profile: { int: "safe-number", datetime: "sdk" },
-	peers: { effect: "4.2.1", surrealdb: "3.0.0-alpha.13" },
+	peers: { effect: "4.2.1", surrealdb: "3.0.0-alpha.14" },
 	source: {
 		kind: "compile",
 		modules: ["schema-gated/20_experimental_files.surql", "schema-gated/30_relations.v3.3.surql", "schema-gated/31_module.v4.0.surql", "schema-gated/32_named_ids.v4.0.surql", "schema/01_tables.surql", "schema/02_kinds.surql", "schema/03_ids.surql", "schema/04_fields.surql", "schema/05_declared_parent.v4.0.surql", "schema/05_nested.surql", "schema/06_references.surql", "schema/07_functions_params.surql", "schema/08_indexes_events.surql", "schema/09_access_sequences.surql", "schema/10_api_config.surql"],

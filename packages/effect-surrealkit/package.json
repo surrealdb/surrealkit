@@ -1,6 +1,6 @@
 {
 	"name": "effect-surrealkit",
-	"version": "1.0.0-rc.12",
+	"version": "1.0.0-rc.13",
 	"description": "Effect v4 schemas for SurrealDB values (SDK 3.0), an Effect emitter for SurrealKit schema documents, and typed statements built from the generated modules or analysed from .surql files",
 	"license": "Apache-2.0",
 	"type": "module",
@@ -35,6 +35,13 @@
 		"./testing": {
 			"types": "./dist/testing.d.ts",
 			"import": "./dist/testing.js"
+		},
+		"./changefeed": {
+			"browser": null,
+			"node": {
+				"types": "./dist/changefeed.d.ts",
+				"import": "./dist/changefeed.js"
+			}
 		},
 		"./mapper": {
 			"types": "./dist/mapper.d.ts",
@@ -104,7 +111,7 @@
 		"@types/node": "^24.3.0",
 		"ajv": "8.20.0",
 		"effect": "4.2.1",
-		"surrealdb": "github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.13",
+		"surrealdb": "github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.14",
 		"tsup": "^9.0.0",
 		"typescript": "^5.9.2",
 		"vitest": "^5.1.2"

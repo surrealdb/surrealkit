@@ -1,0 +1,13 @@
+DEFINE TABLE person SCHEMAFULL;
+DEFINE FIELD name ON person TYPE string;
+DEFINE TABLE doc SCHEMAFULL;
+DEFINE FIELD title ON doc TYPE string;
+DEFINE FIELD body ON doc TYPE string;
+DEFINE FIELD code ON doc TYPE string;
+DEFINE FIELD owner ON doc TYPE record<person>;
+DEFINE FIELD status ON doc TYPE 'open' | 'closed' DEFAULT 'open';
+DEFINE FIELD embedding ON doc TYPE array<float, 4>;
+DEFINE FIELD touched ON doc TYPE bool DEFAULT false;
+DEFINE ANALYZER simple TOKENIZERS blank, class FILTERS lowercase, ascii, snowball(english) COMMENT 'plain text';
+DEFINE INDEX ft_body ON doc FIELDS body FULLTEXT ANALYZER simple BM25(1.2, 0.75) HIGHLIGHTS;
+DEFINE INDEX hnsw_embedding ON doc FIELDS embedding HNSW DIMENSION 4 DIST COSINE TYPE F32 EFC 150 M 12;

@@ -9,7 +9,7 @@ on an existing project re-applies nothing and prunes nothing.
 
 Seven things do need attention, 1.0.0-beta.6 adds five more (8 to 12), and
 1.0.0-beta.7 two more (13 and 14), 1.0.0-beta.8 five more (15 to 19),
-1.0.0-rc.1 three more (20 to 22), 1.0.0-rc.7 two more (23 and 24), 1.0.0-rc.8 another (25), 1.0.0-rc.9 another (26), 1.0.0-rc.10 three more (27 to 29), 1.0.0-rc.11 one more (30), and 1.0.0-rc.12 one more (31).
+1.0.0-rc.1 three more (20 to 22), 1.0.0-rc.7 two more (23 and 24), 1.0.0-rc.8 another (25), 1.0.0-rc.9 another (26), 1.0.0-rc.10 three more (27 to 29), 1.0.0-rc.11 one more (30), 1.0.0-rc.12 one more (31), and 1.0.0-rc.13 one more (32).
 1.0.0-rc.1 needs SurrealDB 4.0 (20). Stay on
 1.0.0-beta.8 while your servers run 3.x.
 Upgrading from 0.7.0 or any 1.0 beta carries existing state forward; CI checks
@@ -785,6 +785,25 @@ evaluating their conditions. A final value and a write output clause
 such as `UPDATE item:one SET n = 1 RETURN AFTER` remain valid. If a
 past call reported fewer results than expected, check the stored
 records before deciding whether to repeat a write.
+
+### 32. Checked operations and optional changefeed reads (1.0.0-rc.13)
+
+Regenerate the schema and modules together. The emitter records SDK
+alpha.14 and Effect 4.2.1. Runtime peer minimums stay unchanged. Use a
+branch value in a transaction that needs to continue after the branch.
+SDK alpha.14 can reject an early return on older servers before sending.
+
+Use `expectOperation` and `expectRollback` from `effect-surrealkit/testing`
+with a disposable database. A successful ordinary write persists. The
+[linked-search example](examples/linked-search/README.md) compares single
+and multiple requests and checks ordered results and query plans.
+
+For a server-side projection, `effect-surrealkit/changefeed` requires
+SurrealDB 4.0.2, an authorized reader and a retained bigint checkpoint.
+Commit each batch and its next checkpoint atomically. On continuity loss
+stop and rebuild the projection and checkpoint under a new generation.
+A LIVE reconnect alone cannot recover missed changes. To return to rc.12,
+stop polling first and restore the old generated modules and lockfile.
 
 ## Opting into multiple schema modules
 

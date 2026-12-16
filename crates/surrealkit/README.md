@@ -12,7 +12,7 @@ The library is useful when you want schema management to happen inside your proc
 
 ```toml
 [dependencies]
-surrealkit = { git = "https://github.com/benpsnyder/surrealkit", tag = "surrealkit-1.0.0-rc.12" }
+surrealkit = { git = "https://github.com/benpsnyder/surrealkit", tag = "surrealkit-1.0.0-rc.13" }
 ```
 
 ---
@@ -31,7 +31,7 @@ in the same build. Select a storage engine when you actually embed one.
 
 ```toml
 [dependencies]
-surrealkit = { git = "https://github.com/benpsnyder/surrealkit", tag = "surrealkit-1.0.0-rc.12", default-features = false, features = ["kv-mem"] }
+surrealkit = { git = "https://github.com/benpsnyder/surrealkit", tag = "surrealkit-1.0.0-rc.13", default-features = false, features = ["kv-mem"] }
 ```
 
 Storage engines: `kv-mem` (default), `kv-surrealkv`, and `embedded` for both. Remote connections over HTTP need no feature.
@@ -42,7 +42,7 @@ does not imply `cli`, so you can embed the server without enabling command-line 
 
 ```toml
 [dependencies]
-surrealkit = { git = "https://github.com/benpsnyder/surrealkit", tag = "surrealkit-1.0.0-rc.12", default-features = false, features = ["mcp"] }
+surrealkit = { git = "https://github.com/benpsnyder/surrealkit", tag = "surrealkit-1.0.0-rc.13", default-features = false, features = ["mcp"] }
 ```
 
 ```rust,ignore
@@ -151,7 +151,7 @@ SurrealKit works against an in-process SurrealDB such as `mem://` or `surrealkv:
 
 ```toml
 [dependencies]
-surrealkit = { git = "https://github.com/benpsnyder/surrealkit", tag = "surrealkit-1.0.0-rc.12" }
+surrealkit = { git = "https://github.com/benpsnyder/surrealkit", tag = "surrealkit-1.0.0-rc.13" }
 surrealdb = { version = "4", features = ["kv-surrealkv"] }
 ```
 

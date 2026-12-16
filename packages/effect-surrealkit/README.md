@@ -6,7 +6,7 @@ that turns a SurrealKit schema document v2 into typed Effect modules, and
 typed statements built from those modules.
 
 ```sh
-npm i github:benpsnyder/surrealkit#effect-surrealkit-1.0.0-rc.12 effect@4.1.7 github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.13
+npm i github:benpsnyder/surrealkit#effect-surrealkit-1.0.0-rc.13 effect@4.1.7 github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.14
 ```
 
 Use a single SDK and Effect installation with the embedded Node engine.
@@ -383,7 +383,7 @@ encode instead of reaching SurrealDB (see
 an `effect-surrealkit` that exports `EmptyObject`.
 
 `manifest.ts` records under `peers` the versions the generated code is
-written and tested against, `effect` 4.2.1 and `surrealdb` 3.0.0-alpha.13
+written and tested against, `effect` 4.2.1 and `surrealdb` 3.0.0-alpha.14
 (`PEER_VERSIONS` of `effect-surrealkit/emitter`); 1.0.0-rc.6 recorded
 `effect` 4.1.7, and 1.0.0-rc.4 still recorded 4.1.5 and 2.2.2. A project
 that compares its generated files byte for byte (`surrealkit compile
@@ -3471,6 +3471,70 @@ was about 183 MiB and 256 MiB on embedded 4.0.1 with SurrealKV, and 168 MiB
 and 293 MiB for the client on WebSocket 3.3.4. Streaming provides early
 row delivery without a memory bound.
 
+#### Polling a server changefeed
+
+A Node worker can import `effect-surrealkit/changefeed` to recover one complete
+table commit per call. Use NodeNext resolution or a server bundler that selects
+the `node` export condition. The browser entry and live queries are unchanged.
+Only SurrealDB 4.0.2 is admitted. Some 3.x servers return only the anchor when
+another table changed, even with later commits available. An unsupported version
+fails before loading storage. Nothing changes the connection or switches modes.
+
+Each successful poll uses one bounded history query and three version requests.
+The reader checks the version before loading the checkpoint, after that load
+and before returning idle or attempting a commit. A version change observed
+at those points stops the poll. These checks cannot detect a replacement at
+the same version or a switch away and back between observations. The host
+must track the deployment generation and fence the commit atomically.
+
+Pair a generated table with its definition from the same decoded schema
+document. The caller owns a dedicated, authorized SDK session and the schedule.
+For example, given a generated `ViewerTable`, a `FeedScope`, its current lease
+and an implementation of `CheckpointStore<typeof ViewerTable>`:
+
+```ts
+import { poll } from "effect-surrealkit/changefeed";
+
+const step = poll(
+    { table: ViewerTable, definition, scope, current: currentLease },
+    store,
+);
+const progress = await sdk.runEffect(step);
+```
+
+The deployment must enable a changefeed and choose retention. Start only from
+an independently verified snapshot boundary or an explicitly approved retained
+stamp. Use `checkpoint(scope, ViewerTable, stamp)` with the exact bigint from
+that table and persist its result with the initial projection. The helper
+validates representation. It cannot establish snapshot consistency or retention.
+A missing checkpoint fails with `uninitialized`. There is no implicit latest
+position. Recreating a table can leave old history visible. Rotate the generation
+after a restore, feed change or recreation.
+
+Use opaque, non-secret scope identifiers. The host must verify endpoint,
+principal, policy, schema digest, generation and consumer on every lease check.
+Return `undefined` when authority lapses. The reader also checks the SDK
+namespace and database. A system reader can receive rows a record user cannot
+select. Keep full rows and delete originals inside the trusted projection.
+Authorize downstream reads separately.
+
+The query re-reads the stored stamp inclusively with a limit of two groups.
+A matching anchor alone yields `idle`. A missing anchor fails with
+`continuity`. Stop and reconcile against a verified snapshot on lost continuity
+or schema changes. Gaps in the numeric stamps alone carry no meaning.
+Generated codecs decode all changes before delivery. Creates and updates are
+upserts. With `INCLUDE ORIGINAL` the worker consumes the current row on an
+update and validates the original row on a deletion. The inverse update patch
+is not exposed. Groups cover one table only.
+
+In `commit`, fence the lease and compare the stored checkpoint to `previous`.
+Apply the whole group and save `next` in one transaction. Return `conflict`
+without applying anything if the comparison fails. For external actions, use a
+transactional outbox and deduplicate by partition, stamp and ordinal. Reload
+after interruption or an unknown commit outcome. Bound each call with an Effect
+deadline, serialize calls and back off on transient transport errors. SDK errors
+including denial and expired authentication propagate without credential changes.
+
 #### Live queries
 
 `live(table)` builds a typed `LIVE SELECT` over a table descriptor or a
@@ -3607,7 +3671,7 @@ record IDs, and nested lists and objects.
 
 | Capability | 4.0.2 embedded | 4.0.2 WebSocket | 4.0.2 HTTP | 3.3.5 WebSocket | 3.3.5 HTTP | 3.3.4 WebSocket | 3.3.4 HTTP |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| JavaScript SDK | 3.0.0-alpha.13 | 3.0.0-alpha.13 | 3.0.0-alpha.13 | 3.0.0-alpha.13 | 3.0.0-alpha.13 | 3.0.0-alpha.13 | 3.0.0-alpha.13 |
+| JavaScript SDK | 3.0.0-alpha.14 | 3.0.0-alpha.14 | 3.0.0-alpha.14 | 3.0.0-alpha.14 | 3.0.0-alpha.14 | 3.0.0-alpha.14 | 3.0.0-alpha.14 |
 | `run` | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only |
 | `transaction` | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only |
 | `pipeline`, each statement | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing |
@@ -3976,8 +4040,40 @@ const test = Effect.gen(function* () {
 | `checkConstraintErrors` | An effect over `SurrealClient` that defines the table `effect_surrealkit_constraint_check` with a unique index, writes a duplicate value and an id that exists, removes the table, and returns `{ indexConflict, recordExists, got }`: whether each failed as `StatementIndexConflict` and `StatementRecordExists`, and the tag each failed with. Run it against a disposable database on a new engine version before relying on the two errors. |
 | `indexConflict(index)`, `recordExists()` | A duplicate on the unique index `index`, and a record id that exists, as SurrealDB reports them: `StatementIndexConflict` for a statement that declares `index` (otherwise `StatementRequestError`), and `StatementRecordExists`. |
 | `events(list)`, `unsupported(feature)` | Script a live subscription's events or a feature refusal, such as `{ begin: unsupported('interactive transaction') }`. |
+| `expectOperation(bound, expected, plan?)` | Run one `bind(statement, input)` through the current client and compare its decoded result by the statement codec's equivalence. Optional `{ index, expected: 'used' }` or `'unused'` plans a single SELECT with the same bindings first. |
+| `expectRollback(write, expected, observe, { before, during })` | Observe the baseline, check a provisional write and a distinct observation in the transaction, request cancellation and read the baseline again. Both operations are bound. Declare `writes: true` on the mutation and `writes: false` on the observation. |
 | `verifyStatements({ scopes, schema?, holes?, timeoutSeconds? })` | Sends each complete authored text once, with no bindings, to a discarded in-memory engine after the schema files, and fails with a `StatementVerificationError` on a parse error, a result count other than the analyzer's `slots`, or a text that does not finish within the timeout; what `statements --verify` runs. See [Checking texts on an engine](#checking-texts-on-an-engine---verify). |
 | `conflictingSession(session, { marker, times })` | Wraps an SDK session, injecting a transaction conflict into the first `times` sent requests with matching text. Returns the wrapped `session` and the `matched.count` readback. |
+
+For a generated `.surql` part, use `sequence(part).define(...)` and
+`bind` with actual inputs. Use a disposable database with trusted test
+statements. Unlike `verifyStatements`, these assertions use the client you
+supply and execute the query. Ordinary writes persist. The examples assume
+a fixture with one visible row and one restricted row.
+
+```ts
+import { bind, SurrealClient } from 'effect-surrealkit/client';
+import { expectOperation, expectRollback } from 'effect-surrealkit/testing';
+
+const visible = bind(byCode, { code: 'visible' });
+const hidden = bind(byCode, { code: 'hidden' });
+const testOperations = Effect.gen(function* () {
+  yield* expectOperation(visible, [4], { index: 'probe_code', expected: 'used' });
+  yield* expectOperation(hidden, [8]);
+  const user = yield* recordUser({ access: 'user', variables: { marker: 'fixture' } });
+  yield* expectOperation(hidden, []).pipe(Effect.provideService(SurrealClient, user.client));
+  yield* expectRollback(bind(increment, { amount: 3 }), 7, visible, {
+    before: [4], during: [7],
+  });
+}).pipe(Effect.scoped, Effect.provide(memoryLayer({ schema })));
+```
+
+An `OperationExpectationError` names the phase and statement. Binding,
+decoding, transaction and index errors keep their existing types. The
+rollback assertion requires an interactive transport. HTTP reports
+`StatementUnsupported`. A successful readback establishes the observed
+state only. The client's cancellation acknowledgement is best effort.
+See `test/operation-engine.test.ts` for the fixtures and transport checks.
 
 `expectIndex` runs the statement with `EXPLAIN` appended, which plans it
 without running it. SurrealDB 3.3 and 4.0 answer with the same plan format, a

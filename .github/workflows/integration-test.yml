@@ -42,6 +42,9 @@ jobs:
                 # latest 4.x release.
                 surrealdb: ["v4.0.2"]
         env:
+            # Keep compiler flags consistent across the CLI build and Cargo tests.
+            CARGO_INCREMENTAL: 0
+            RUSTFLAGS: "-C debuginfo=0"
             SURREALKIT_TEST_BASE_URL: http://127.0.0.1:8000
             SURREALDB_FOLDER: ${{ github.workspace }}/database
             SURREALDB_HOST: ws://127.0.0.1:8000
@@ -107,14 +110,14 @@ jobs:
               with:
                   toolchain: 1.95.0
 
+            # Build the CLI and auth test together so Cargo unifies dependency
+            # features, including tokio/test-util from the test dependencies.
             - name: Build surrealkit (debug)
-              env:
-                  CARGO_INCREMENTAL: 0
-                  RUSTFLAGS: "-C debuginfo=0"
               run: |
                 cargo build \
                     --manifest-path crates/surrealkit/Cargo.toml \
                     --bin surrealkit \
+                    --test auth_levels \
                     --no-default-features \
                     --features cli \
                     --locked
@@ -153,10 +156,7 @@ jobs:
             # Exercises connect() for real against root, namespace and database
             # auth levels. These skip silently when the URL is unset.
             - name: Run auth-level integration tests
-              # Same feature set as the build step above, so this reuses that
-              # compilation rather than resolving surrealdb's features differently
-              # and rebuilding it. auth_levels needs a live server (mem:// disables
-              # auth), so it needs no storage-engine feature.
+              # Run the prebuilt test against the live server with auth enabled.
               run: |
                 cargo test \
                     --manifest-path crates/surrealkit/Cargo.toml \

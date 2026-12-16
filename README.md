@@ -28,14 +28,14 @@ Prebuilt binaries are published for:
 - **macOS**: `aarch64-apple-darwin` (Apple Silicon), `x86_64-apple-darwin` (Intel)
 - **Windows**: `x86_64-pc-windows-msvc`
 
-### Installing 1.0.0-rc.12
+### Installing 1.0.0-rc.13
 
 The commands above install the upstream release. Build this fork's CLI
 from its source tag with the locked dependencies. See the
 [streaming and generation changes](MIGRATING.md#30-streaming-and-generated-peers-100-rc11).
 
 ```sh
-cargo install --git https://github.com/benpsnyder/surrealkit --tag surrealkit-1.0.0-rc.12 --locked surrealkit
+cargo install --git https://github.com/benpsnyder/surrealkit --tag surrealkit-1.0.0-rc.13 --locked surrealkit
 surrealkit --version
 ```
 

@@ -42,6 +42,7 @@ import {
 } from './engine.js';
 import { IdIntTable } from './golden/corpus/index.js';
 import { openRecordSession } from './record-session.js';
+import { sdkVersion } from './sdk-version.js';
 
 if (!engineConfigured) {
 	console.warn(
@@ -2286,15 +2287,28 @@ describe.skipIf(!engineConfigured)('engine conformance', () => {
 					? [undefined, 1, 2, undefined]
 					: [undefined, 1, undefined],
 			);
-			// The SDK refuses only a top-level RETURN, so it sends this.
-			const results = await within(
+			// Alpha.14 checks nested exits unless a 4.x handshake permits them.
+			const managed = within(
 				db.transaction<unknown[]>(['IF true { RETURN 1 };', '2;']),
 			);
-			if (engine.majorVersion >= 4) {
-				expect(results).toStrictEqual([1, 2]);
+			const legacy = [
+				'3.0.0-alpha.11',
+				'3.0.0-alpha.12',
+				'3.0.0-alpha.13',
+			].includes(sdkVersion());
+			if (
+				!legacy &&
+				(engine.majorVersion < 4 || engine.transport === 'embedded')
+			) {
+				await expect(managed).rejects.toMatchObject({
+					_tag: 'SurrealEncodeError',
+					path: 'queries[0]',
+					cause: { reason: 'return-before-end', index: 0 },
+				});
 			} else {
-				// What follows is skipped, and its result is missing.
-				expect(results).toStrictEqual([1]);
+				expect(await managed).toStrictEqual(
+					engine.majorVersion >= 4 ? [1, 2] : [1],
+				);
 			}
 			// A branch's last expression is its value on both, in a transaction too.
 			expect(
