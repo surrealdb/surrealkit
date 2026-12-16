@@ -1,0 +1,10 @@
+DEFINE TABLE ticket TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD id ON ticket TYPE string;
+DEFINE FIELD code ON ticket TYPE string READONLY VALUE record::id(id);
+DEFINE FIELD mirror ON ticket COMPUTED record::id(id);
+DEFINE FIELD other ON ticket TYPE string;
+DEFINE INDEX by_other ON ticket FIELDS other UNIQUE;
+DEFINE TABLE pair TYPE NORMAL SCHEMAFULL;
+DEFINE FIELD id ON pair TYPE [string, int];
+DEFINE FIELD city ON pair TYPE string READONLY VALUE record::id(id)[0];
+DEFINE FIELD serial ON pair COMPUTED record::id(id)[1];

@@ -1,4 +1,4 @@
-import { Schedule, Schema } from 'effect';
+import { Effect, Schedule, Schema } from 'effect';
 
 import { bind, type TransactionClient } from '../../src/client/index.js';
 import { make } from '../../src/statement/index.js';
@@ -15,6 +15,7 @@ const list = make({
 	params: { values: Schema.Array(Schema.Number) },
 	result: Schema.Array(Schema.Number),
 });
+const onEnd = () => Effect.void;
 const retry = Schedule.recurs(1);
 
 export const forbidden = (tx: TransactionClient) => {
@@ -34,6 +35,8 @@ export const forbidden = (tx: TransactionClient) => {
 	tx.transaction([bind(scalar)], { retry });
 	// @ts-expect-error [interactive-no-bulk-retry] bulk chunks cannot retry inside a transaction
 	tx.bulk(list, { values: [1] }, { over: 'values', retry });
+	// @ts-expect-error [interactive-no-bulk-outcome] only the transaction opener observes the final outcome
+	tx.bulk(list, { values: [1] }, { over: 'values', onOutcome: onEnd });
 	// @ts-expect-error [interactive-no-bulk-atomic] bulk is already atomic inside a transaction
 	tx.bulk(list, { values: [1] }, { over: 'values', atomic: false });
 };

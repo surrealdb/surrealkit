@@ -153,3 +153,188 @@ fn a_contradictory_typegen_config_fails_before_connecting() {
 	assert!(!ok);
 	assert!(text.contains("127.0.0.1:1"), "expected to get as far as connecting: {text}");
 }
+
+#[cfg(feature = "kv-mem")]
+mod document_parity {
+	use std::path::Path;
+	use std::process::Output;
+
+	use serde_json::Value;
+	use tempfile::TempDir;
+
+	use super::*;
+
+	fn cli(root: &Path, host: &str, args: &[&str]) -> Output {
+		Command::new(env!("CARGO_BIN_EXE_surrealkit"))
+			.current_dir(root)
+			.env_remove("SURREAL_KIT_JSON")
+			.args(["--host", host, "--ns", "sample", "--db", "catalog", "--folder", "database"])
+			.args(args)
+			.output()
+			.expect("run typegen")
+	}
+
+	fn success(out: Output) -> Vec<u8> {
+		assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+		out.stdout
+	}
+
+	fn rejected_json(out: Output, expected: &str) {
+		assert!(!out.status.success());
+		assert!(out.stdout.is_empty());
+		let err: Value = serde_json::from_slice(&out.stderr).expect("one JSON error");
+		assert!(err["message"].as_str().is_some_and(|s| s.contains(expected)), "{err}");
+	}
+
+	#[test]
+	fn json_stdout_and_files_agree_on_the_configured_document() {
+		for version in [1, 2] {
+			let dir = TempDir::new().expect("project");
+			let root = dir.path();
+			let json = root.join("catalog.json");
+			let ts = root.join("interfaces.ts");
+			fs::write(
+				root.join("surrealkit.toml"),
+				format!("[typegen]\nschema_version = {version}\ngenerated_at = false\njson = 'catalog.json'\ntypescript = 'interfaces.ts'\n"),
+			)
+			.expect("config");
+			let dry = success(cli(root, "mem://", &["typegen", "--json"]));
+			assert!(!json.exists() && !ts.exists());
+			let doc: Value = serde_json::from_slice(&dry).expect("one document");
+			assert_eq!(doc["version"], version);
+			assert!(doc.get("generatedAt").is_none());
+			let stdout = success(cli(root, "mem://", &["typegen", "--stdout"]));
+			assert!(!json.exists());
+			let types = fs::read(&ts).expect("stdout still writes TypeScript");
+			fs::remove_file(&ts).expect("remove first types");
+			success(cli(root, "mem://", &["typegen"]));
+			assert_eq!(fs::read(&ts).expect("types"), types);
+			assert_eq!(fs::read(&json).expect("JSON"), stdout);
+			assert_eq!(stdout, dry);
+		}
+	}
+
+	#[test]
+	fn json_honors_the_timestamp_flag_and_rejects_invalid_config() {
+		let dir = TempDir::new().expect("project");
+		let root = dir.path();
+		let dry =
+			success(cli(root, "mem://", &["--json", "typegen", "--no-generated-at", "--compact"]));
+		let doc: Value = serde_json::from_slice(&dry).expect("compact JSON");
+		assert!(doc.get("generatedAt").is_none());
+		for (config, message) in [
+			("[typegen.acknowledge]\nunrecognized = ' '", "has no reason"),
+			("[typegen]\nschema_version = 3", "is not supported"),
+		] {
+			fs::write(root.join("surrealkit.toml"), config).expect("config");
+			rejected_json(cli(root, "mem://", &["typegen", "--json"]), message);
+		}
+		assert!(!root.join("database/types/schema.json").exists());
+	}
+
+	#[cfg(feature = "kv-surrealkv")]
+	#[test]
+	fn strict_json_refuses_diagnostics_until_acknowledged() {
+		let dir = TempDir::new().expect("project");
+		let root = dir.path();
+		let host = "surrealkv://./data";
+		fs::write(
+			root.join("schema.surql"),
+			"DEFINE TABLE shape SCHEMAFULL; DEFINE FIELD plain ON shape TYPE object;",
+		)
+		.expect("schema");
+		success(cli(root, host, &["apply", "schema.surql"]));
+		let config = root.join("surrealkit.toml");
+		let base = "[typegen]\nschema_version = 2\nstrict = true\n";
+		fs::write(&config, base).expect("config");
+		rejected_json(cli(root, host, &["typegen", "--json"]), "object-without-fields");
+		fs::write(
+			&config,
+			format!(
+				"{base}[typegen.acknowledge]\nobject-without-fields = 'empty object by design'\n"
+			),
+		)
+		.expect("acknowledgment");
+		let bytes = success(cli(root, host, &["typegen", "--json"]));
+		let doc: Value = serde_json::from_slice(&bytes).expect("accepted JSON");
+		assert_eq!(doc["diagnostics"][0]["code"], "object-without-fields");
+		let output = root.join("database/types/schema.json");
+		assert!(!output.exists());
+		success(cli(root, host, &["typegen"]));
+		assert_eq!(fs::read(output).expect("written JSON"), bytes);
+	}
+	#[test]
+	fn nested_project_output_paths_belong_to_the_config_unless_overridden() {
+		let project = TempDir::new().expect("project");
+		let root = project.path();
+		let here = root.join("nested");
+		let schema = here.join("database/schema");
+		fs::create_dir_all(&schema).expect("schema folder");
+		fs::write(schema.join("item.surql"), "DEFINE TABLE item SCHEMAFULL;").expect("schema");
+		fs::write(
+			root.join("surrealkit.toml"),
+			"[typegen]\nschema_version = 2\njson = 'generated/catalog.json'\ntypescript = 'generated/model.ts'\n",
+		).expect("config");
+		let dry = success(cli(&here, "mem://", &["typegen", "--json"]));
+		assert_eq!(serde_json::from_slice::<Value>(&dry).expect("document")["version"], 2);
+		assert!(!root.join("generated").exists());
+		let json = root.join("generated/catalog.json");
+		let ts = root.join("generated/model.ts");
+		for command in ["typegen", "compile", "sync"] {
+			success(cli(&here, "mem://", &[command]));
+			let written = fs::read(&json).expect("project JSON");
+			assert_eq!(serde_json::from_slice::<Value>(&written).expect("document")["version"], 2);
+			if command == "typegen" {
+				assert_eq!(written, dry);
+			}
+			fs::remove_file(&json).expect("reset project JSON");
+			fs::remove_file(&ts).expect("reset project types");
+			assert!(!here.join("generated").exists());
+		}
+		success(cli(
+			&here,
+			"mem://",
+			&["typegen", "--out", "local.json", "--typescript", "local.ts"],
+		));
+		assert!(here.join("local.json").is_file() && here.join("local.ts").is_file());
+		assert!(!json.exists() && !ts.exists());
+	}
+
+	#[test]
+	fn nested_cli_requires_the_project_root_for_configured_commands() {
+		let project = TempDir::new().expect("project");
+		let root = project.path();
+		let here = root.join("nested");
+		let schema = here.join("database/schema");
+		fs::create_dir_all(&schema).expect("folder");
+		fs::write(schema.join("item.surql"), "DEFINE TABLE item SCHEMAFULL;").expect("schema");
+		// Neither empty fixture can execute a program. Check the directory decision first.
+		for settings in [
+			"[typegen.emit.example]\ncommand = []\nout = 'generated'",
+			"typescript = 'generated/model.ts'\nformat = ' '",
+		] {
+			fs::write(
+				root.join("surrealkit.toml"),
+				format!("[typegen]\nschema_version = 2\n{settings}\n"),
+			)
+			.expect("config");
+			let dry = success(cli(&here, "mem://", &["typegen", "--json"]));
+			assert_eq!(serde_json::from_slice::<Value>(&dry).expect("document")["version"], 2);
+			success(cli(&here, "mem://", &["sync", "--dry-run"]));
+			for args in [
+				&["typegen"][..],
+				&["typegen", "--stdout"][..],
+				&["typegen", "--check"][..],
+				&["typegen", "--from", "missing.json"][..],
+				&["compile"][..],
+				&["sync"][..],
+			] {
+				let out = cli(&here, "mem://", args);
+				let text = String::from_utf8_lossy(&out.stderr);
+				assert!(!out.status.success() && text.contains("project root"), "{args:?} {text}");
+			}
+			assert!(!root.join("generated").exists() && !here.join("generated").exists());
+			assert!(!here.join("database/types").exists());
+		}
+	}
+}

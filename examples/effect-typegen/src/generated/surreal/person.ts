@@ -52,16 +52,16 @@ export type PersonVisibleEncoded = typeof PersonVisible.Encoded;
 
 /** Input for `CREATE person CONTENT` / `INSERT`. The record id is an operation argument. */
 export const PersonCreate = Schema.Struct({
-	age: Schema.optionalKey(PersonFields.age),
-	balance: Schema.optionalKey(PersonFields.balance),
+	age: SurrealSchema.createKey(PersonFields.age),
+	balance: SurrealSchema.createKey(PersonFields.balance),
 	bio: PersonFields.bio,
-	created_at: Schema.optionalKey(PersonFields.created_at),
+	created_at: SurrealSchema.createKey(PersonFields.created_at),
 	email: PersonFields.email,
 	name: PersonFields.name,
-	nickname: Schema.optionalKey(PersonFields.nickname),
-	role: Schema.optionalKey(PersonFields.role),
-	tags: Schema.optionalKey(PersonFields.tags),
-	updated_at: Schema.optionalKey(PersonFields.updated_at),
+	nickname: SurrealSchema.createKey(PersonFields.nickname),
+	role: SurrealSchema.createKey(PersonFields.role),
+	tags: SurrealSchema.createKey(PersonFields.tags),
+	updated_at: SurrealSchema.createKey(PersonFields.updated_at),
 });
 export type PersonCreate = typeof PersonCreate.Type;
 export type PersonCreateEncoded = typeof PersonCreate.Encoded;

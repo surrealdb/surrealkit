@@ -36,6 +36,8 @@ export const EmitterOptions = Schema.Struct({
 	store: Schema.String.check(
 		Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9_.:-]*$/),
 	),
+	/** Emit a schema-checked store Layer over an existing Surreal service. */
+	layer: Schema.optionalKey(Schema.Boolean),
 	/** Integer profile. Default `"safe-number"`. */
 	int: Schema.optionalKey(IntProfile),
 	/** Datetime profile. Default `"sdk"`. */

@@ -6,12 +6,13 @@ name: Integration Test
 # rollout id was parsed as a --target name and every rollout subcommand failed
 # before connecting, with nothing in CI to catch it.
 #
-# Branches are tested through their pull request; pushes run only on main, so a
+# Branches are tested through their pull request; pushes run on main and v1-effect, so a
 # commit on a PR branch does not run this twice.
 on:
     push:
         branches:
             - main
+            - v1-effect
         paths: &integration_paths
             - "Cargo.toml"
             - "examples/testing/**"
@@ -37,9 +38,13 @@ jobs:
             fail-fast: false
             matrix:
                 # SurrealKit 1.0.0-rc.1 needs SurrealDB 4.0 and refuses a 3.x server;
-                # the upgrade job below covers state written on 3.x.
-                surrealdb: ["v4.0.0"]
+                # the upgrade job below covers state written on 3.x. 4.0.2 is the
+                # latest 4.x release.
+                surrealdb: ["v4.0.2"]
         env:
+            # Keep compiler flags consistent across the CLI build and Cargo tests.
+            CARGO_INCREMENTAL: 0
+            RUSTFLAGS: "-C debuginfo=0"
             SURREALKIT_TEST_BASE_URL: http://127.0.0.1:8000
             SURREALDB_FOLDER: ${{ github.workspace }}/database
             SURREALDB_HOST: ws://127.0.0.1:8000
@@ -64,6 +69,18 @@ jobs:
                 command: start --user root --pass secret memory
                 ports:
                     - 8000:8000
+            # Only the schema reader is tested on 3.x. Use separate engines so
+            # each report sees the capabilities that produced it.
+            corpus_default:
+                image: surrealdb/surrealdb:v3.3.5
+                command: start --user root --pass secret memory
+                ports:
+                    - 8001:8000
+            corpus_experimental:
+                image: surrealdb/surrealdb:v3.3.5
+                command: start --user root --pass secret --allow-experimental=files,surrealism memory
+                ports:
+                    - 8002:8000
         steps:
             - name: Verify root signin works
               shell: bash
@@ -93,14 +110,14 @@ jobs:
               with:
                   toolchain: 1.95.0
 
+            # Build the CLI and auth test together so Cargo unifies dependency
+            # features, including tokio/test-util from the test dependencies.
             - name: Build surrealkit (debug)
-              env:
-                  CARGO_INCREMENTAL: 0
-                  RUSTFLAGS: "-C debuginfo=0"
               run: |
                 cargo build \
                     --manifest-path crates/surrealkit/Cargo.toml \
                     --bin surrealkit \
+                    --test auth_levels \
                     --no-default-features \
                     --features cli \
                     --locked
@@ -139,10 +156,7 @@ jobs:
             # Exercises connect() for real against root, namespace and database
             # auth levels. These skip silently when the URL is unset.
             - name: Run auth-level integration tests
-              # Same feature set as the build step above, so this reuses that
-              # compilation rather than resolving surrealdb's features differently
-              # and rebuilding it. auth_levels needs a live server (mem:// disables
-              # auth), so it needs no storage-engine feature.
+              # Run the prebuilt test against the live server with auth enabled.
               run: |
                 cargo test \
                     --manifest-path crates/surrealkit/Cargo.toml \
@@ -172,6 +186,21 @@ jobs:
                     --no-default-features \
                     --features cli,kv-mem \
                     --locked
+
+            - name: Compare 3.3.5 introspection and both capability reports
+              shell: bash
+              run: |
+                set -euo pipefail
+                for pair in 8001:0 8002:1; do
+                    port="${pair%:*}"
+                    export SURREALKIT_TEST_EXPERIMENTAL="${pair#*:}"
+                    export SURREALKIT_TEST_URL="ws://127.0.0.1:$port"
+                    curl -fsS "http://127.0.0.1:$port/version" | grep -Fx 'surrealdb-3.3.5'
+                    cargo test --manifest-path crates/surrealkit/Cargo.toml \
+                        --lib --no-default-features --features cli,kv-mem --locked \
+                        a_live_engine_agrees_with_its_snapshot_v2 | tee "$RUNNER_TEMP/corpus-$port.log"
+                    grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/corpus-$port.log"
+                done
 
             # A feature dropped from the step above compiles those checks out, and
             # the step still passes; a live test that finds no server returns
@@ -217,9 +246,9 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                # The minimum supported server, which is also the embedded engine's
-                # version.
-                surrealdb: ["v4.0.0"]
+                # The latest release of SurrealDB 4.0, the minor SurrealKit needs and
+                # the embedded engine's.
+                surrealdb: ["v4.0.2"]
         env:
             SURREALDB_HOST: ws://127.0.0.1:8000
             SURREALDB_NAME: rollout_db
@@ -332,7 +361,7 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                surrealdb: ["v4.0.0"]
+                surrealdb: ["v4.0.2"]
         env:
             SURREALDB_USER: root
             SURREALDB_PASSWORD: secret
@@ -404,7 +433,7 @@ jobs:
     # 4.0, so the server changes between the two. 1.0.0-beta.3 and beta.4 never
     # published; beta.5 contains both.
     upgrade_compat:
-        name: Upgrade from ${{ matrix.release }} (SurrealDB 3.3.5 to 4.0.0)
+        name: Upgrade from ${{ matrix.release }} (SurrealDB 3.3.5 to 4.0.2)
         runs-on: ubuntu-22.04
         timeout-minutes: 25
         strategy:
@@ -417,7 +446,7 @@ jobs:
             SURREALDB_USER: root
             SURREALDB_PASSWORD: secret
             OLD_SERVER: surrealdb/surrealdb:v3.3.5
-            NEW_SERVER: surrealdb/surrealdb:v4.0.0
+            NEW_SERVER: surrealdb/surrealdb:v4.0.2
         steps:
             - name: Checkout repository
               uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
@@ -448,7 +477,9 @@ jobs:
                 # glibc (2.38+) than this runner has.
                 asset="surrealkit-${{ matrix.release }}-x86_64-unknown-linux-musl.tar.gz"
                 mkdir -p /tmp/old
-                gh release download "${{ matrix.release }}" --repo "${{ github.repository }}" \
+                # The release as published, from the repository that publishes it, so a
+                # fork's run upgrades from it too.
+                gh release download "${{ matrix.release }}" --repo surrealdb/surrealkit \
                     --pattern "$asset" --pattern "$asset.sha256" --dir /tmp/old
                 (cd /tmp/old && sha256sum -c "$asset.sha256")
                 tar -xzf "/tmp/old/$asset" -C /tmp/old

@@ -1,0 +1,17 @@
+{
+	"name": "surrealkit-example-linked-search",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"generate": "surrealkit compile",
+		"test": "surrealkit compile && tsc -p tsconfig.json && node test.mjs"
+	},
+	"dependencies": {
+		"effect": "4.2.1",
+		"effect-surrealkit": "file:../../packages/effect-surrealkit",
+		"surrealdb": "github:benpsnyder/surrealdb.js#53022d0e0dfc26b0524af2be553409bee7f36402"
+	},
+	"devDependencies": {
+		"typescript": "7.1.0-beta"
+	}
+}

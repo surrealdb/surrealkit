@@ -1,9 +1,13 @@
 import { Effect, Schedule, Schema, Stream } from 'effect';
+import type { Capability, HttpQueryBudget, Surreal } from 'surrealdb';
+import type { SurrealClient as SdkClient } from 'surrealdb/promise';
 
 import {
+	type BulkOutcome,
 	type BulkProgress,
 	type BulkSummary,
 	type Client,
+	httpBulk,
 	SurrealClient,
 	type TransactionClient,
 	type TransactionOutcomeUnknown,
@@ -55,6 +59,7 @@ export const acceptRoot = (client: Client) => {
 		{
 			over: 'rows',
 			chunk: 4,
+
 			retry: Schedule.recurs(1),
 			beforeChunk: ({ rows: original }) => {
 				same<typeof original, ReadonlyArray<{ readonly n: number }>>(
@@ -98,3 +103,28 @@ export const acceptScoped = (tx: TransactionClient) => {
 	same<Effect.Success<typeof bulk>, BulkSummary<readonly []>>(true);
 	return bulk;
 };
+
+export const acceptPartial = () =>
+	httpBulk(
+		write,
+		{ rows: [{ n: 1 }] },
+		{
+			over: 'rows',
+			atomic: false,
+			maxRequestBytes: 1024,
+			onOutcome: (_report) => {
+				same<typeof _report, BulkOutcome>(true);
+				return Effect.void;
+			},
+		},
+	);
+
+type HttpBulkServices = Surreal | Capability.Endpoints | HttpQueryBudget;
+same<Effect.Services<ReturnType<typeof acceptPartial>>, HttpBulkServices>(true);
+same<
+	Effect.Success<ReturnType<typeof acceptPartial>>,
+	BulkSummary<readonly []>
+>(true);
+export const runBounded = (
+	db: SdkClient<Capability.Endpoints | Capability.Transfer | HttpQueryBudget>,
+) => db.runEffect(acceptPartial());

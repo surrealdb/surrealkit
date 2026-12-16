@@ -21,7 +21,7 @@ use super::define;
 use super::diagnostics::{Diagnostic, Severity, codes};
 use super::scan;
 use super::signature::parse_function;
-use super::type_parser::{parse_type_checked, unwrap_optional};
+use super::type_parser::{parse_id_type_checked, parse_type_checked, unwrap_optional};
 use super::types::{FieldDef, FieldType, FunctionDef, NamedDef, ParamDef, SchemaTypes, TableDef};
 
 /// The `INFO FOR DB` categories the v1 document models.
@@ -176,7 +176,32 @@ fn build_field(
 	let raw_type = clauses.kind.map(str::to_string);
 	let parsed = match &raw_type {
 		Some(src) => {
-			let (kind, problems) = parse_type_checked(src);
+			// Only the record id may name the parts of its tuple (SurrealDB 4.0). The v1
+			// model keeps the tuple and has no place for the names, nor for the derived
+			// fields they give each row; schema version 2 carries both.
+			let (kind, problems) = if path == ["id"] {
+				let (kind, names, problems) = parse_id_type_checked(src);
+				if let Some(names) = names {
+					diagnostics.push(
+						Diagnostic::new(
+							Severity::Warning,
+							codes::FIELD_ID_COMPONENTS_IGNORED,
+							src.as_str(),
+							format!(
+								"The record id names its parts ({}), which schema version 1 \
+								 does not carry: the id is its plain tuple and the rows' derived \
+								 fields are missing. Schema version 2 has both.",
+								names.join(", ")
+							),
+						)
+						.on_table(table)
+						.on_field(path.clone()),
+					);
+				}
+				(kind, problems)
+			} else {
+				parse_type_checked(src)
+			};
 			for problem in problems {
 				diagnostics.push(
 					Diagnostic::new(
@@ -353,6 +378,7 @@ fn sort_doc(doc: &mut SchemaTypes) {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::typegen::PrimitiveType;
 
 	#[test]
 	fn table_kind_detects_any_without_false_positives() {
@@ -453,5 +479,50 @@ mod tests {
 		let function = diagnostics.iter().find(|d| d.function.is_some()).unwrap();
 		assert_eq!(function.function.as_deref(), Some("fn::f"));
 		assert_eq!(function.source, "frob");
+	}
+
+	/// SurrealDB 4.0 lets `DEFINE FIELD id` name the parts of a tuple key. The v1 model has
+	/// no place for the names: the id is its plain tuple, with a warning, and no error.
+	#[test]
+	fn a_record_id_that_names_its_parts_is_its_plain_tuple_with_a_warning() {
+		let db = info(serde_json::json!({
+			"tables": { "reading": "DEFINE TABLE reading TYPE NORMAL SCHEMAFULL" },
+		}));
+		let table = info(serde_json::json!({
+			"fields": {
+				"celsius": "DEFINE FIELD celsius ON reading TYPE float PERMISSIONS FULL",
+				"id": "DEFINE FIELD id ON reading TYPE [city: string, at: datetime] PERMISSIONS FULL",
+			},
+		}));
+		let (doc, diagnostics) = assemble(&db, &[("reading".into(), table)], None, None);
+		let id = doc.tables[0].fields.iter().find(|f| f.name == "id").expect("the id field");
+		assert_eq!(id.raw_type.as_deref(), Some("[city: string, at: datetime]"));
+		assert_eq!(
+			id.r#type,
+			FieldType::Tuple {
+				items: vec![
+					FieldType::Primitive {
+						name: PrimitiveType::String
+					},
+					FieldType::Primitive {
+						name: PrimitiveType::Datetime
+					},
+				]
+			}
+		);
+		assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+		assert_eq!(diagnostics[0].code, codes::FIELD_ID_COMPONENTS_IGNORED);
+		assert_eq!(diagnostics[0].severity, Severity::Warning);
+		assert_eq!(diagnostics[0].table.as_deref(), Some("reading"));
+		assert_eq!(diagnostics[0].field.as_deref(), Some(&["id".to_string()][..]));
+		assert!(diagnostics[0].reason.contains("city, at"), "{}", diagnostics[0].reason);
+
+		// Any other field refuses names, as the engine does.
+		let table = info(serde_json::json!({
+			"fields": { "pair": "DEFINE FIELD pair ON reading TYPE [a: string, b: int] PERMISSIONS FULL" },
+		}));
+		let (_, diagnostics) = assemble(&db, &[("reading".into(), table)], None, None);
+		assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+		assert_eq!(diagnostics[0].code, codes::KIND_UNRECOGNIZED);
 	}
 }

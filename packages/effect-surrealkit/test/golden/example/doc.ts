@@ -37,7 +37,7 @@ export type DocVisibleEncoded = typeof DocVisible.Encoded;
 /** Input for `CREATE doc CONTENT` / `INSERT`. The record id is an operation argument. */
 export const DocCreate = Schema.Struct({
 	body: DocFields.body,
-	status: Schema.optionalKey(DocFields.status),
+	status: SurrealSchema.createKey(DocFields.status),
 	title: DocFields.title,
 });
 export type DocCreate = typeof DocCreate.Type;

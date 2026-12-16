@@ -6,11 +6,11 @@
  * has a portable name for it only if the consumer's program resolves
  * `surrealdb` itself, so a fresh build (no tsbuildinfo) must report no TS2883.
  */
-import { spawnSync } from 'node:child_process';
 import {
 	cpSync,
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
 	realpathSync,
 	rmSync,
 	symlinkSync,
@@ -23,6 +23,7 @@ import ts from 'typescript';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { PEER_VERSIONS } from '../src/emitter/version.js';
+import { runChild } from './child.js';
 import { goldenDir } from './documents.js';
 
 const pkg = join(import.meta.dirname, '..');
@@ -31,6 +32,12 @@ const link = (target: string, path: string) => {
 	mkdirSync(join(path, '..'), { recursive: true });
 	symlinkSync(target, path, 'junction');
 };
+const versionAt = (dir: string): string =>
+	(
+		JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')) as {
+			version: string;
+		}
+	).version;
 
 const statements = `import { Effect, Schema } from 'effect';
 import * as SurrealSchema from 'effect-surrealkit';
@@ -174,11 +181,13 @@ export const program = (person: typeof PersonCreate.Type) =>
 describe('declaration emit in a pnpm consumer', () => {
 	let root = '';
 
-	beforeAll(() => {
-		const built = spawnSync(
+	// The whole build, declarations included: about a minute on a loaded
+	// runner, beyond the 60 s hookTimeout.
+	beforeAll(async () => {
+		const built = await runChild(
 			process.execPath,
 			[join(modules, 'tsup', 'dist', 'cli-default.js')],
-			{ cwd: pkg, encoding: 'utf8' },
+			{ cwd: pkg },
 		);
 		expect(built.status, `${built.stdout}${built.stderr}`).toBe(0);
 
@@ -187,17 +196,23 @@ describe('declaration emit in a pnpm consumer', () => {
 		);
 		// The virtual store: each package at
 		// node_modules/.pnpm/<name>@<version>/node_modules/<name>, its
-		// dependencies symlinked beside it.
+		// dependencies symlinked beside it. Each comes from the package's own
+		// install, and must be the version its entry is named for: the peers
+		// are the ones PEER_VERSIONS names (test/peer-versions.test.ts).
 		const store = join(root, 'node_modules', '.pnpm');
 		const entry = (name: string, version: string) =>
 			join(store, `${name.replace('/', '+')}@${version}`, 'node_modules');
+		const installed = (name: string, version: string) => {
+			expect(versionAt(join(modules, name)), name).toBe(version);
+			return join(modules, name);
+		};
 		const place = (
 			name: string,
 			version: string,
 			deps: ReadonlyArray<readonly [string, string]>,
 		) => {
 			const dir = join(entry(name, version), name);
-			cpSync(join(modules, name), dir, { recursive: true });
+			cpSync(installed(name, version), dir, { recursive: true });
 			for (const [dep, depVersion] of deps)
 				link(
 					join(entry(dep, depVersion), dep),
@@ -206,29 +221,26 @@ describe('declaration emit in a pnpm consumer', () => {
 		};
 		place('uuidv7', '1.2.1', []);
 		place('@surrealdb/cbor', '2.0.0-alpha.4', []);
-		place('@surrealdb/sqon', '0.2.1', [
-			['@surrealdb/cbor', '2.0.0-alpha.4'],
-			['uuidv7', '1.2.1'],
-		]);
-		place('surrealdb', PEER_VERSIONS.surrealdb, [
-			['@surrealdb/sqon', '0.2.1'],
-		]);
 		// effect is large and has no dependencies: link it in place.
 		link(
-			join(modules, 'effect'),
+			installed('effect', PEER_VERSIONS.effect),
 			join(entry('effect', PEER_VERSIONS.effect), 'effect'),
 		);
-		const self = join(
-			entry('effect-surrealkit', '0.1.0'),
-			'effect-surrealkit',
-		);
+		// The SDK's dependencies, and effect, its peer, beside it.
+		place('surrealdb', PEER_VERSIONS.surrealdb, [
+			['@surrealdb/cbor', '2.0.0-alpha.4'],
+			['uuidv7', '1.2.1'],
+			['effect', PEER_VERSIONS.effect],
+		]);
+		const own = versionAt(pkg);
+		const self = join(entry('effect-surrealkit', own), 'effect-surrealkit');
 		mkdirSync(self, { recursive: true });
 		cpSync(join(pkg, 'package.json'), join(self, 'package.json'));
 		cpSync(join(pkg, 'dist'), join(self, 'dist'), { recursive: true });
 		const consumer: Array<readonly [string, string]> = [
 			['effect', PEER_VERSIONS.effect],
 			['surrealdb', PEER_VERSIONS.surrealdb],
-			['effect-surrealkit', '0.1.0'],
+			['effect-surrealkit', own],
 		];
 		for (const [name, version] of consumer) {
 			// The peers resolved beside effect-surrealkit, and every direct
@@ -236,7 +248,7 @@ describe('declaration emit in a pnpm consumer', () => {
 			if (name !== 'effect-surrealkit')
 				link(
 					join(entry(name, version), name),
-					join(entry('effect-surrealkit', '0.1.0'), name),
+					join(entry('effect-surrealkit', own), name),
 				);
 			link(
 				join(entry(name, version), name),
@@ -272,7 +284,7 @@ describe('declaration emit in a pnpm consumer', () => {
 				include: ['src/**/*.ts'],
 			}),
 		);
-	});
+	}, 300_000);
 
 	afterAll(() => {
 		if (root !== '' && process.env.KEEP_PNPM_ROOT !== '1')
@@ -280,11 +292,11 @@ describe('declaration emit in a pnpm consumer', () => {
 		else console.log('kept', root);
 	});
 
-	it('the corpus modules, and statements built from them, emit declarations with no non-portable type', () => {
-		const result = spawnSync(
+	it('the corpus modules, and statements built from them, emit declarations with no non-portable type', async () => {
+		const result = await runChild(
 			process.execPath,
 			[join(modules, 'typescript', 'bin', 'tsc'), '-p', root],
-			{ cwd: root, encoding: 'utf8' },
+			{ cwd: root },
 		);
 		const output = `${result.stdout}${result.stderr}`;
 		expect(output).not.toMatch(/TS2883|TS2742/);

@@ -4,6 +4,8 @@
 //! - [`parse_type_checked`] turns a kind (the body of a `TYPE` clause, a function argument or
 //!   return type) into a structured [`FieldType`] and reports every part it could not understand.
 //! - `parse_type` (tests only) is the same without the report.
+//! - [`parse_id_type_checked`] is the same for the kind of a record id (`DEFINE FIELD id`),
+//!   whose outermost tuple may name its parts: `[city: string, at: datetime]`.
 //! - [`parse_type_prefix`] parses one kind at the start of a longer text.
 //! - `extract_type_clause` (tests only) pulls the `TYPE …` body out of a `DEFINE FIELD` statement.
 //!
@@ -71,6 +73,60 @@ pub(super) fn parse_type_checked(src: &str) -> (FieldType, Vec<KindProblem>) {
 		}
 		Err(problem) => (whole_unknown(src), vec![problem]),
 	}
+}
+
+/// Parse the kind of a record id: the `TYPE` of `DEFINE FIELD id`. It is a kind like any
+/// other, except that SurrealDB 4.0 lets its outermost tuple name its parts
+/// (`[city: string, at: datetime]`), which no other kind may. Returns the kind, a plain
+/// [`FieldType::Tuple`] either way, with the names in position order when the tuple names
+/// them, and the problems.
+///
+/// The engine names every part or none, takes only plain identifiers (ASCII letters, digits
+/// and underscores, not starting with a digit, and neither `NaN` nor `Infinity`), no name
+/// twice and none of the names every record already has (`id`, `in`, `out`); text that
+/// breaks one of those rules is a syntax error here, as it is there.
+pub(super) fn parse_id_type_checked(
+	src: &str,
+) -> (FieldType, Option<Vec<String>>, Vec<KindProblem>) {
+	let mut p = KindParser::new(src);
+	p.skip_ws();
+	if !p.at_named_tuple() {
+		let (kind, problems) = parse_type_checked(src);
+		return (kind, None, problems);
+	}
+	match p.named_tuple() {
+		Ok((kind, names)) => {
+			p.skip_ws();
+			if p.at_end() {
+				(kind, Some(names), p.problems)
+			} else {
+				let span = p.pos..src.len();
+				let reason = format!(
+					"unexpected `{}` after the kind: a record id that names its parts is one tuple",
+					src[span.clone()].trim()
+				);
+				(
+					whole_unknown(src),
+					None,
+					vec![KindProblem {
+						span,
+						reason,
+					}],
+				)
+			}
+		}
+		Err(problem) => (whole_unknown(src), None, vec![problem]),
+	}
+}
+
+/// Whether `name` can name a part of a record id: a plain identifier that is not a name
+/// every record already has. The engine refuses any other (`surrealdb` 4.0.0,
+/// `KeyNames::new` and `KeyStructure::is_plain_name`).
+pub(super) fn is_key_part_name(name: &str) -> bool {
+	let mut bytes = name.bytes();
+	bytes.next().is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+		&& bytes.all(super::scan::is_word_byte)
+		&& !matches!(name, "id" | "in" | "out" | "NaN" | "Infinity")
 }
 
 /// Parse one kind at the start of `src` and return it with the number of bytes
@@ -681,6 +737,86 @@ impl<'a> KindParser<'a> {
 		}
 	}
 
+	/// Whether the text here is a tuple whose first item is `name: kind`.
+	fn at_named_tuple(&self) -> bool {
+		if self.peek() != Some(b'[') {
+			return false;
+		}
+		let bytes = self.bytes();
+		let mut at = self.pos + 1;
+		while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
+			at += 1;
+		}
+		let word = at;
+		while bytes.get(at).copied().is_some_and(super::scan::is_word_byte) {
+			at += 1;
+		}
+		if at == word {
+			return false;
+		}
+		while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
+			at += 1;
+		}
+		bytes.get(at) == Some(&b':')
+	}
+
+	/// `[name: A, other: B, …]`: the tuple of a record id that names its parts, with the
+	/// names in order.
+	fn named_tuple(&mut self) -> Result<(FieldType, Vec<String>), KindProblem> {
+		let open = self.pos;
+		self.pos += 1;
+		let mut items = Vec::new();
+		let mut names: Vec<String> = Vec::new();
+		loop {
+			self.skip_ws();
+			if self.peek() == Some(b']') {
+				self.pos += 1;
+				return Ok((
+					FieldType::Tuple {
+						items,
+					},
+					names,
+				));
+			}
+			let start = self.pos;
+			let name = self.read_word();
+			self.skip_ws();
+			if name.is_empty() || self.peek() != Some(b':') {
+				// A part without a name: the engine names every part or none.
+				self.pos = (self.pos + 1).min(self.src.len());
+				return Err(self.error(
+					start,
+					"expected `name: kind`: a record id names every one of its parts, or none",
+				));
+			}
+			if !is_key_part_name(name) {
+				return Err(self.error(
+					start,
+					format!("`{name}` is not a name a part of a record id can have"),
+				));
+			}
+			if names.iter().any(|known| known == name) {
+				return Err(
+					self.error(start, format!("the record id names the part `{name}` twice"))
+				);
+			}
+			self.pos += 1;
+			names.push(name.to_string());
+			items.push(self.union()?);
+			self.skip_ws();
+			match self.peek() {
+				Some(b',') => self.pos += 1,
+				Some(b']') => {}
+				None => return Err(self.error(open, "unterminated tuple kind")),
+				_ => {
+					let at = self.pos;
+					self.pos += 1;
+					return Err(self.error(at, "expected `,` or `]` in a tuple kind"));
+				}
+			}
+		}
+	}
+
 	/// `[A, B, …]`.
 	fn tuple(&mut self) -> Parsed {
 		let open = self.pos;
@@ -1035,6 +1171,71 @@ mod tests {
 				]
 			}
 		);
+	}
+
+	#[test]
+	fn the_kind_of_a_record_id_may_name_the_parts_of_its_outermost_tuple() {
+		let (kind, names, problems) =
+			parse_id_type_checked("[city: string, at: datetime, n: none | int]");
+		assert!(problems.is_empty(), "{problems:?}");
+		assert_eq!(names, Some(vec!["city".to_string(), "at".to_string(), "n".to_string()]));
+		// The kind is the plain tuple: the names are beside it, as the engine keeps them.
+		assert_eq!(kind, clean("[string, datetime, none | int]"));
+		// Spacing is free, a keyword is a name, and a part may be any kind.
+		let (kind, names, problems) =
+			parse_id_type_checked(" [ value :record<reading> ,_x:array<int, 2>] ");
+		assert!(problems.is_empty(), "{problems:?}");
+		assert_eq!(names, Some(vec!["value".to_string(), "_x".to_string()]));
+		assert_eq!(kind, clean("[record<reading>, array<int, 2>]"));
+	}
+
+	#[test]
+	fn a_record_id_kind_without_names_is_the_kind_it_always_was() {
+		for text in [
+			"[string, datetime]",
+			"[]",
+			"int",
+			"int | string",
+			"{ region: string, n: int }",
+			"[string, int] | string",
+			"array<string>",
+		] {
+			let (kind, names, problems) = parse_id_type_checked(text);
+			assert_eq!(names, None, "{text}");
+			assert_eq!((kind, problems), parse_type_checked(text), "{text}");
+		}
+	}
+
+	#[test]
+	fn a_record_id_names_every_part_or_none_each_once_and_plainly() {
+		for (text, reason) in [
+			("[a: uuid, uuid]", "names every one of its parts, or none"),
+			("[a: uuid, 'x']", "names every one of its parts, or none"),
+			("[a: string, a: int]", "names the part `a` twice"),
+			("[1x: string]", "`1x` is not a name"),
+			("[a: string, id: int]", "`id` is not a name"),
+			("[in: string]", "`in` is not a name"),
+			("[out: string]", "`out` is not a name"),
+			("[NaN: string]", "`NaN` is not a name"),
+			("[a: string] | int", "is one tuple"),
+			("[a: string", "unterminated tuple kind"),
+			("[a: string; b: int]", "expected `,` or `]`"),
+		] {
+			let (kind, names, problems) = parse_id_type_checked(text);
+			assert_eq!(names, None, "{text}");
+			assert!(matches!(kind, FieldType::Unknown { .. }), "{text}: {kind:?}");
+			assert_eq!(problems.len(), 1, "{text}: {problems:?}");
+			assert!(problems[0].reason.contains(reason), "{text}: {}", problems[0].reason);
+		}
+		// Names belong to the kind of a record id only: any other kind refuses them, as the
+		// engine does.
+		let (kind, problems) = parse_type_checked("[city: string, at: datetime]");
+		assert!(matches!(kind, FieldType::Unknown { .. }), "{kind:?}");
+		assert_eq!(problems.len(), 1);
+		// Nor may a tuple inside the id name its items.
+		let (_, names, problems) = parse_id_type_checked("[a: [b: string]]");
+		assert_eq!(names, None);
+		assert_eq!(problems.len(), 1);
 	}
 
 	#[test]

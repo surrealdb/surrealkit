@@ -3,7 +3,12 @@
  * the bindings it collects, and what is refused when a statement is defined.
  */
 import { Exit, Schema } from 'effect';
-import { DateTime, Duration, RecordId } from 'surrealdb';
+import {
+	DateTime,
+	Duration,
+	RecordId,
+	SurrealServerInternalError,
+} from 'surrealdb';
 import { describe, expect, it } from 'vitest';
 
 import * as SurrealSchema from '../src/index.js';
@@ -17,6 +22,7 @@ import {
 	contains,
 	count,
 	create,
+	declareThrows,
 	deleteFrom,
 	eq,
 	gt,
@@ -972,6 +978,56 @@ describe('authored statements', () => {
 				.writes,
 		).toBe(false);
 	});
+
+	it('declare the messages an event of a written table can THROW, on any statement', () => {
+		const built = create(Corpus.TeamTable)
+			.content(param('team', Corpus.TeamCreate))
+			.build('add team');
+		expect(built.throws).toEqual([]);
+		const declared = declareThrows(built, ['team_refused', 'team_full']);
+		expect(declared.throws).toEqual(['team_refused', 'team_full']);
+		// Everything else is the statement it was given, which is unchanged.
+		expect({ ...declared, throws: [] }).toStrictEqual({ ...built });
+		expect(built.throws).toEqual([]);
+		expect(isStatement(declared)).toBe(true);
+		expect(declared.text).toBe(built.sql);
+		// It classifies by what it now declares.
+		const inEvent = new SurrealServerInternalError({
+			code: -32000,
+			message:
+				'Error while processing event guard: An error occurred: team_full',
+			statement: undefined,
+			kind: 'Internal',
+			details: undefined,
+		});
+		expect(declared.classify(inEvent)).toMatchObject({
+			_tag: 'StatementThrown',
+			statement: 'add team',
+			reason: 'team_full',
+			event: 'guard',
+		});
+		expect(built.classify(inEvent)).toMatchObject({
+			_tag: 'StatementUnexpectedThrow',
+			reason: 'team_full',
+			event: 'guard',
+		});
+		// A message the text itself throws stays declared once.
+		const guard = sequence(
+			part({
+				sql: "IF $n < 0 { THROW 'Negative' };",
+				free: ['n'],
+				throws: ['Negative'],
+			}),
+			part({ sql: 'CREATE t SET n = $n;', free: ['n'] }),
+		).define({
+			name: 'set',
+			params: { n: SurrealSchema.Int },
+			result: Schema.Unknown,
+		});
+		expect(
+			declareThrows(guard, ['Negative', 'row_refused']).throws,
+		).toEqual(['Negative', 'row_refused']);
+	});
 });
 
 describe('select by a unique index', () => {
@@ -1168,6 +1224,54 @@ describe('record ids from their key parts, and id ranges', () => {
 		expect(() => week.only().limit(2)).toThrow(/at most one row/);
 	});
 
+	it('take the parts of a record id that names them by name, and write the array key in declared order', () => {
+		const { ReadingTable, SampleTable } = Corpus;
+		const city = param('city', SurrealSchema.String);
+		const at = param('at', SurrealSchema.DateTime);
+		// `DEFINE FIELD id ON reading TYPE [city: string, at: datetime]`: the
+		// key is the array, whatever order the object lists its parts in.
+		const byName = recordId(ReadingTable, { at, city });
+		expect(sqlOf(byName)).toBe('type::record(s"reading", [$city, $at])');
+		expect(Object.keys(paramsOf(byName)).sort()).toEqual(['at', 'city']);
+		expect(codecOf(byName)).toBe(ReadingTable.id);
+		// By position it is what it always was.
+		expect(sqlOf(recordId(ReadingTable, [city, at]))).toBe(sqlOf(byName));
+		expect(
+			sqlOf(
+				recordId(SampleTable, {
+					channel: 3,
+					at,
+					device: param('device', SurrealSchema.Uuid),
+				}),
+			),
+		).toBe('type::record(s"sample", [$device, 3, $at])');
+		expect(create(ReadingTable, byName).build().sql).toBe(
+			'CREATE ONLY type::record(s"reading", [$city, $at]) RETURN AFTER;',
+		);
+		// A range bound is a key, so it takes the names too.
+		const week = select(
+			ReadingTable,
+			idRange(ReadingTable, {
+				from: { city, at: param('start', SurrealSchema.DateTime) },
+				to: { at: param('end', SurrealSchema.DateTime), city },
+			}),
+		);
+		expect(week.build().sql).toBe(
+			'SELECT * FROM type::record(s"reading", [$city, $start]..[$city, $end]);',
+		);
+		// The parts are fields of the row: a condition on the leading one is
+		// what SurrealDB 4.0 plans as a key range (test/testing.test.ts).
+		expect(
+			select(ReadingTable)
+				.where((row) => eq(row.city, city))
+				.build().sql,
+		).toBe('SELECT * FROM ⟨reading⟩ WHERE city = $city;');
+		// A table whose id is an object key keeps its object key.
+		expect(
+			sqlOf(recordId(Corpus.IdObjectTable, { region: 'eu', n: 1 })),
+		).toBe('type::record(s"id_object", { "region": s"eu", "n": 1 })');
+	});
+
 	it('refuse at runtime what the types refuse', () => {
 		const untypedRange = idRange as unknown as (
 			table: unknown,
@@ -1187,6 +1291,23 @@ describe('record ids from their key parts, and id ranges', () => {
 			/nest no array or object inside a key/,
 		);
 		expect(() => untypedId(IdArrayTable, [])).toThrow(/at least one part/);
+		// Named parts: every one of them, and no other.
+		expect(() =>
+			untypedId(Corpus.ReadingTable, { city: 'London' }),
+		).toThrow('a key of `reading` also needs `at`');
+		expect(() =>
+			untypedId(Corpus.ReadingTable, {
+				city: 'London',
+				at: param('at', SurrealSchema.DateTime),
+				day: 1,
+			}),
+		).toThrow(
+			'`day` is not part of a key of `reading`, whose parts are city, at',
+		);
+		// An unnamed array key takes no names: it is read as an object key.
+		expect(
+			sqlOf(untypedId(IdArrayTable, { city: 'London' }) as never),
+		).toBe('type::record(s"id_array", { "city": s"London" })');
 		const untypedSelect = select as unknown as (
 			table: unknown,
 			subject: unknown,

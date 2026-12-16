@@ -12,7 +12,7 @@ The library is useful when you want schema management to happen inside your proc
 
 ```toml
 [dependencies]
-surrealkit = "1.0.0-rc.3"
+surrealkit = { git = "https://github.com/benpsnyder/surrealkit", tag = "surrealkit-1.0.0-rc.13" }
 ```
 
 ---
@@ -21,25 +21,28 @@ surrealkit = "1.0.0-rc.3"
 
 `default = ["kv-mem", "cli"]`.
 
-The `cli` feature builds the `surrealkit` binary and pulls in the dependencies
-only it needs — `clap`, `inquire`, `rustls` (and its `aws-lc-rs` backend) and
-`tempfile`. Library consumers can drop all of them:
+The `cli` feature builds the command-line application and enables `jwks`.
+With `default-features = false`, a remote-only library can use HTTP and
+WebSocket connections without building a local engine. The HTTP client
+still uses TLS. From rc.10, library users who need the engine's JWKS
+feature can select `features = ["jwks"]` explicitly. This can bring in
+the local engine. Cargo also combines features requested by other crates
+in the same build. Select a storage engine when you actually embed one.
 
 ```toml
 [dependencies]
-surrealkit = { version = "1.0.0-rc.3", default-features = false, features = ["kv-mem"] }
+surrealkit = { git = "https://github.com/benpsnyder/surrealkit", tag = "surrealkit-1.0.0-rc.13", default-features = false, features = ["kv-mem"] }
 ```
 
 Storage engines: `kv-mem` (default), `kv-surrealkv`, and `embedded` for both. Remote connections over HTTP need no feature.
 
 The `templates` feature carries `surrealkit init`'s template engine (`cli` enables
 it). The `mcp` feature builds the Model Context Protocol server. `mcp` deliberately
-does not imply `cli`, so you can embed the server without pulling clap, inquire or
-rustls into your tree:
+does not imply `cli`, so you can embed the server without enabling command-line prompts:
 
 ```toml
 [dependencies]
-surrealkit = { version = "1.0.0-rc.3", default-features = false, features = ["mcp"] }
+surrealkit = { git = "https://github.com/benpsnyder/surrealkit", tag = "surrealkit-1.0.0-rc.13", default-features = false, features = ["mcp"] }
 ```
 
 ```rust,ignore
@@ -53,6 +56,21 @@ let _ = CaptureLogger::install(Box::new(StderrLogger), log::LevelFilter::Info, f
 let config = ServerConfig::new(std::env::current_dir()?, DbOverrides::default(), vec![])?;
 serve_stdio(SurrealKitMcp::new(config)).await?;
 ```
+
+The MCP server starts with configured commands disabled. In a trusted
+project, `SurrealKitMcp::new(config).with_configured_commands()` enables
+the option to run a configured formatter or emitter. Applying `sync` and
+writing `typegen` still require `confirm_commands: true` on each call
+that can run one. Set the field to `false` otherwise. Pruning confirmation
+is independent.
+
+Enable `kv-mem` alongside `mcp` to compile local schema files offline.
+The `compile` tool returns a v2 document with no output files, external
+commands or database connection. A build without an in-memory engine
+reports the missing capability when called. The native engine can use
+system temporary storage, including a lock during compilation. It shuts
+down before the response. When embedding a debug build, give the Tokio
+worker threads an 8 MiB stack as the MCP binary does.
 
 SurrealKit builds against SurrealDB 4.0, so the embedded engines are 4.0. It
 needs a SurrealDB 4.0 or later server, and refuses an older one; use
@@ -133,7 +151,7 @@ SurrealKit works against an in-process SurrealDB such as `mem://` or `surrealkv:
 
 ```toml
 [dependencies]
-surrealkit = "1.0.0-rc.3"
+surrealkit = { git = "https://github.com/benpsnyder/surrealkit", tag = "surrealkit-1.0.0-rc.13" }
 surrealdb = { version = "4", features = ["kv-surrealkv"] }
 ```
 

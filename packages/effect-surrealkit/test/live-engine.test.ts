@@ -1,10 +1,11 @@
 import { Deferred, Effect, Fiber, Option, Schema, Stream } from 'effect';
-import { RecordId, Surreal, UnmanagedLiveSubscription, Uuid } from 'surrealdb';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { type BoundQuery, RecordId, Surreal, Uuid } from 'surrealdb';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
 	LiveQueryClosed,
 	make as makeClient,
+	type Queryable,
 	StatementRequestError,
 	StatementUnsupported,
 } from '../src/client/index.js';
@@ -12,7 +13,9 @@ import * as S from '../src/index.js';
 import { add, eq, gt, live, param, readAs } from '../src/statement/index.js';
 import { layerFrom, recordUser } from '../src/testing/index.js';
 import {
+	type Db,
 	type Engine,
+	embeddedEngine,
 	engineConfigured,
 	engineSkipReason,
 	liveQueries,
@@ -74,7 +77,36 @@ const setup = `
 	DEFINE FIELD secret ON l7_private TYPE string PERMISSIONS FOR select NONE;
 `;
 
-const liveIds = async (db: Surreal, sql = 'INFO FOR TABLE l7_item;') => {
+/**
+ * The engine's client, with some of the SDK's calls replaced on the
+ * `Surreal` service its `runEffect` provides.
+ */
+const overlaid = (
+	db: Db,
+	replace: (sdk: Surreal['Service']) => Record<string, unknown>,
+): Queryable => ({
+	runEffect: (program, options) =>
+		db.runEffect(
+			Effect.flatMap(Effect.service(Surreal), (sdk) =>
+				Effect.provideService(
+					program,
+					Surreal,
+					Object.create(
+						sdk,
+						Object.fromEntries(
+							Object.entries(replace(sdk)).map(([key, value]) => [
+								key,
+								{ value },
+							]),
+						),
+					) as Surreal['Service'],
+				),
+			),
+			options,
+		),
+});
+
+const liveIds = async (db: Db, sql = 'INFO FOR TABLE l7_item;') => {
 	const [info] = await db
 		.query<[{ readonly lives: Record<string, string> }]>(sql)
 		.collect();
@@ -302,10 +334,14 @@ describe.skipIf(!engineConfigured || !liveQueries)(
 							variables: { name: 'Bob' },
 						});
 						const [owner] = yield* Effect.promise(() =>
-							ann.session.query('RETURN $auth.id;').collect(),
+							Promise.resolve(
+								ann.session.query('RETURN $auth.id;'),
+							),
 						);
 						const [other] = yield* Effect.promise(() =>
-							bob.session.query('RETURN $auth.id;').collect(),
+							Promise.resolve(
+								bob.session.query('RETURN $auth.id;'),
+							),
 						);
 						const info = () =>
 							liveIds(db, 'INFO FOR TABLE l7_private;');
@@ -410,39 +446,12 @@ describe.skipIf(!engineConfigured || !liveQueries)(
 			expect(await liveIds(db)).toEqual([]);
 		});
 
-		it('removes the registration when the SDK subscription kill rejects', async () => {
-			const db = engine.db;
-			const kill = vi
-				.spyOn(UnmanagedLiveSubscription.prototype, 'kill')
-				.mockRejectedValueOnce(new Error('injected kill refusal'));
-			try {
-				await run(
-					Effect.scoped(
-						Effect.gen(function* () {
-							yield* makeClient(db).liveScoped(plain, reg);
-							expect(
-								yield* Effect.promise(() => liveIds(db)),
-							).toHaveLength(1);
-						}),
-					),
-				);
-				expect(kill).toHaveBeenCalledTimes(1);
-				expect(await liveIds(db)).toEqual([]);
-			} finally {
-				kill.mockRestore();
-			}
-		});
-
 		it('kills the server registration if SDK attachment fails', async () => {
 			const db = engine.db;
 			const cause = new Error('test attachment refusal');
-			const client = makeClient({
-				query: db.query.bind(db),
-				transaction: db.transaction.bind(db),
-				liveOf: () => {
-					throw cause;
-				},
-			});
+			const client = makeClient(
+				overlaid(db, () => ({ liveOf: () => Effect.fail(cause) })),
+			);
 			const error = await run(
 				Effect.flip(Effect.scoped(client.liveScoped(plain, reg))),
 			);
@@ -454,17 +463,15 @@ describe.skipIf(!engineConfigured || !liveQueries)(
 		it('exposes an unconfirmed cleanup when both attachment and its cleanup fail', async () => {
 			const db = engine.db;
 			const attachment = new Error('injected attachment refusal');
-			const client = makeClient({
-				query: (sql, ...args) => {
-					if (sql === 'KILL $id;')
-						throw new Error('private cleanup response');
-					return Reflect.apply(db.query, db, [sql, ...args]);
-				},
-				transaction: db.transaction.bind(db),
-				liveOf: () => {
-					throw attachment;
-				},
-			});
+			const client = makeClient(
+				overlaid(db, (sdk) => ({
+					query: (query: BoundQuery, options?: never) =>
+						query.query === 'KILL $id;'
+							? Effect.fail(new Error('private cleanup response'))
+							: sdk.query(query, options),
+					liveOf: () => Effect.fail(attachment),
+				})),
+			);
 			try {
 				const failure = await run(
 					Effect.flip(Effect.scoped(client.liveScoped(plain, reg))),
@@ -575,13 +582,8 @@ it
 	.each(disabledConfigurations)(
 	'embedded 4.0.1 still delivers notifications with %j',
 	async (options) => {
-		const { createNodeEngines } = await import('@surrealdb/node');
-		const db = new Surreal({ engines: createNodeEngines(options) });
+		const db = await embeddedEngine('live_disabled', options);
 		try {
-			await db.connect('mem://', {
-				namespace: 'live_disabled',
-				database: 'live_disabled',
-			});
 			await db
 				.query(
 					'DEFINE TABLE l7_item SCHEMAFULL; DEFINE FIELD n ON l7_item TYPE int; DEFINE FIELD label ON l7_item TYPE string;',

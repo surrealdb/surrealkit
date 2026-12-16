@@ -43,8 +43,8 @@ export const IpCreate = Schema.Struct({
 	need: Schema.Struct({
 		x: SurrealSchema.String,
 	}),
-	pref: Schema.optionalKey(Schema.Struct({
-		locale: Schema.optionalKey(SurrealSchema.String),
+	pref: SurrealSchema.createKey(Schema.Struct({
+		locale: SurrealSchema.createKey(SurrealSchema.String),
 	})),
 });
 export type IpCreate = typeof IpCreate.Type;

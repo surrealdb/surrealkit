@@ -1,9 +1,4 @@
 import { Effect, Queue, Schema, Stream } from 'effect';
-import {
-	ConfigurationError,
-	UnavailableFeatureError,
-	UnsupportedFeatureError,
-} from 'surrealdb';
 
 import { codecIssueText } from '../internal/codecIssue.js';
 import type { LiveStatement } from '../statement/live.js';
@@ -18,11 +13,11 @@ import {
 	LiveQueryClosed,
 	StatementDecodeError,
 	type StatementEncodeError,
-	StatementRequestError,
+	type StatementRequestError,
 	type StatementScopeError,
 	StatementUnsupported,
 } from './errors.js';
-import { requestErrorText } from './internal/classify.js';
+import { isUnsupported, makeRequestError } from './internal/classify.js';
 import { checkValues, encode } from './internal/encode.js';
 import { requestPart } from './internal/join.js';
 import { withClientSpan } from './internal/span.js';
@@ -53,24 +48,20 @@ const unsupported = (statement: string, cause?: unknown) =>
 	});
 
 const requestError = (statement: string, cause: unknown) =>
-	cause instanceof UnsupportedFeatureError ||
-	cause instanceof UnavailableFeatureError ||
-	(cause instanceof ConfigurationError && cause.isLiveQueryNotSupported)
+	isUnsupported(cause)
 		? unsupported(statement, cause)
-		: new StatementRequestError({
-				statement,
-				message: requestErrorText(cause),
-				cause,
-			});
+		: makeRequestError(statement, cause);
 
 const closed = (statement: string, reason: LiveQueryClosed['reason']) =>
 	new LiveQueryClosed({
 		statement,
 		reason,
-		message:
-			reason === 'killed'
-				? `the engine killed live query \`${statement}\``
-				: `the connection for live query \`${statement}\` closed`,
+		message: {
+			killed: `the engine killed live query \`${statement}\``,
+			disconnected: `the connection for live query \`${statement}\` closed`,
+			gap: `live query \`${statement}\` has a notification gap`,
+			overflow: `live query \`${statement}\` overflowed`,
+		}[reason],
 	});
 
 type Message =
@@ -100,6 +91,10 @@ const consumeFrames = <E>(
 			if (frame.done)
 				return yield* Effect.fail(closed(statement, 'disconnected'));
 			const { action, id, value } = frame.value;
+			if (action === 'GAP')
+				return yield* Effect.fail(closed(statement, 'gap'));
+			if (action === 'OVERFLOW')
+				return yield* Effect.fail(closed(statement, 'overflow'));
 			if (action === 'KILLED')
 				return yield* Effect.fail(closed(statement, 'killed'));
 			yield* consume({ action, id, value });

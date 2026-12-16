@@ -68,6 +68,8 @@ pub struct Selection {
 	/// Modules in dependency order. Applies to every target, then filtered by the
 	/// target's own `schemas` list.
 	modules: Vec<Module>,
+	/// Explicit requests, before dependency expansion.
+	requested: Vec<String>,
 }
 
 impl Selection {
@@ -117,6 +119,7 @@ impl Selection {
 		Ok(Self {
 			targets: resolved,
 			modules,
+			requested: schemas.to_vec(),
 		})
 	}
 
@@ -183,6 +186,15 @@ impl Selection {
 				 pick a target whose `schemas` list includes them",
 				target.name(),
 				self.modules.iter().map(Module::name).collect::<Vec<_>>().join(", ")
+			);
+		}
+		if schema_selection_used
+			&& let Some(name) = self.requested.iter().find(|name| !target.allows(name))
+		{
+			bail!(
+				"refusing typegen: target {:?} does not accept the requested schema module \
+				 {name:?}; accepting a dependency or another selected module is insufficient",
+				target.name()
 			);
 		}
 		Ok(target)
@@ -362,6 +374,18 @@ mod tests {
 		// A module the target does accept is fine.
 		let sel = resolve(raw, &["core"], &["acme"], false, true);
 		assert_eq!(sel.typegen_target(true).unwrap().name(), "acme");
+	}
+
+	#[test]
+	fn typegen_requires_the_explicit_module_even_when_a_dependency_is_allowed() {
+		let raw = "[schema.core]\n[schema.billing]\ndepends_on = ['core']\n[target.acme]\nschemas = ['core']\n";
+		for names in [&["billing"][..], &["core", "billing"][..]] {
+			let sel = resolve(raw, names, &["acme"], false, false);
+			let err = sel.typegen_target(true).unwrap_err().to_string();
+			assert!(err.contains("billing") && err.contains("acme"), "{err}");
+		}
+		let sel = resolve(raw, &[], &["acme"], false, false);
+		assert_eq!(sel.typegen_target(false).unwrap().name(), "acme");
 	}
 
 	#[test]

@@ -1,15 +1,11 @@
 import { Duration, Effect, Result } from 'effect';
 
 import type { Bound, BoundStatements, Client } from './client.js';
-import {
-	StatementDecodeError,
-	type StatementError,
-	StatementRequestError,
-} from './errors.js';
+import { StatementDecodeError, type StatementError } from './errors.js';
 import {
 	classify,
 	firstFailure,
-	requestErrorText,
+	makeRequestError,
 } from './internal/classify.js';
 import {
 	changesOf,
@@ -185,12 +181,7 @@ export const makePipeline =
 					const answers = yield* recorder.wait(
 						Effect.tryPromise({
 							try: (signal) => transport.send(request, signal),
-							catch: (cause) =>
-								new StatementRequestError({
-									statement: name,
-									message: requestErrorText(cause),
-									cause,
-								}),
+							catch: (cause) => makeRequestError(name, cause),
 						}),
 					);
 					return yield* recorder.decode(

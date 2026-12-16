@@ -1,16 +1,44 @@
 # effect-surrealkit
 
 [Effect](https://effect.website) v4 schemas for SurrealDB values exactly as
-the JavaScript SDK (`surrealdb` 2.x) decodes and encodes them, an emitter
+the JavaScript SDK (`surrealdb` 3.0) decodes and encodes them, an emitter
 that turns a SurrealKit schema document v2 into typed Effect modules, and
 typed statements built from those modules.
 
 ```sh
-npm i effect-surrealkit effect@4.1.5 surrealdb@2.2.2
+npm i github:benpsnyder/surrealkit#effect-surrealkit-1.0.0-rc.13 effect@4.1.7 github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.14
 ```
 
-The peers are `effect` 4.1.5 or later and `surrealdb` 2.2.2 or later, and the
-package needs Node 22.21.1 or later where it runs on Node.
+Use a single SDK and Effect installation with the embedded Node engine.
+The [peer check](test/peer-versions.test.ts) compares resolution from the
+engine and from the client. A stale nested dependency can otherwise make
+a record ID fail a class check while it still prints the expected value.
+
+To reproduce the large-page comparison, build the package and run
+`node scripts/bench-stream-page.mjs` from this folder using Node 26.
+Pass the path to a second built package root to compare two implementations
+using the same SDK and Effect. The [benchmark](scripts/bench-stream-page.mjs)
+separates a cold single-row read from consuming an ordered 150,000-row
+synthetic page. It measures allocation during the operation. Check first
+row, completion and allocated bytes separately. No database is involved.
+
+The peers are `effect` 4.1.7 or later and `surrealdb` 3.0.0-alpha.11 or later
+(and `@surrealdb/node` 4 for the test kit's embedded engine). On Node, the
+built package requires `>=22.21.1`.
+
+Git installs that run `prepare` and local builds use tsup 9. To build from
+source, use Node 22.21.1 or later on 22.x, 24.11.0 or later on 24.x, or
+26 or later. We tested the build and embedded suite on Node 22.21.1 and
+24.22.3.
+
+A statement of effect-surrealkit is also a typed statement of the SDK's
+protocol, version 1 (`"~surrealdb/statement": 1`, `text`, `bind`, `decode`,
+`classify`), so the SDK's own `execute` runs it with no adapter, a declared
+`THROW` failing as `StatementThrown`:
+
+```ts
+const value = yield* (yield* Surreal).execute(adults, { minimum: 18, city: 'Leeds' });
+```
 
 Every runtime export imports only `effect` and `surrealdb` value classes, so it
 runs in browsers, Workers, Bun and Node. The emitter (`effect-surrealkit/emitter`)
@@ -74,10 +102,11 @@ file (`--config emit.json`):
 | `store` (required) | Logical store name. Record-id brands are `<store>/<table>`, so ids of same-named tables in different stores are different types. |
 | `int` | `"safe-number"` (default) or `"bigint"` (`Int64`) |
 | `datetime` | `"sdk"` (default) or `"effect-datetime"` (millisecond, lossy) |
-| `fields` | Per field, keyed `table.path`: `int`, `datetime`, and presence overrides per operation |
+| `fields` | Per field, keyed `table.path` (`person.age`, `person.address.city`, `person.tags.*`): `int`, `datetime`, and presence overrides per operation. `table.id` sets the profile of a record id's key, and a function's name (`fn::double`) that of its arguments and result. An entry that names nothing in the document is an error (see below) |
 | `acknowledge` | `{ "<error code>": "<reason>" }`: error diagnostics generation may proceed past |
 | `names` | PascalCase names for tables whose default names collide |
 | `patch` | Also emit `<Table>Patch` JSON Patch unions (not yet qualified against an engine) |
+| `layer` | Emit a checked store Layer in `_layer.ts`. Enable in JSON or with `--layer`. Defaults to false. |
 | `pipeable` | Emit nested unary field schemas such as `Schema.Array(item).pipe(Schema.optionalKey)`. Enable in JSON or with `--pipeable`. Defaults to false. |
 | `importExtension` | `".js"` (default) or `".ts"`: the extension of the generated modules' imports of each other (`--import-extension`) |
 
@@ -103,6 +132,15 @@ emitter's own fixed formatting. Writes are atomic per file, unchanged files are
 not touched, and generated files no longer produced are removed (files without
 the generated header are never touched). `--check` writes nothing and exits 1
 when the directory is missing, edited, out of date or has stale files.
+
+An entry of `fields` has to name something: a declared field or one of its
+parents, a record id (`table.id`) or a function. One that names nothing, a
+misspelt path or a field since removed, would leave its settings applied to
+nothing without a word, so generation fails and lists each such key
+(`option-field-unknown`). A project that keeps such entries on purpose, for
+options shared between stores, acknowledges the code with a reason
+(`acknowledge: { "option-field-unknown": "…" }`, or `[typegen] acknowledge`
+under SurrealKit), and each is then a warning.
 
 Access definitions may include an `authenticate` expression. It contributes to
 the document digest and generated manifest, while older v2 documents without
@@ -136,6 +174,45 @@ with no entries is typed `SurrealSchema.NoEntries`, a named empty type, so
 the module does not write `{}` where lint rules report it. `Store` is not
 re-exported from `index.ts`, where a table named `store` owns that name.
 
+### Checking a deployed store
+
+Run `effect-surrealkit --input schema.json --store app --out generated --layer` on
+the reviewed document. This adds a `storeLayer` export. The ordinary generator
+and TypeScript compiler remain offline. A running program supplies an independent
+v2 observation of the selected namespace and database, obtained with
+`surrealkit typegen --no-generated-at` on a supported server.
+
+```ts
+import { Effect } from 'effect';
+import { storeLayer } from './generated/index.js';
+
+const checkedClient = storeLayer.layer(Effect.succeed(observedDocument));
+const program = Effect.gen(function* () {
+  const store = yield* storeLayer.StoreService;
+  return store.tables.person;
+}).pipe(Effect.provide(checkedClient));
+```
+
+Provide the SDK's `Surreal` service to this program. The generated Layer uses
+that service for its checks and the Kit client. It opens no connection and
+writes no definitions. Use `storeLayer.check(observation)` to check only the
+registry. Pass a fresh, trusted observation for this deployment. A compile
+document or a saved manifest alone cannot attest to the running database.
+
+`StoreSchemaChanged` identifies a different engine, scope, digest, generated
+contract or live catalog. `StoreMetadataUnavailable` identifies evidence the
+session could not establish, including unreadable metadata. Both stop Layer
+construction. The checks compare the full table and function set, including
+live field declarations, key shapes, events and indexes. Like the v2 compiler,
+the comparison reserves tables starting with `__` for Kit metadata. Use an independently
+reviewed snapshot for the same engine patch. A later migration requires a new
+check. The current CLI requires 4.0 or later for introspection.
+
+The [catalog test](test/checked-layer.test.ts) changes only the expression
+for `serial` on `pair` from `record::id(id)[1]` to `record::id(id)[0]`.
+The same generated store now fails with `StoreSchemaChanged` (reason
+`catalog`). Restoring the expression makes the check pass again.
+
 Each table gets one schema per operation, derived from the field-presence
 matrix of the contract (section 7):
 
@@ -164,6 +241,69 @@ endpoints are excluded, and NONE is only accepted where the matrix allows it.
 Every cell of the matrix is checked against a disposable engine in
 `test/presence.test.ts`.
 
+A Create input omits an explicit `undefined` at an optional key, including
+nested optional object fields. A required nullable field still requires a
+value, such as `null`. A Merge retains explicit NONE where the field is
+removable or resettable. Content keeps its own replacement contract.
+
+A descriptor's optional `idAliases` names fields that mirror the record key
+through a verified `record::id(id)` expression. A whole key has
+`{ kind: "key" }`. A statically selected tuple component has
+`{ kind: "component", position: 0 }` for the first item, with a name when
+declared. Read the mirror from the row. Supply the actual record key on a
+write. Generated write schemas reject aliases even when set to undefined.
+
+**A record id that names its parts.** SurrealDB 4.0 lets a table name the
+parts of a tuple key, `DEFINE FIELD id ON reading TYPE [city: string, at:
+datetime]`, and then answers each part as a field of every row. The document
+carries the names beside the key (`idKeyNames`, schema document v2 section
+5), and the modules follow them:
+
+```ts
+// ids.ts
+export const ReadingId = SurrealSchema.RecordIdFor("reading", {
+  key: Schema.Tuple([SurrealSchema.String, SurrealSchema.DateTime]),
+  parts: ["city", "at"],
+}).pipe(Schema.brand("app/reading"));
+
+// reading.ts
+export const Reading = Schema.Struct({
+  id: ReadingId,
+  city: SurrealSchema.String,
+  at: SurrealSchema.DateTime,
+  celsius: ReadingFields.celsius,
+});
+export const ReadingCreate = Schema.Struct({ celsius: ReadingFields.celsius });
+```
+
+- The key is still the tuple, and `ReadingId` decodes the ids it always
+  did; `parts` names its elements, and the descriptor repeats the names as
+  `idParts: ["city", "at"]`.
+- Each part is a required field of the selected row (`Reading`,
+  `ReadingRow`, `ReadingVisible`, `ReadingFromJson`), straight after `id`
+  and in the order the id declares, and of no write: its presence is
+  `required` in `select` and `excluded` in `create`, `merge` and `content`.
+  SurrealDB derives the value from the id and refuses any other, NONE
+  included. The client decodes rows strictly, so a row schema without the
+  parts would refuse every row of the table.
+- A part has exactly the schema of the key's element at its position, so
+  `row.city` and `row.id.id[0]` are one type and one value. Its integer
+  profile is therefore the id's: `fields: { "sample.id": { "int": "bigint"
+  } }` makes an integer part an `Int64` in the key and in the row together,
+  and a datetime part is an SDK `DateTime` under either datetime profile,
+  as every key holds it. An entry of `fields` for a part itself
+  (`"sample.channel"`) is refused: it has no setting of its own.
+- The parts are not in `<Table>Fields`, so `refine` and `replaceField`
+  cannot give the row another schema than the id's.
+
+The statement builders take such a key by its names (see
+[Reads and writes](#reads-and-writes)), and `schemaDrift` reports a database
+whose names differ. A relation table and a view cannot name the parts of
+their ids, and an unnamed tuple key is generated as before.
+`test/statement-engine.test.ts` ("a record id that names its parts") pins
+on the engine what this rests on: the shape of `components` in `INFO …
+STRUCTURE`, and that `SELECT *` and every write return the parts.
+
 Recognised assertions become client-side checks where the check is exact:
 literal membership narrows the type, int and float ranges become
 `isGreaterThan…`/`isLessThan…`, and `string::len` / `array::len` become
@@ -172,19 +312,19 @@ ranges stay server-side.
 
 ### What changes for existing users' requirements
 
-- The `effect` peer range is `^4.1.5`, raised from `^4.0.6`. A project on
-  `effect` 4.0.6 to 4.1.4 sees a peer warning, or a refused install under
-  strict peer checks, until it moves to 4.1.5 or later.
+- The `effect` peer range is `^4.1.7`, raised from `^4.0.6`. A project on
+  `effect` 4.0.6 to 4.1.6 sees a peer warning, or a refused install under
+  strict peer checks, until it moves to 4.1.7 or later.
 - `engines.node` is `>=22.21.1`, raised from `^20.19.0 || >=22.12.0`, and the
   same holds for `vite-plugin-surrealkit`. Node 20 and Node 22 before 22.21.1
   are no longer supported or tested; CI tests Node 22.21.1 and 24. 22.21.1 is
   the first Node 22 release on which the `.surql` imports work without a flag
   (see [the content mapper](#importing-surql-files-the-content-mapper)).
-- The `surrealdb` peer range is `^2.2.2`, raised from `^2.1.1`. The client
-  relies on what SDK 2.2.2 does: on the embedded engine SDK 2.1.1 fails 10 of
-  the package's tests (no `cbor.2` negotiation, no `Float16Array` codec,
-  negative zero sent as positive zero), 2.2.0 fails 3 and 2.2.1 fails 1. A
-  project on SDK 2.1.x or 2.2.0 to 2.2.1 moves to 2.2.2 or later.
+- The `surrealdb` peer is the 3.0 SDK, `^3.0.0-alpha.11`. The client uses
+  `isSurrealError` and `deliveryOf` to report request outcomes.
+  `@surrealdb/node`, the optional peer of the test kit's
+  embedded engine, is `^4.0.0`. The client and the test kit run on the 3.0
+  SDK, so a project on SDK 2.x moves to it.
 
 ### What changes for existing users of the emitter
 
@@ -211,6 +351,10 @@ The schemas change for schemas that use these kinds (see
 
 The output gains:
 
+- a table whose record id names its parts (SurrealDB 4.0) gets `parts` on
+  its id schema, `idParts` on its descriptor and each part as a field of its
+  selected row (see [What is generated](#what-is-generated)). Such a schema
+  could not be generated before 1.0.0-rc.7, so no existing output changes;
 - every table descriptor gains `fieldPermissions`, `indexes` and `visible`,
   and every table module a `<Table>Visible` export (with its `Type` and
   `Encoded` types), so a table whose PascalCase name is another table's
@@ -224,6 +368,12 @@ Code that spells out a descriptor's full type, or compares one with
 `toEqual`, sees the new keys. They are optional in `TableDescriptor`, so
 hand-written descriptors without them keep working.
 
+One option is checked where it was not, from 1.0.0-rc.7: an entry of
+`fields` whose key names nothing in the document fails generation
+(`option-field-unknown`) instead of being ignored. An options file with a
+misspelt or stale key has to drop the entry or acknowledge the code; one
+whose every entry names a field, an id or a function generates what it did.
+
 One schema is stricter at run time, with the same type: a closed object with
 no fields (the Create, Merge and Content of a SCHEMAFULL table whose only
 field is its id, or a `{}` literal kind) is now `SurrealSchema.EmptyObject`
@@ -231,6 +381,13 @@ instead of `Schema.Struct({})`, so a value other than `{}` fails to decode or
 encode instead of reaching SurrealDB (see
 [Interpretation notes](#interpretation-notes)). The generated modules need
 an `effect-surrealkit` that exports `EmptyObject`.
+
+`manifest.ts` records under `peers` the versions the generated code is
+written and tested against, `effect` 4.2.1 and `surrealdb` 3.0.0-alpha.14
+(`PEER_VERSIONS` of `effect-surrealkit/emitter`); 1.0.0-rc.6 recorded
+`effect` 4.1.7, and 1.0.0-rc.4 still recorded 4.1.5 and 2.2.2. A project
+that compares its generated files byte for byte (`surrealkit compile
+--check`) regenerates them.
 
 ### What changes for existing users of the client
 
@@ -676,6 +833,29 @@ The tables a text reports (`tables`, `openTargets`) do not change: such a
 target is still open there. A local whose table comes from a parameter, a
 codec or a subquery is not read.
 
+### Checking CONTENT
+
+With a schema document the renderer checks literal object keys and scalar
+values for a single known CREATE, UPDATE or UPSERT target. It reports missing
+required fields, repeated keys, disjoint scalar kinds and writes to derived
+fields. A direct, unconditional free parameter assignment also contributes
+to the generated binding contract. An expression such as a function call
+may need a separate check. The renderer reports `unverifiedContent` and
+the author must still declare the result codec.
+
+Pass `params` on a named text to `schemaProblems` to check the encoded types
+of the declared codecs, including a closed object supplied as a parameter.
+Set `requireVerifiedContent: true` in its third argument to return unresolved
+obligations as problems. Use a disposable engine to verify the application
+when inference stops. A text can pass the offline checks and still fail to
+parse on a server.
+
+In the [offline checks](test/content.test.ts), `site` requires a string
+`label`. Writing `CREATE site CONTENT {lable:'ok'};` reports both an
+undeclared field and a missing required field. For `{label:$name}`,
+`params: { name: Schema.NumberFromString }` passes because the codec encodes
+a number as a string. `params: { name: Schema.Number }` gives `contentKind`.
+
 ### What it does not check
 
 It lexes, it does not parse, so it does not know whether a text is valid
@@ -699,7 +879,7 @@ import { Effect } from 'effect';
 import * as SurrealSchema from 'effect-surrealkit';
 import { layer, run } from 'effect-surrealkit/client';
 import { eq, gte, param, select } from 'effect-surrealkit/statement';
-import { Surreal } from 'surrealdb';
+import { SurrealClient } from 'surrealdb/promise';
 import { PersonTable } from './generated/surreal/index.js';
 
 const adults = select(PersonTable)
@@ -711,14 +891,20 @@ const adults = select(PersonTable)
 // adults.sql: SELECT id AS id, name AS name, nickname AS nickname FROM ⟨person⟩
 //             WHERE age >= $minimum AND address.city = $city ORDER BY name ASC;
 
-const db = new Surreal();
-await db.connect(url, { namespace, database, authentication });
+const db = await SurrealClient.connect(url, { namespace, database, auth });
 
 const rows = await Effect.runPromise(
   run(adults, { minimum: 18, city: 'Leeds' }).pipe(Effect.provide(layer(db))),
 );
 // ReadonlyArray<{ id: PersonId; name: string; nickname: string | undefined }>
 ```
+
+`layer` and `make` take a Promise client or session of `surrealdb/promise`
+and run the client's requests through its `runEffect`, on its connection and
+session. On the SDK's Effect API, `layerSurreal` provides the client from the
+`Surreal` service in context (`Surreal.layerWebSocket(url)`, or
+`Surreal.layer()` over `NodeEngine.layer({ storage })`), with interactive
+transactions and live queries where that layer provides them.
 
 A misspelt field, a string compared with an int, a missing or extra binding
 and a wrong binding type are compile errors. Where a mistake would otherwise
@@ -952,6 +1138,26 @@ select(ReadingTable, reading).only().build();
 // SELECT * FROM ONLY type::record(s"reading", [$city, $at]);
 ```
 
+A table whose record id names its parts (`DEFINE FIELD id ON reading TYPE
+[city: string, at: datetime]`, SurrealDB 4.0; its descriptor has `idParts`)
+also takes the key as an object of those parts, every one of them, in any
+order. It is written as the array key it is, in the order the id declares,
+and a compile error names a part that is missing, unknown or of another
+type. `NamedKeyOf<typeof ReadingTable>` is that object's stored type:
+
+```ts
+const reading = recordId(ReadingTable, {
+  at: param('at', SurrealSchema.DateTime),
+  city: param('city', SurrealSchema.String),
+});
+// type::record(s"reading", [$city, $at])
+```
+
+The parts are also fields of the row, so `where((row) => eq(row.city, …))`
+compares one, which SurrealDB 4.0 plans as a range of the table's keys
+when the leading parts are fixed (`expectKeyRange` under
+[Testing](#testing)).
+
 `idRange(table, bounds)` is the records whose ids fall between two keys,
 a `select` subject that reads many rows: `from` (included) or `after`
 (excluded) starts it, `to` (excluded, as SurrealQL's `..` excludes it) or
@@ -964,6 +1170,9 @@ select(ReadingTable, idRange(ReadingTable, {
 })).build();
 // SELECT * FROM type::record(s"reading", [$city, $start]..=[$city, $end]);
 ```
+
+Each bound is a key as `recordId` takes it, so for a record id that names
+its parts a bound may be the object of them (`from: { city, at: start }`).
 
 Both render as `type::record`, whose key and bounds may be bindings:
 SurrealDB 3.3 and 4.0 parse no binding as a scalar key in a record id or
@@ -1218,6 +1427,38 @@ leaves out. Sets are not split.
 (`SELECT * OMIT ssn, notes`), and out of the row type; conditions and sort
 keys still read them. A projection names the fields it keeps instead, so
 the two do not combine. The conformance suite pins both clauses.
+
+### Selecting client inputs for a guarded write
+
+`createInput` projects a closed input codec from a generated table. Bind the
+client's fields once. Supply the rest from the transaction's checked locals.
+The normal `content` check still requires the complete record.
+
+```ts
+import { block, call, create, createInput, object, param, select } from 'effect-surrealkit/statement';
+
+const supplied = createInput(PaymentTable, 'amount');
+const charge = block()
+  .let('given', () => param('provided', supplied))
+  .let('wallet', () =>
+    select(WalletTable, param('wallet_id', WalletId)).forUpdate().only().build())
+  .throwIfNone('wallet', 'Missing wallet')
+  .throwIf($ => $.wallet.frozen, 'Frozen wallet')
+  .let('payment', $ =>
+    create(PaymentTable).content(object({
+      amount: $.given.amount,
+      wallet: $.wallet.id,
+      key: call(fn_payment_key, $.wallet.id, param('request', SurrealSchema.String)),
+    })).build())
+  .return($ => $.payment.id)
+  .build('charge');
+```
+
+Use this statement inside a transaction. A caller supplying `provided.key`
+fails before dispatch. A missing local key or an incompatible wallet fails
+type checking. Reuse the projection and the existing `object` builder across
+blocks. They retain the generated field codecs without another declaration
+of the writable shape.
 
 ### Blocks
 
@@ -1521,8 +1762,10 @@ unique indexes the text can duplicate a value of, by name (the analyzer
 cannot tell them from the text), so a duplicate on one is a typed
 `StatementIndexConflict` (see [A value that may already be
 taken](#a-value-that-may-already-be-taken)); a statement declared not to
-write is refused one. Only `part` and `sequence` import the
-analyzer, so code that uses only the builders does not bundle it.
+write is refused one. `declareThrows(statement, messages)` adds the `THROW`
+messages that the events a statement fires can raise, which no text shows
+(see [Running statements](#running-statements)). Only `part` and `sequence`
+import the analyzer, so code that uses only the builders does not bundle it.
 
 ### Statements from `.surql` files
 
@@ -2567,20 +2810,20 @@ const client = make(db);
 | --- | --- | --- |
 | `StatementEncodeError` | a binding failed its codec, or its encoded value is not one the SDK sends without loss (`path` says where inside it) | no, nothing was sent |
 | `StatementScopeError` | the client could not safely rename a shared variable, the SDK would discard an atomic binding, or a statement contains transaction control inside a transaction | no, nothing was sent |
-| `StatementThrown<Message>` | a `THROW` the statement declares; in a transaction, `statement` names the one that declares it (`one of …` when several do); `source` and `lines` say where, when the part records them | not by a transaction; a single statement's earlier statements commit on their own |
-| `StatementUnexpectedThrow` | a `THROW` whose message the statement does not declare (a dynamic message), with the thrown text as `reason` and the SDK's error as `cause` | as for `StatementThrown` |
+| `StatementThrown<Message>` | a `THROW` the statement declares, raised by its own text or by an event that a write of it fired (`event` then names that event, and `events` every event the message passed through); in a transaction, `statement` names the one that declares it (`one of …` when several do); `source` and `lines` say where, when the part records them | not by a transaction; a single statement's earlier statements commit on their own |
+| `StatementUnexpectedThrow` | a `THROW` whose message the statement does not declare (a dynamic message, or one an event throws), with the thrown text as `reason`, `event` and `events` when an event threw it, and the SDK's error as `cause` | as for `StatementThrown` |
 | `StatementConflict` | a transaction conflict that `retry` did not resolve | the conflicting transaction rolled back. Earlier independent statements may have committed |
 | `StatementIndexConflict<Index>` | a write would duplicate a value of a unique index the statement declares (`uniqueIndexes`; a write builder declares its table's), named by `index`, which is read from the engine's message ([surrealdb/surrealdb#7652](https://github.com/surrealdb/surrealdb/issues/7652) and [surrealdb/surrealdb#7726](https://github.com/surrealdb/surrealdb/issues/7726) ask for a structured error); in a transaction, `statement` names the one that declares it (`one of …` when several do). Prefer `upsert`, `INSERT IGNORE` or `.onDuplicate(…)` where a taken value is expected | not by that statement, nor by a transaction; a single statement's earlier statements commit on their own |
 | `StatementRecordExists` | a `CREATE` or `INSERT` of a record id that already exists | as for `StatementIndexConflict` |
-| `StatementRequestError` | any other failure of the request: transport, authentication, a SurrealQL error (a duplicate on an index the statement does not declare included), or the SDK refusing to send (a `RETURN` followed by another statement in a transaction), with the SDK's error as `cause` | unknown for a transport failure; otherwise no |
+| `StatementRequestError` | any other failure of the request: transport, authentication, a SurrealQL error (a duplicate on an index the statement does not declare included), or the SDK refusing to send (a `RETURN` followed by another statement in a transaction), with the SDK's error as `cause` and `delivery?: Delivery` (`'never-sent' \| 'outcome-unknown' \| 'answered'`) when `cause` is an SDK error instance (`isSurrealError(cause)`) | `delivery` tells whether the request reached the server; absent for non-SDK errors or a second copy of `surrealdb` |
 | `StatementEmptyResult` | a `create` or `relate` that returns rows (`nonEmpty`) returned NONE or an empty list: SurrealDB reports a write the session may not make as an empty result, without an error, so the session may lack permission | not by that statement |
 | `StatementDecodeError` | the answer of a statement or transaction known not to write (`writes: false`) is not what it declares: the number of results, a value where NONE belongs, or a last result its codec refuses | no |
 | `StatementWriteOutcomeError` | the same, for a request not known to be read-only; `request` names the statement or transaction and `cause` is the `StatementDecodeError` (naming the statement and result), with `committed: true` and a message saying the request succeeded and either its writes are committed (`writes: true`) or it may have written (`writes` unknown) | yes, whatever it wrote is committed: read it back before resending |
 | `StatementUnsupported` | the connection or engine refuses the requested feature | the feature did not start |
 | `TransactionOutcomeUnknown` | the commit of an interactive transaction, an atomic bulk write, or a multi-statement bulk chunk lacked an acknowledgement | unknown. Read back before replaying |
 | `BulkWriteError` | a non-atomic bulk chunk failed. Carries the failed chunk, confirmed preceding counts and the statement error | preceding chunks completed. The cause describes the failed chunk's outcome |
-| `LiveQueryClosed` | the engine killed the live query or the connection was lost | closing the subscription does not write data |
-| `WatchQueryClosed` | the observer lost its session, authorization or connection permanently, or the SDK reported a live-source overflow | the observer re-executes a read-only statement |
+| `LiveQueryClosed` | the engine killed the live query, the connection closed or the source reported a gap or overflow | closing the subscription does not write data |
+| `WatchQueryClosed` | the observer lost its session, authorization or connection permanently, or a live source reported a gap or overflow | the observer re-executes a read-only statement |
 
 Client error messages, default inspection, and JSON output omit raw server
 diagnostics, undeclared `THROW` text, keys from preflight binding values,
@@ -2611,6 +2854,54 @@ table: a write that calls a function writing to another table with a
 unique index of the same name reports that index under this name. A
 `block` and a `family` declare no unique index, so a duplicate inside one is
 a `StatementRequestError`.
+
+**A `THROW` inside an event.** When a write fires an event whose body
+throws, SurrealDB does not report it as it reports a `THROW` of the
+statement's own text. The error is `Internal`, not `Thrown`, and its message
+names the event in front of the thrown text, once for every event the
+failure passed through when one event's write fired another:
+
+```text
+Error while processing event check_reading: An error occurred: reading_refused
+Error while processing event copy_batch: Error while processing event check_reading: An error occurred: reading_refused
+```
+
+The client reads that message in the form the conformance suite pins on
+SurrealDB 3.3.4 and 4.0.1 ("a THROW inside an event"). `reason` is the thrown
+text alone (`reading_refused`), matched against the declared messages like
+any other; `event` is the first event named, the one the statement's own
+write fired; and `events` is all of them, outermost first, so its last is the
+event whose body threw. A message nothing declares is a
+`StatementUnexpectedThrow` with the same three fields. A `THROW` of a
+function the event calls is reported as the event's own. An event failure
+that is not a `THROW` (a duplicate on a unique index, a failed cast) has no
+thrown text and stays a `StatementRequestError`, whatever values its message
+quotes: the message is read from the left, an event's name ends at the first
+`: `, and only an event prefix or the `THROW` prefix may follow a name. A
+thrown text therefore keeps any text of its own that looks like one of the
+prefixes. The engine writes an event's name as it is, unescaped, so a
+`THROW` of an event whose name itself contains `: ` is not read and stays a
+`StatementRequestError`.
+
+An event is not part of a statement's text, so nothing derives these
+messages: a builder declares none, and `part` refuses a message its text
+never throws. `declareThrows(statement, messages)` adds them to any
+statement, and the client then fails with a `StatementThrown` typed by them:
+
+```ts
+import { create, declareThrows, param } from 'effect-surrealkit/statement';
+
+const addReading = declareThrows(
+  create(ReadingTable).content(param('reading', ReadingCreate)).build(),
+  ['reading_refused'],
+);
+// run(addReading, { reading }) can fail with
+// StatementThrown<'reading_refused'>, whose `event` is `check_reading`.
+```
+
+Nothing checks the declared messages against the schema: a message no event
+throws is never raised, and one an event throws without being declared is a
+`StatementUnexpectedThrow`. `make` takes the same messages in its `throws`.
 
 An `update` or `delete` by condition may match nothing, so its empty list is
 a result, not an error; so is a denied one (the conformance suite pins
@@ -2691,6 +2982,28 @@ batch, and its `cause` identifies the failing statement and result slot.
 Read back the receipt or record before deciding to replay. This outcome does
 not prove that a row changed: permissions and conditional writes can yield
 empty results.
+
+#### Returning a value inside a batch
+
+Keep a branch’s value as its final expression. For example, use
+`IF $ready { 1 } ELSE { 0 }` when more work follows. On SurrealDB
+3.3.5, `IF $ready { RETURN 1 }` can end the transaction and commit
+only the earlier writes. On 4.0.2 the same branch leaves the later
+statements reachable.
+
+For portability, `client.transaction` and a pipeline with
+`each: 'transaction'` reject a possible early branch return with
+`StatementScopeError` before sending on either version. The check
+uses the authored text, so even an untaken branch can trigger it.
+The same rule applies in an arithmetic expression, a function argument,
+a `SELECT` projection or a filter. In 3.3.5 the effect of returning
+inside a projection can depend on the input records. Prefer a branch
+value even if a test over a literal list happened to pass.
+Each wrapped pipeline member has its own transaction. A final
+`RETURN` in one member may precede the next member. A write’s
+`RETURN AFTER` clause also remains valid. Use `THROW` for a failure
+that should roll back the transaction. This scope check supplements
+testing the actual query on every supported engine.
 
 #### Several statements in one request: pipelines
 
@@ -2925,6 +3238,63 @@ arrives within 30 seconds, the client returns `TransactionOutcomeUnknown`
 without cancelling or retrying the commit. The SDK may still complete it.
 Read the data back before deciding whether to run the body again.
 
+#### Sharing an SDK transaction
+
+A protocol-v1 statement can join a transaction in either direction. With
+SDK alpha.11 or later, use the Effect transaction handle directly when
+the application already owns the transaction.
+
+```ts
+import { Effect } from 'effect';
+import { Surreal } from 'surrealdb';
+import { runOnTransaction, withScopedTransaction } from 'effect-surrealkit/client';
+
+const openedBySdk = Surreal.use(db =>
+  db.withTransaction(tx =>
+    Effect.gen(function* () {
+      yield* runOnTransaction(tx, debit, { from, amount });
+      return yield* tx.execute(credit, { to, amount });
+    }),
+  ),
+);
+
+const openedByKit = withScopedTransaction(tx =>
+  Effect.gen(function* () {
+    yield* tx.execute(debit, { from, amount });
+    return yield* tx.execute(credit, { to, amount });
+  }),
+);
+```
+
+The second form uses the SDK service already in the Effect context. Its
+executor also accepts protocol-v1 statements from another library. Each
+statement retains the argument list of its binder, the services required
+by its hooks and its own result and error types. The executor has no
+session selection or transaction controls. Both examples need
+`Capability.Transactions`, which an HTTP layer cannot supply. A dynamic
+caller using the opener on HTTP gets `StatementUnsupported` before the body runs.
+
+Pass an original Effect transaction handle to `runOnTransaction`. For
+the Promise API, use the handle’s `tx.execute(debit, [{ from, amount }])`.
+A write whose decoder fails within a transaction is still provisional.
+The error is `StatementDecodeError` with `committed: false`. Propagate it
+to cancel the transaction. The same acknowledged write on a standalone
+session reports `StatementWriteOutcomeError`.
+
+Only the opener can schedule retries. Pass the SDK’s `retryConflicts`
+option to `withScopedTransaction`. Retrying repeats the whole body,
+including any work outside the database. A conflict constructed by the
+body or carried from another attempt cannot authorize replay.
+`SurrealTransactionOutcomeUnknownError` means the SDK sent the commit
+without receiving an acknowledgement. Read back the affected data on an
+independent session before deciding how to proceed.
+
+For these two executors, `timed` returns one `transaction.execute` entry
+per successful statement. Its wait covers the whole SDK execution, including
+binding and decoding. The SDK does not expose separate phase clocks here.
+Timings omit statement names, query text, parameters and answers. A failed
+operation may have reached the server even if it produced no timing entry.
+
 #### Bulk writes
 
 Pass an iterable or an Effect `Stream` for a statement's list binding.
@@ -2947,11 +3317,62 @@ const wrote = client.bulk(insertPeople, { people }, { over: 'people', chunk: 250
 
 By default, embedded and WebSocket sessions begin one interactive
 transaction, send each chunk, then commit. An HTTP session sends one
-atomic batch containing **every chunk**, so the request size is unbounded
-by `chunk`. A stream is collected before sending that batch. The client
+atomic batch containing **every chunk**. The `chunk` option limits rows in
+each part, so it cannot bound the size of the combined HTTP request. A
+stream is collected before sending that batch. The client
 peeks one chunk so empty input sends nothing. If begin is unsupported it
 reuses that chunk and runs the hooks only on the fallback. Inside an
 existing transaction, `tx.bulk` uses its handle.
+
+Upgrade the SDK to a release exporting `HttpQueryBudget` before upgrading
+the Kit client. For a per-request HTTP byte ceiling, opt in when creating
+the connection.
+The ordinary HTTP, WebSocket and engine layers do not provide this operation.
+Use `httpBulk` from `effect-surrealkit/client` with the lists defined above.
+
+```ts
+import { HttpQueryBudget } from 'surrealdb';
+import { SurrealClient as SdkClient } from 'surrealdb/promise';
+import { httpBulk } from 'effect-surrealkit/client';
+
+const db = await SdkClient.connect(
+  HttpQueryBudget.layer('http://127.0.0.1:8000/rpc'),
+);
+try {
+  await db.runEffect(httpBulk(insertPeople, { people }, {
+    over: 'people', chunk: 250, maxRequestBytes: 65536, maxAtomicRows: 1000,
+  }));
+} finally {
+  await db.close();
+}
+```
+
+The ceiling must be a positive safe integer.
+The SDK checks the final encoded query RPC body before dispatch. This
+includes its ID, the transaction wrapper, renamed bindings, session
+variables and the negotiated codec. HTTP headers are outside the limit.
+An oversized atomic batch sends no write. The client never silently splits
+it or retries a smaller request. Use ordinary `client.bulk` for the original
+behavior. A grant from another connection fails before dispatch.
+
+For byte-bounded atomic input, streams and unsized iterables also need
+`maxAtomicRows`. Without it the operation refuses the input before
+pulling. An array or set can use its own size. An iterator stops at the
+first excess row and closes. Effect streams receive a take bound of the
+row limit plus one. Producers own any internal prefetch and should
+register resource cleanup with their stream scope. Neither limit can
+bound the size of an individual object in memory before encoding.
+
+The operation captures its options before it pulls input. Each run
+records the initial size of an array, set or map. The client
+reads values lazily and checks that size before pulling the next chunk.
+A size change, early end or excess row stops the operation. A non-atomic
+write reports the acknowledged prefix and counts the unsubmitted part
+of the initial size as unsent. An unexpected extra row is never submitted.
+Keep the source and its values stable until the operation ends.
+`beforeChunk` receives a separate array with the original row objects.
+Changing the array cannot add rows to a request. Objects are shared,
+so changing a row can still change its contents.
 
 With `atomic: false`, the client sends each chunk in one request and waits
 for its acknowledgement before pulling the next chunk. A chunk containing
@@ -2964,6 +3385,18 @@ counts for preceding chunks. A single-statement chunk with a lost response
 can have written, as can a chunk whose acknowledged result fails decoding.
 An unacknowledged atomic commit raises `TransactionOutcomeUnknown`, including
 when that commit covered one multi-statement chunk. Read back before replaying.
+
+For a non-atomic root write, use `onOutcome` for the final disjoint
+row counts on success, failure or interruption after preflight. `rowsCommitted` counts
+acknowledged input rows, including a chunk whose response failed decoding.
+`rowsFailed` counts confirmed refusals, `rowsUncertain` counts a chunk
+whose delivery could not be established, and `rowsUnsent` includes a
+chunk refused locally by the byte guard. An interrupted or failed unsized
+producer has an unknown tail, reported as `undefined`. Read back uncertain
+writes before deciding how to continue. `BulkWriteError.outcome` carries
+the same counts when that error is returned. Its original top-level counts
+still refer to earlier chunks. The callback runs as a finalizer, so keep
+it short and do not fail it.
 
 `beforeChunk` sees the original rows and can stop the operation with its
 own error. `onProgress` runs after acknowledgement, with a total for
@@ -3008,7 +3441,16 @@ const sum = stream(readings, { minimum: 10 }).pipe(
 ```
 
 This sends the statement's SurrealQL with the encoded `minimum` binding.
+Where the connection streams queries (the SDK's `Capability.Streaming`: the
+embedded engine and WebSocket), the rows of the value slot are emitted as
+the server sends them, before later statements of the request end. Over
+HTTP, or on a server that refuses to stream, the request is answered whole
+and its rows are emitted from that answer.
+
 Each consumer pull reads only far enough to decode and emit the next row.
+The [stream tests](test/sdk-stream-page.test.ts) take one row from a scripted
+SDK chunk of 150,000 rows. In a separate case the third row fails decoding.
+The first two reach the consumer and Kit never reads the fourth.
 Taking the first few rows or interrupting the effect closes the iterator
 and aborts the request. The connection can serve subsequent requests.
 `timed` reports one send, the time spent pulling from the iterator, the
@@ -3028,6 +3470,70 @@ small rows in four runs per method. Median peak RSS for `run` and `stream`
 was about 183 MiB and 256 MiB on embedded 4.0.1 with SurrealKV, and 168 MiB
 and 293 MiB for the client on WebSocket 3.3.4. Streaming provides early
 row delivery without a memory bound.
+
+#### Polling a server changefeed
+
+A Node worker can import `effect-surrealkit/changefeed` to recover one complete
+table commit per call. Use NodeNext resolution or a server bundler that selects
+the `node` export condition. The browser entry and live queries are unchanged.
+Only SurrealDB 4.0.2 is admitted. Some 3.x servers return only the anchor when
+another table changed, even with later commits available. An unsupported version
+fails before loading storage. Nothing changes the connection or switches modes.
+
+Each successful poll uses one bounded history query and three version requests.
+The reader checks the version before loading the checkpoint, after that load
+and before returning idle or attempting a commit. A version change observed
+at those points stops the poll. These checks cannot detect a replacement at
+the same version or a switch away and back between observations. The host
+must track the deployment generation and fence the commit atomically.
+
+Pair a generated table with its definition from the same decoded schema
+document. The caller owns a dedicated, authorized SDK session and the schedule.
+For example, given a generated `ViewerTable`, a `FeedScope`, its current lease
+and an implementation of `CheckpointStore<typeof ViewerTable>`:
+
+```ts
+import { poll } from "effect-surrealkit/changefeed";
+
+const step = poll(
+    { table: ViewerTable, definition, scope, current: currentLease },
+    store,
+);
+const progress = await sdk.runEffect(step);
+```
+
+The deployment must enable a changefeed and choose retention. Start only from
+an independently verified snapshot boundary or an explicitly approved retained
+stamp. Use `checkpoint(scope, ViewerTable, stamp)` with the exact bigint from
+that table and persist its result with the initial projection. The helper
+validates representation. It cannot establish snapshot consistency or retention.
+A missing checkpoint fails with `uninitialized`. There is no implicit latest
+position. Recreating a table can leave old history visible. Rotate the generation
+after a restore, feed change or recreation.
+
+Use opaque, non-secret scope identifiers. The host must verify endpoint,
+principal, policy, schema digest, generation and consumer on every lease check.
+Return `undefined` when authority lapses. The reader also checks the SDK
+namespace and database. A system reader can receive rows a record user cannot
+select. Keep full rows and delete originals inside the trusted projection.
+Authorize downstream reads separately.
+
+The query re-reads the stored stamp inclusively with a limit of two groups.
+A matching anchor alone yields `idle`. A missing anchor fails with
+`continuity`. Stop and reconcile against a verified snapshot on lost continuity
+or schema changes. Gaps in the numeric stamps alone carry no meaning.
+Generated codecs decode all changes before delivery. Creates and updates are
+upserts. With `INCLUDE ORIGINAL` the worker consumes the current row on an
+update and validates the original row on a deletion. The inverse update patch
+is not exposed. Groups cover one table only.
+
+In `commit`, fence the lease and compare the stored checkpoint to `previous`.
+Apply the whole group and save `next` in one transaction. Return `conflict`
+without applying anything if the comparison fails. For external actions, use a
+transactional outbox and deduplicate by partition, stamp and ordinal. Reload
+after interruption or an unknown commit outcome. Bound each call with an Effect
+deadline, serialize calls and back off on transient transport errors. SDK errors
+including denial and expired authentication propagate without credential changes.
 
 #### Live queries
 
@@ -3127,23 +3633,33 @@ Registering a live source requires a supported transport such as WebSocket.
 
 The Stream exposes `Loading`, `Current` with the decoded result, and `Stale`.
 After a transient disconnect, it reacquires listeners on the restored session
-and reads the current result. Periodic reads (every 30 seconds by default)
-also pick up changes in visibility that produced no notification. Reads and
-registrations use the same session. For a child SDK session, pass its owning
-connection to `make(session, { connection: db })`. Changing the database or
-access token ends that observation. Start a new one after a token rotation,
-identity change or permanent disconnect. Interrupting
-the Stream releases the listeners.
+and [reads again even without a new notification](test/continuity.test.ts).
+An event that arrives during a read or while the result waits for delivery
+invalidates that snapshot. The [burst test](test/watch-query.test.ts) sends
+2,048 notifications during a read and checks the very next `Current` value.
+Continuous changes can delay a fresh snapshot.
+
+Periodic reads (every 30 seconds by default) also pick up changes in
+visibility that produced no notification. Reads,
+registrations and connection events all go through the `runEffect` of the
+client or session given to `make`, so they share one session and its own
+connection: a child session (`client.newSession()`, `session.fork()`) needs
+nothing more, and no other connection can be named as its owner. Closing a
+session publishes no event; the observer reads the session's `closed` flag
+before each read, before delivering a snapshot and on each reconcile tick, and
+ends with `WatchQueryClosed` (reason `session-closed`). A session closed while
+the observer waits for a notification is therefore noticed at the next tick,
+within `reconcileEvery`. Changing the database or access token ends that
+observation. Start a new one after a token rotation, identity change or
+permanent disconnect. Interrupting the Stream releases the listeners.
 
 Use the current snapshot for display or cache refresh. For processing every
-committed change, keep a durable journal and checkpoint. On SDK 2.2.2, a
-notification can be lost between server registration and SDK attachment.
-The initial and periodic reads reconcile the view after such a gap. The
-published Node engine adapter 3.2.0 can silently discard early notifications
-at its dispatcher limit even with an SDK that reports overflow after attachment.
-When a source reports overflow, the observer fails with
-`WatchQueryClosed` (reason `source-overflow`). Start a fresh observation to
-acquire new registrations and read the current result.
+committed change, keep a durable journal and checkpoint. If a source reports
+a gap or overflow, the observer marks a previously published result `Stale`
+and fails with `WatchQueryClosed` (reason `source-gap` or `source-overflow`).
+Start a fresh observation to register again and read the current result.
+A raw live subscription reports `LiveQueryClosed` with reason `gap` or
+`overflow` instead.
 
 #### Transports
 
@@ -3153,21 +3669,21 @@ JavaScript's safe range, decimals, NaN and infinities, datetimes and
 durations with nanoseconds, UUIDs, bytes, sets, geometry, composite
 record IDs, and nested lists and objects.
 
-| Capability | 4.0.1 embedded | 4.0.0 WebSocket | 4.0.0 HTTP | 3.3.4 WebSocket | 3.3.4 HTTP |
-| --- | --- | --- | --- | --- | --- |
-| JavaScript SDK | 2.2.2 | 2.2.2 | 2.2.2 | 2.2.2 | 2.2.2 |
-| `run` | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only |
-| `transaction` | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only |
-| `pipeline`, each statement | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing |
-| `pipeline`, each transaction | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing |
-| `stream` | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing |
-| `withTransaction`, one statement | 3 requests, server timing | 3 requests, server timing | Unsupported | 3 requests, server timing | Unsupported |
-| `liveScoped`, start and kill | 2 requests, client timing only | 2 requests, client timing only | Unsupported | 2 requests, client timing only | Unsupported |
-| `bulk`, two chunks, atomic | 4 requests, server timing | 4 requests, server timing | 1 request, client timing only | 4 requests, server timing | 1 request, client timing only |
-| `bulk`, two chunks, non-atomic | 2 requests, client timing only | 2 requests, client timing only | 2 requests, client timing only | 2 requests, client timing only | 2 requests, client timing only |
-| Checked `-0` binding | refused before dispatch | refused before dispatch | refused before dispatch | refused before dispatch | refused before dispatch |
-| Unchecked `-0` binding | returned -0 | returned -0 | returned -0 | returned -0 | returned -0 |
-| Engine float literal `-0.0f` | preserved | preserved | preserved | preserved | preserved |
+| Capability | 4.0.2 embedded | 4.0.2 WebSocket | 4.0.2 HTTP | 3.3.5 WebSocket | 3.3.5 HTTP | 3.3.4 WebSocket | 3.3.4 HTTP |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| JavaScript SDK | 3.0.0-alpha.14 | 3.0.0-alpha.14 | 3.0.0-alpha.14 | 3.0.0-alpha.14 | 3.0.0-alpha.14 | 3.0.0-alpha.14 | 3.0.0-alpha.14 |
+| `run` | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only |
+| `transaction` | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only |
+| `pipeline`, each statement | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing |
+| `pipeline`, each transaction | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing |
+| `stream` | 1 request, client timing only | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing |
+| `withTransaction`, one statement | 3 requests, server timing | 3 requests, server timing | Unsupported | 3 requests, server timing | Unsupported | 3 requests, server timing | Unsupported |
+| `liveScoped`, start and kill | 2 requests, client timing only | 2 requests, client timing only | Unsupported | 2 requests, client timing only | Unsupported | 2 requests, client timing only | Unsupported |
+| `bulk`, two chunks, atomic | 4 requests, server timing | 4 requests, server timing | 1 request, client timing only | 4 requests, server timing | 1 request, client timing only | 4 requests, server timing | 1 request, client timing only |
+| `bulk`, two chunks, non-atomic | 2 requests, client timing only | 2 requests, client timing only | 2 requests, client timing only | 2 requests, client timing only | 2 requests, client timing only | 2 requests, client timing only | 2 requests, client timing only |
+| Checked `-0` binding | refused before dispatch | refused before dispatch | refused before dispatch | refused before dispatch | refused before dispatch | refused before dispatch | refused before dispatch |
+| Unchecked `-0` binding | returned -0 | returned -0 | returned -0 | returned -0 | returned -0 | returned -0 | returned -0 |
+| Engine float literal `-0.0f` | preserved | preserved | preserved | preserved | preserved | preserved | preserved |
 
 The counts include begin and commit for an interactive transaction, and
 start and kill for a live query. The interactive example runs one
@@ -3516,15 +4032,48 @@ const test = Effect.gen(function* () {
 | `layerFrom(connection, { namespace, database })` | The same over a connection a test already has (a server, the suite's engine). |
 | `loadSchema(text)` | Runs more schema text in the `TestDatabase`. |
 | `recordUser({ access, variables? })` | Signs a new record user up through a `DEFINE ACCESS … TYPE RECORD` and returns `{ session, client }`, a client running as that session, closed with the scope: what a restricted session sees, row and field permissions included. |
-| `schemaDrift(store)` | The differences between what a store registry declares and what the `TestDatabase` defines, as a list (empty for a match): a declared table that is missing or of another kind, a relation whose `ENFORCED` flag or endpoint tables differ, and a declared index that is missing, of another kind or over other fields. It reads `INFO FOR DB STRUCTURE` and `INFO FOR TABLE … STRUCTURE`, which SurrealDB 3.3 and 4.0 answer alike. |
-| `expectIndex(statement, input, index)`, `expectNoIndex(…)` | Succeed when the engine's plan of a `SELECT` does (does not) read `index`; otherwise an `IndexExpectationError` naming the indexes it does read. `explain(statement, input)` returns the plan and its indexes. |
+| `schemaDrift(store)` | The differences between what a store registry declares and what the `TestDatabase` defines, as a list (empty for a match): a declared table that is missing or of another kind, a relation whose `ENFORCED` flag or endpoint tables differ, a record id whose named parts differ from the descriptor's `idParts` (kind `id-parts`; SurrealDB 4.0 lists them as the `id` field's `components`), and a declared index that is missing, of another kind or over other fields. It reads `INFO FOR DB STRUCTURE` and `INFO FOR TABLE … STRUCTURE`, which SurrealDB 3.3 and 4.0 answer alike for everything but those parts. |
+| `expectIndex(statement, input, index)`, `expectNoIndex(…)` | Succeed when the engine's plan of a `SELECT` does (does not) read `index`; otherwise an `IndexExpectationError` naming the indexes it does read. `explain(statement, input)` returns the plan, its `indexes` and its `keyRanges`. |
+| `expectKeyRange(statement, input, table)` | Succeeds when the engine's plan of a `SELECT` reads `table` by a range of its record ids, which SurrealDB 4.0 does for a condition on the leading named parts of a record id; otherwise a `KeyRangeExpectationError` whose `sources` name what the plan reads rows from. `keyRangesOf(plan)` lists the key ranges of a plan. The plan names it reads are those of SurrealDB 4.0.1. |
 | `fake(script)`, `fakeLayer(script)` | A client without an engine. It answers each statement by name with a value, a scripted reply, or a function of its encoded bindings. `calls` records requests and lifecycle operations. |
-| `result(value)`, `thrown(message)`, `conflict()`, `failure(message)` | Reply constructors for ordinary result slots and failures. |
+| `result(value)`, `thrown(message)`, `conflict()`, `failure(message)` | Reply constructors for ordinary result slots and failures. `thrown(message, { events })` is the message thrown inside an event, as SurrealDB 4.0 reports it, `events` naming each event it passed through, outermost first. |
 | `checkConstraintErrors` | An effect over `SurrealClient` that defines the table `effect_surrealkit_constraint_check` with a unique index, writes a duplicate value and an id that exists, removes the table, and returns `{ indexConflict, recordExists, got }`: whether each failed as `StatementIndexConflict` and `StatementRecordExists`, and the tag each failed with. Run it against a disposable database on a new engine version before relying on the two errors. |
 | `indexConflict(index)`, `recordExists()` | A duplicate on the unique index `index`, and a record id that exists, as SurrealDB reports them: `StatementIndexConflict` for a statement that declares `index` (otherwise `StatementRequestError`), and `StatementRecordExists`. |
 | `events(list)`, `unsupported(feature)` | Script a live subscription's events or a feature refusal, such as `{ begin: unsupported('interactive transaction') }`. |
+| `expectOperation(bound, expected, plan?)` | Run one `bind(statement, input)` through the current client and compare its decoded result by the statement codec's equivalence. Optional `{ index, expected: 'used' }` or `'unused'` plans a single SELECT with the same bindings first. |
+| `expectRollback(write, expected, observe, { before, during })` | Observe the baseline, check a provisional write and a distinct observation in the transaction, request cancellation and read the baseline again. Both operations are bound. Declare `writes: true` on the mutation and `writes: false` on the observation. |
 | `verifyStatements({ scopes, schema?, holes?, timeoutSeconds? })` | Sends each complete authored text once, with no bindings, to a discarded in-memory engine after the schema files, and fails with a `StatementVerificationError` on a parse error, a result count other than the analyzer's `slots`, or a text that does not finish within the timeout; what `statements --verify` runs. See [Checking texts on an engine](#checking-texts-on-an-engine---verify). |
 | `conflictingSession(session, { marker, times })` | Wraps an SDK session, injecting a transaction conflict into the first `times` sent requests with matching text. Returns the wrapped `session` and the `matched.count` readback. |
+
+For a generated `.surql` part, use `sequence(part).define(...)` and
+`bind` with actual inputs. Use a disposable database with trusted test
+statements. Unlike `verifyStatements`, these assertions use the client you
+supply and execute the query. Ordinary writes persist. The examples assume
+a fixture with one visible row and one restricted row.
+
+```ts
+import { bind, SurrealClient } from 'effect-surrealkit/client';
+import { expectOperation, expectRollback } from 'effect-surrealkit/testing';
+
+const visible = bind(byCode, { code: 'visible' });
+const hidden = bind(byCode, { code: 'hidden' });
+const testOperations = Effect.gen(function* () {
+  yield* expectOperation(visible, [4], { index: 'probe_code', expected: 'used' });
+  yield* expectOperation(hidden, [8]);
+  const user = yield* recordUser({ access: 'user', variables: { marker: 'fixture' } });
+  yield* expectOperation(hidden, []).pipe(Effect.provideService(SurrealClient, user.client));
+  yield* expectRollback(bind(increment, { amount: 3 }), 7, visible, {
+    before: [4], during: [7],
+  });
+}).pipe(Effect.scoped, Effect.provide(memoryLayer({ schema })));
+```
+
+An `OperationExpectationError` names the phase and statement. Binding,
+decoding, transaction and index errors keep their existing types. The
+rollback assertion requires an interactive transport. HTTP reports
+`StatementUnsupported`. A successful readback establishes the observed
+state only. The client's cancellation acknowledgement is best effort.
+See `test/operation-engine.test.ts` for the fixtures and transport checks.
 
 `expectIndex` runs the statement with `EXPLAIN` appended, which plans it
 without running it. SurrealDB 3.3 and 4.0 answer with the same plan format, a
@@ -3532,6 +4081,45 @@ tree of `{ operator, attributes, children }` nodes in which a node that reads
 an index names it as `attributes.index` (an `IndexScan` for `=`, a range, and
 `ORDER BY` with `LIMIT`) and a table scan names none; `test/testing.test.ts`
 pins the plan of each builder shape on both engines.
+
+`expectKeyRange` reads the same plan for another node. On SurrealDB 4.0 a
+table whose record id names its parts (`DEFINE FIELD id ON reading TYPE
+[city: string, at: datetime]`) is read by a range of its record ids, with no
+index, when the conditions fix the leading parts: `WHERE city = $city`, and
+`WHERE city = $city AND at >= $start`, plan as a `KeyRangeScan` node whose
+attributes name the `table`, the fixed parts as `key` (`city = 'London'`) and
+the bounds on the next part as `range`. A condition that fixes no leading
+part (`WHERE at >= $start` alone) plans as a `TableScan` under a `Filter`,
+which is what the expectation is for:
+
+```ts
+const inCity = select(ReadingTable)
+  .where((row) => eq(row.city, param('city', SurrealSchema.String)))
+  .build('readings of a city');
+yield* expectKeyRange(inCity, { city: 'London' }, 'reading');
+```
+
+A record-id range given as the subject is not a choice of the planner and
+is not listed: `FROM reading:[…]..[…]` plans as a `RecordIdScan`, and the
+`type::record(…)` call that `idRange` and `recordId` build as a `Values`
+node, a value known only when the statement runs. **These names are specific
+to the engine version.** They are the ones SurrealDB 4.0.1 writes, pinned in
+`test/testing.test.ts` ("key ranges"); a plan is not a stable interface, so
+after an engine upgrade a failing expectation may mean that the names
+changed, not the plan. SurrealDB 3.3 has neither named parts nor the node,
+and the expectation always fails there.
+
+The [ledger test](test/keyset-engine.test.ts) resumes after ordinal 3 in
+zone `east` with `ordinal > 3 AND ordinal <= 9`. SurrealDB 4.0.2 uses
+`KeyRangeScan` on the named key. The 3.3.5 fixture uses mirrored fields and
+a `TableScan`. The test interrupts the reader between fetching a page and
+saving progress. The checkpoint stays at 3. Inserts above 9 stay outside the
+result. A page of `[4, 6, 7]` fails because 5 is missing.
+
+This example requires a writer that guarantees an immutable, gap-free prefix
+through 9 and a reader that checks the checkpoint against independent sink
+progress. A cursor alone can miss late inserts below it. Refetch a complete
+snapshot when the application cannot prove continuity.
 
 The scripted client is the real client over a scripted transport, so it
 refuses what the real one refuses before anything would be sent: a binding
@@ -3703,7 +4291,11 @@ SurrealKit's own test suite under `typegen_corpus/compiled/`, and every input
 document is validated against the published JSON Schema. The golden
 comparison ignores the emitter version in `manifest.ts` (and SurrealKit's pin
 ignores the SurrealKit and engine versions), so a release does not mean
-regenerating them.
+regenerating them. It compares `peers`, which is `PEER_VERSIONS`, and
+`test/peer-versions.test.ts` fails when `PEER_VERSIONS` differs from the
+`effect` or `surrealdb` installed, so a bump of either updates
+`PEER_VERSIONS` and regenerates the goldens and
+[the example](../../examples/effect-typegen).
 `test/types` compiles the golden modules with positive and `@ts-expect-error`
 fixtures under `strict` and `exactOptionalPropertyTypes`.
 `test/budget.test.ts` type-checks 300 generated statements (`test/budget-fixture.ts`:
@@ -3715,7 +4307,7 @@ counts transport calls for each execution method.
 
 The engine, statement, field-presence, analyzer and conformance suites need
 a real engine. A plain `bun run test` runs them on the in-process, in-memory
-engine of `@surrealdb/node` (SurrealDB 4.0.1; a dev dependency). Set one of these to run
+engine of `@surrealdb/node` (SurrealDB 4.0.2; a dev dependency). Set one of these to run
 them against a server instead, which is also the only way to run the JSON
 round trips over HTTP `/sql`; the embedded engine has no HTTP endpoint, so
 those are skipped (with a notice) without a server:
@@ -3736,15 +4328,17 @@ under `SURREAL_TRANSPORT=http`. Seven lanes are pinned: `embedded`,
 `binary-3.3`, `binary-3.3-http`, `remote-3.3`, `remote-3.3-http`,
 `remote-4.0` and `remote-4.0-http`. A lane is named by major and minor
 version, but its list is pinned against one exact release: `embedded` against
-the `@surrealdb/node` engine (4.0.1), the `binary-3.3` and `remote-3.3` lists
-against SurrealDB 3.3.4, and the `remote-4.0` lists against 4.0.0, the server
-the CI workflow starts. The transport matrix test compares with a golden named
+the `@surrealdb/node` engine (4.0.2), the `binary-3.3` lists against 3.3.4,
+the `remote-3.3` lists against both 3.3.4 and 3.3.5, and the `remote-4.0`
+lists against 4.0.2. CI starts 3.3.5 and 4.0.2. The transport matrix test compares with a golden named
 by the exact version (`test/golden/transports/<version>-<transport>.json`) and
 skips where there is none, so on another patch release of the same minor
-(a 4.0.1 server, say) it is skipped and `test:skips` reports it as skipped
-and not listed. Every run prints the pinned lanes; a
-lane without a list (`binary-4.0`, say) is reported as unpinned and not
-compared, and a list is written only from a passing run. After a change that
+(a 4.0.0 server, say) it is skipped and `test:skips` reports it as skipped
+and not listed. `test/ci.test.ts` fails when the server the CI workflow starts
+has no WebSocket or HTTP golden, or no `remote` list for either transport.
+Every run prints the pinned lanes; a lane without a list (`binary-4.0`, say)
+is reported as unpinned and not compared, and a list is written only from a
+passing run. After a change that
 is meant to skip or un-skip a test, rewrite the list from a passing run and
 commit it with the change:
 
@@ -3757,13 +4351,12 @@ SURREAL_URL=http://127.0.0.1:8000/rpc SURREAL_TRANSPORT=http bun run test:skips 
 UPDATE_SKIPS=1 SURREAL_BIN=/usr/local/bin/surreal bun run test:skips # rewrites test/skips/binary-3.3.txt
 ```
 
-A test that races a write against a statement sends the write with
-`Engine.aside` (`test/engine.ts`), on a connection of its own, and fails when
-the write lands after the statement has ended. Over HTTP the SDK sends
-through `fetch`, and on Node 26.7.0 (undici 8.9.0) a request to an origin can
-wait until another request to it has been answered, so a write sent through
-the client under test may not be concurrent at all; Node 22 and 24 send it at
-once.
+The block concurrency tests start an independent WebSocket writer before
+submitting the statement, including when the statement uses HTTP. The test
+server must support both protocols. The embedded engine uses the same client
+for concurrent queries. Each test checks the incremented balance and the
+number of committed payments while the first request is still outstanding.
+That last check catches a response delayed after the server committed.
 
 The content mapper has a suite of its own, because it needs TypeScript 7.1
 and the package's type check stays on TypeScript 5.9. `test/mapper-fixtures`
@@ -3813,3 +4406,32 @@ SURREALDB_HOST=ws://127.0.0.1:8000 SURREALDB_USER=root SURREALDB_PASSWORD=root \
 `scripts/roundtrip.mjs` compiles the corpus's portable modules, then runs
 `surrealkit test --exec`; the suite's first check is that the prepared
 database's `SURREALKIT_EXEC_SCHEMA_DIGEST` equals the compiled `semanticDigest`.
+
+### Browser, Worker and stream checks
+
+The CI host tests run on Linux x64 with a fresh in-memory server. Build the
+client with `bun ci --ignore-scripts` followed by `npm run build`. Set
+`SURREAL_BIN` to a 3.3.5 or 4.0.2 executable, `EXPECTED_SERVER` to that
+version and `CHROME_BIN` to a local Chromium executable. Then run
+
+```sh
+(cd test/runtime/workerd && bun ci --ignore-scripts)
+export WORKERD_BIN="$PWD/test/runtime/workerd/node_modules/@cloudflare/workerd-linux-64/bin/workerd"
+bun scripts/test-hosts.mjs
+```
+
+Each host checks native values, interruption, recovery and an uncertain write
+over WebSocket and HTTP. Both hosts use the built modules. A missing host or a
+missing check fails the command. To compare the same projection and decoder
+with raw SDK execution, use Node 26.13.1 on Linux with the same database
+settings. Keep both output files for comparison.
+
+```sh
+node scripts/bench-execution.mjs > measurements.jsonl
+node scripts/bench-report.mjs < measurements.jsonl > summary.json
+```
+
+The timing script uses fresh processes, 1, 128 and 1,024 rows, and 0, 10 and
+40 ms of added delay. It distinguishes first-row latency, completion, V8
+allocation and process peak RSS. Time to first row can regress even when
+total allocations fall.

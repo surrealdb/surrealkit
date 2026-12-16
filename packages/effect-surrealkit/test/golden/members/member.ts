@@ -65,7 +65,7 @@ export type MemberVisibleEncoded = typeof MemberVisible.Encoded;
 export const MemberCreate = Schema.Struct({
 	email: MemberFields.email,
 	handle: MemberFields.handle,
-	nickname: Schema.optionalKey(MemberFields.nickname),
+	nickname: SurrealSchema.createKey(MemberFields.nickname),
 	number: MemberFields.number,
 	profile: Schema.Struct({
 		bio: SurrealSchema.String,

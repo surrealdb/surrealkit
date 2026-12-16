@@ -449,6 +449,28 @@
 		},
 		{
 			"drop": false,
+			"id": 28,
+			"kind": {
+				"enforced": false,
+				"in": [
+					"reading"
+				],
+				"kind": "RELATION",
+				"out": [
+					"sample"
+				]
+			},
+			"name": "drawn_from",
+			"permissions": {
+				"create": false,
+				"delete": false,
+				"select": false,
+				"update": false
+			},
+			"schemafull": true
+		},
+		{
+			"drop": false,
 			"id": 4,
 			"kind": {
 				"enforced": false,
@@ -732,6 +754,36 @@
 				]
 			},
 			"name": "rates",
+			"permissions": {
+				"create": false,
+				"delete": false,
+				"select": false,
+				"update": false
+			},
+			"schemafull": true
+		},
+		{
+			"drop": false,
+			"id": 26,
+			"kind": {
+				"kind": "NORMAL"
+			},
+			"name": "reading",
+			"permissions": {
+				"create": false,
+				"delete": false,
+				"select": false,
+				"update": false
+			},
+			"schemafull": true
+		},
+		{
+			"drop": false,
+			"id": 27,
+			"kind": {
+				"kind": "NORMAL"
+			},
+			"name": "sample",
 			"permissions": {
 				"create": false,
 				"delete": false,

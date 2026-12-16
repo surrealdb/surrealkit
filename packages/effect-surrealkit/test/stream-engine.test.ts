@@ -1,5 +1,5 @@
-import { Effect, Result, Schema, Stream } from 'effect';
-import { DoneFrame, ValueFrame } from 'surrealdb';
+import { Effect, Option, Result, Schema, Stream } from 'effect';
+import type { QueryChunk } from 'surrealdb';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { makeWith } from '../src/client/client.js';
@@ -54,22 +54,28 @@ describe.skipIf(!engineConfigured)('streams on a disposable engine', () => {
 	});
 	afterAll(async () => engine?.stop());
 
-	it('V6.1: the SDK delivers one value frame per record and one terminal slot with statistics', async () => {
-		const rows: Array<unknown> = [];
-		const done: Array<DoneFrame<unknown, false>> = [];
-		for await (const frame of engine.db.query(read.sql).stream()) {
-			expect(frame.query).toBe(0);
-			if (frame instanceof ValueFrame) {
-				expect(frame.isSingle).toBe(false);
-				rows.push(frame.value);
-			} else {
-				expect(frame).toBeInstanceOf(DoneFrame);
-				if (frame instanceof DoneFrame) done.push(frame);
+	it('V6.1: the SDK streams the rows of a statement, then its end; the server time is the one the engine reports', async () => {
+		// HTTP does not stream: the stream is the whole answer, which has the server's time.
+		let serverTimed = true;
+		if (engine.transport !== 'http') {
+			const rows: Array<unknown> = [];
+			const finished: Array<QueryChunk> = [];
+			for await (const chunk of engine.db.sdk.queryStream(
+				read.sql,
+			) as AsyncIterable<QueryChunk>) {
+				expect(chunk.statement).toBe(0);
+				if (chunk.kind === 'rows') rows.push(...chunk.rows);
+				else {
+					expect(chunk.kind).toBe('finished');
+					finished.push(chunk);
+				}
 			}
+			expect(rows).toEqual(ordered);
+			expect(finished).toHaveLength(1);
+			// The embedded engine ends a streamed statement with no time; a server sends one.
+			serverTimed =
+				(finished[0] as { readonly time?: string }).time !== undefined;
 		}
-		expect(rows).toEqual(ordered);
-		expect(done).toHaveLength(1);
-		expect(done[0]?.stats?.duration).toBeDefined();
 		const client = makeClient(engine.db);
 		const [value, timings] = await run(
 			timed(Stream.runCollect(client.stream(read))),
@@ -80,16 +86,73 @@ describe.skipIf(!engineConfigured)('streams on a disposable engine', () => {
 				kind: 'stream',
 				name: read.name,
 				sends: 1,
-				server: expect.anything(),
-				statements: [
-					{
-						statement: read.name,
-						rows: 3,
-						server: expect.anything(),
-					},
-				],
+				statements: [{ statement: read.name, rows: 3 }],
 			},
 		]);
+		expect(timings[0]?.server !== undefined).toBe(serverTimed);
+		expect(timings[0]?.statements[0]?.server !== undefined).toBe(
+			serverTimed,
+		);
+	});
+
+	it('yields the rows of the value slot before a later statement of the request ends, where the connection streams', async () => {
+		const statement = make({
+			...read,
+			sql: `${read.sql} SLEEP 1500ms;`,
+			slots: 2,
+			valueSlot: 1,
+		});
+		const started = Date.now();
+		const first = await run(
+			Stream.runHead(makeClient(engine.db).stream(statement)),
+		);
+		expect(Option.getOrUndefined(first)).toEqual(ordered[0]);
+		const elapsed = Date.now() - started;
+		// Over HTTP the rows come with the whole answer, after the SLEEP.
+		if (engine.transport === 'http')
+			expect(elapsed).toBeGreaterThanOrEqual(1400);
+		else expect(elapsed).toBeLessThan(1000);
+	});
+
+	it('a reader that leaves without aborting ends the request', async () => {
+		let settled = false;
+		const transport = sdkTransport((effect, signal) =>
+			Promise.resolve(
+				engine.db.runEffect(
+					effect,
+					signal === undefined ? undefined : { signal },
+				),
+			).finally(() => {
+				settled = true;
+			}),
+		);
+		const frames = transport
+			.stream(
+				{
+					mode: 'query',
+					sql: read.sql,
+					bindings: {},
+					parts: [
+						{
+							statement: read,
+							bindings: {},
+							sent: {},
+							offset: 0,
+							slots: 1,
+						},
+					],
+				},
+				new AbortController().signal,
+			)
+			[Symbol.asyncIterator]();
+		expect(await frames.next()).toMatchObject({
+			value: { kind: 'row', value: ordered[0] },
+		});
+		await frames.return?.(undefined);
+		for (let wait = 0; wait < 50 && !settled; wait++)
+			await new Promise((resolve) => setTimeout(resolve, 20));
+		expect(settled).toBe(true);
+		expect(await engine.db.query(read.sql)).toEqual([ordered]);
 	});
 
 	it('V6.2: taking the first row aborts and consumes no more frames; the connection serves the next query', async () => {

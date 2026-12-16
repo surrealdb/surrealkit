@@ -118,11 +118,54 @@ const sameKey = (a: unknown, b: unknown): boolean => {
 const tableMismatch = (expected: string, actual: string): string =>
 	`expected a record id of table \`${expected}\`, got one of table \`${actual}\``;
 
+/** The field names every record has, which no part of a record id may take. */
+const RESERVED_PARTS: ReadonlyArray<string> = ['id', 'in', 'out'];
+
+/**
+ * Checks the names of the parts of a tuple key: one plain identifier for
+ * each element of `key`, each once, none a field every record has. It is
+ * what SurrealDB 4.0 takes in `DEFINE FIELD id … TYPE [city: string, at:
+ * datetime]`.
+ */
+const checkParts = (
+	table: string,
+	key: Schema.Top,
+	parts: ReadonlyArray<string>,
+): void => {
+	const elements = (key as { readonly elements?: unknown }).elements;
+	if (!Array.isArray(elements)) {
+		throw new TypeError(
+			`the record id of \`${table}\` names its parts (${parts.join(', ')}), so its key is a \`Schema.Tuple\` with one element for each`,
+		);
+	}
+	if (elements.length !== parts.length) {
+		throw new RangeError(
+			`the record id of \`${table}\` names ${parts.length} part(s) (${parts.join(', ')}) of a key that has ${elements.length}`,
+		);
+	}
+	for (const [index, name] of parts.entries()) {
+		if (
+			!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ||
+			RESERVED_PARTS.includes(name)
+		) {
+			throw new RangeError(
+				`\`${name}\` cannot name a part of the record id of \`${table}\`: a part's name is a plain identifier other than ${RESERVED_PARTS.join(', ')}`,
+			);
+		}
+		if (parts.indexOf(name) !== index) {
+			throw new RangeError(
+				`the record id of \`${table}\` names the part \`${name}\` twice`,
+			);
+		}
+	}
+};
+
 const makeRecordIdFor = <Tb extends string, K extends Schema.Top, T, E>(
 	table: Tb,
 	key: K,
 	keyCode: (keyRuntime: string) => string,
 	typeCode: (keyType: string) => string,
+	parts?: ReadonlyArray<string>,
 ) =>
 	Schema.declareConstructor<T, E>()(
 		[key],
@@ -195,7 +238,10 @@ const makeRecordIdFor = <Tb extends string, K extends Schema.Top, T, E>(
 			expected: `a record id of table ${table}`,
 			representation: {
 				id: 'effect-surrealkit/RecordIdFor',
-				payload: { table },
+				payload:
+					parts === undefined
+						? { table }
+						: { table, parts: [...parts] },
 			},
 			toCode: ({ typeParameters: [keyParameter] }) =>
 				runtimeCode(
@@ -227,6 +273,15 @@ const makeRecordIdFor = <Tb extends string, K extends Schema.Top, T, E>(
  * (for example `Int` for `DEFINE FIELD id ON t TYPE int`, or a `Struct` for
  * an object key); without it, any key the SDK produces is accepted.
  *
+ * With `parts`, the elements of a tuple `key` are named, in order, as
+ * SurrealDB 4.0 names them in `DEFINE FIELD id ON reading TYPE [city:
+ * string, at: datetime]`: `RecordIdFor("reading", { key:
+ * Schema.Tuple([String, DateTime]), parts: ["city", "at"] })`. The key is
+ * still the tuple, and the id decodes and encodes as before; the names say
+ * which field of a row each element is. A generated table descriptor
+ * repeats them as `idParts`, which is what `recordId` and `idRange` read
+ * to take a key by its parts' names.
+ *
  * Brand the result per logical store in generated code:
  * `RecordIdFor("person").pipe(Schema.brand("app/person"))`.
  */
@@ -239,7 +294,7 @@ export function RecordIdFor<const Tb extends string>(
 >;
 export function RecordIdFor<const Tb extends string, K extends Schema.Top>(
 	table: Tb,
-	options: { readonly key: K },
+	options: { readonly key: K; readonly parts?: ReadonlyArray<string> },
 ): Schema.declareConstructor<
 	RecordIdOf<Tb, K['Type']>,
 	RecordIdOf<Tb, K['Encoded']>,
@@ -247,7 +302,10 @@ export function RecordIdFor<const Tb extends string, K extends Schema.Top>(
 >;
 export function RecordIdFor(
 	table: string,
-	options?: { readonly key: Schema.Top },
+	options?: {
+		readonly key: Schema.Top;
+		readonly parts?: ReadonlyArray<string>;
+	},
 ): Schema.Top {
 	if (options === undefined) {
 		return makeRecordIdFor(
@@ -257,11 +315,17 @@ export function RecordIdFor(
 			() => `Surreal.RecordId<${quote(table)}>`,
 		);
 	}
+	const parts = options.parts;
+	if (parts !== undefined) checkParts(table, options.key, parts);
 	return makeRecordIdFor(
 		table,
 		options.key,
-		(key) => `RecordIdFor(${quote(table)}, { key: ${key} })`,
+		(key) =>
+			parts === undefined
+				? `RecordIdFor(${quote(table)}, { key: ${key} })`
+				: `RecordIdFor(${quote(table)}, { key: ${key}, parts: ${quoteList(parts)} })`,
 		(key) => `SurrealSchema.RecordIdOf<${quote(table)}, ${key}>`,
+		parts,
 	);
 }
 

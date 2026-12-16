@@ -46,16 +46,16 @@
 		}
 	},
 	"dependencies": {
-		"picomatch": "^4.0.3"
+		"picomatch": "^4.0.7"
 	},
 	"devDependencies": {
 		"@biomejs/biome": "2.4.2",
 		"@types/node": "^24.3.0",
 		"@types/picomatch": "^4.0.2",
-		"tsup": "^8.2.4",
+		"tsup": "^9.0.0",
 		"typescript": "^5.9.2",
-		"vite": "^8.3.0",
-		"vitest": "^3.2.4"
+		"vite": "^8.4.4",
+		"vitest": "^5.1.2"
 	},
 	"repository": {
 		"type": "git",

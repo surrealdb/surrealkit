@@ -1,5 +1,12 @@
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import {
+	existsSync,
+	lstatSync,
+	readdirSync,
+	readFileSync,
+	statSync,
+} from 'node:fs';
 import path from 'node:path';
 
 import picomatch from 'picomatch';
@@ -432,13 +439,21 @@ function snapshotExisting(
 	return files;
 }
 
-/** One string describing every file under `dirs`, for change detection. */
+// An emitter can replace a file with the same bytes. Compare file names
+// and contents, ignoring directory timestamps and non-file entries.
 function snapshotKey(dirs: string[]): string {
-	const files = snapshotExisting(dirs, () => true);
-	return [...files.entries()]
-		.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-		.map(([file, print]) => `${file}=${print}`)
-		.join('\n');
+	const hash = createHash('sha256');
+	for (const dir of dirs) {
+		if (!existsSync(dir)) continue;
+		const entries = readdirSync(dir, { recursive: true, encoding: 'utf8' });
+		for (const entry of entries.sort()) {
+			const file = path.join(dir, entry);
+			if (!lstatSync(file).isFile()) continue;
+			const data = readFileSync(file);
+			hash.update(JSON.stringify([file, data.byteLength])).update(data);
+		}
+	}
+	return hash.digest('hex');
 }
 
 function createMatcher(
@@ -472,9 +487,13 @@ export function surrealkitPlugin(
 	let server: ViteDevServer | undefined;
 	let matchesSchemaFile: ((filePath: string) => boolean) | undefined;
 	let generatedDirs: string[] = [];
+	let verifyEdits: (() => void) | undefined;
 	// Files whose per-file update was held back while a generation ran.
 	const heldBack = new Set<string>();
 
+	// A failed generation can already have written a subset of its files.
+	// Compare its eventual recovery to the last complete set.
+	let beforeFailure: string | undefined;
 	let queued = false;
 	let queuedReason: string | undefined;
 	let running = false;
@@ -536,12 +555,21 @@ export function surrealkitPlugin(
 		}
 		if (!options.reloadOnGenerate) return;
 		// Only after a successful run, and only when the published output moved.
-		if (before !== undefined && snapshotKey(generatedDirs) === before) {
+		if (before !== undefined && published() === before) {
 			log.debug('generated files unchanged; no reload');
 			return;
 		}
 		server.hot.send({ type: 'full-reload' });
 		log.debug('sent full-reload to browser');
+	};
+
+	const published = (): string | undefined => {
+		try {
+			return snapshotKey(generatedDirs);
+		} catch {
+			log.debug('could not compare generated files');
+			return undefined;
+		}
 	};
 
 	const runOnce = async (reason: string): Promise<void> => {
@@ -550,7 +578,7 @@ export function surrealkitPlugin(
 		log.info(`running \`surrealkit ${verb}\` (${reason})`);
 		const before =
 			generating && generatedDirs.length > 0
-				? snapshotKey(generatedDirs)
+				? (beforeFailure ?? published())
 				: undefined;
 
 		let result: CommandResult;
@@ -576,10 +604,12 @@ export function surrealkitPlugin(
 					? 'Schema compile and type generation completed successfully'
 					: 'Database schema sync completed successfully',
 			);
+			beforeFailure = undefined;
 			reloadAfter(reason, before);
 			return;
 		}
 
+		beforeFailure = before;
 		const exit =
 			result.code === null
 				? `signal ${result.signal ?? 'unknown'}`
@@ -617,6 +647,7 @@ export function surrealkitPlugin(
 				queued = false;
 				queuedReason = undefined;
 				await runOnce(currentReason);
+				if (!disposed) verifyEdits?.();
 
 				if (queued) {
 					currentReason = queuedReason ?? 'queued';
@@ -729,6 +760,11 @@ export function surrealkitPlugin(
 				devServer.watcher.add(dir);
 			}
 
+			// Vite may combine changes to the same path within 50 ms. If a
+			// generation finishes before that window closes, the last save can
+			// otherwise be lost. Recheck only the files that triggered the run.
+			const edited = new Set<string>();
+			let verification: ReturnType<typeof setTimeout> | undefined;
 			const onSchemaEvent =
 				(event: 'add' | 'change' | 'unlink') =>
 				(filePath: string): void => {
@@ -738,6 +774,7 @@ export function surrealkitPlugin(
 
 					if (event === 'unlink') {
 						known.delete(filePath);
+						edited.delete(filePath);
 					} else {
 						const print = fingerprint(filePath);
 
@@ -746,6 +783,8 @@ export function surrealkitPlugin(
 						if (print !== undefined) {
 							if (known.get(filePath) === print) return;
 							known.set(filePath, print);
+							if (generating && options.debounceMs < 50)
+								edited.add(filePath);
 						}
 					}
 
@@ -759,6 +798,23 @@ export function surrealkitPlugin(
 			const onChange = onSchemaEvent('change');
 			const onUnlink = onSchemaEvent('unlink');
 
+			verifyEdits = () => {
+				if (!edited.size) return;
+				clearTimeout(verification);
+				verification = setTimeout(() => {
+					const paths = [...edited];
+					edited.clear();
+					for (const file of paths) {
+						const current = fingerprint(file);
+						if (
+							current !== undefined &&
+							current !== known.get(file)
+						)
+							onChange(file);
+					}
+				}, 50);
+			};
+
 			devServer.watcher.on('add', onAdd);
 			devServer.watcher.on('change', onChange);
 			devServer.watcher.on('unlink', onUnlink);
@@ -769,6 +825,8 @@ export function surrealkitPlugin(
 				if (disposed) return;
 				disposed = true;
 
+				clearTimeout(verification);
+				edited.clear();
 				devServer.watcher.off('add', onAdd);
 				devServer.watcher.off('change', onChange);
 				devServer.watcher.off('unlink', onUnlink);
@@ -802,11 +860,13 @@ export function surrealkitPlugin(
 		// after a successful generation. While a generation runs, its module set
 		// may be half published, so no per-file update goes out at all, whether
 		// or not `generatedDirs` names where it lands: the run ends with a reload.
-		hotUpdate({ file }) {
+		hotUpdate({ file, modules }) {
 			if (!generating || !server) return;
 			if (generatedDirs.some((dir) => isInside(dir, file))) return [];
 			if (running) {
-				heldBack.add(file);
+				// A watcher event with no matching modules is not a
+				// deferred update. Vite handles HTML changes separately.
+				if (modules.length !== 0) heldBack.add(file);
 				return [];
 			}
 		},

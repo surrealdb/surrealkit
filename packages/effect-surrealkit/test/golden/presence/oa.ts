@@ -32,7 +32,7 @@ export type OaVisibleEncoded = typeof OaVisible.Encoded;
 
 /** Input for `CREATE oa CONTENT` / `INSERT`. The record id is an operation argument. */
 export const OaCreate = Schema.Struct({
-	x: Schema.optionalKey(OaFields.x),
+	x: SurrealSchema.createKey(OaFields.x),
 });
 export type OaCreate = typeof OaCreate.Type;
 export type OaCreateEncoded = typeof OaCreate.Encoded;

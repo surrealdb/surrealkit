@@ -30,13 +30,31 @@ jobs:
                   # The published package is built without restoring a cache.
                   package-manager-cache: false
 
+            - name: Setup Bun
+              uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+              with:
+                  bun-version: 1.4.5
+                  no-cache: true
+
+            # Link the actual sibling build into the mapper tests on both paths.
+            - name: Build effect-surrealkit
+              working-directory: packages/effect-surrealkit
+              run: |
+                  bun ci --ignore-scripts
+                  npm run build
+
             - name: Install dependencies
-              run: npm install
+              run: bun ci --ignore-scripts
+
+            - name: Lint
+              run: npm run lint
 
             - name: Typecheck
               run: npm run typecheck
 
             - name: Test
+              env:
+                  SURQL_TESTS: required
               run: npm test
 
             - name: Build

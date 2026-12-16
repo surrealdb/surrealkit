@@ -28,6 +28,8 @@ const fixtures = [
 	'bulk-negative.ts',
 	'stream-negative.ts',
 	'live-negative.ts',
+	'scoped-transaction.ts',
+	'create-input.ts',
 ].map((file) => join(typesRoot, file));
 
 const directive = /^\s*\/\/ @ts-expect-error(?: \[([^\]\s]+)\])?/u;

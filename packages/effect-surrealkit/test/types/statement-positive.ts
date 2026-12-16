@@ -5,7 +5,7 @@
  */
 import { type Brand, Effect, Schema } from 'effect';
 import * as SurrealSchema from 'effect-surrealkit';
-import type { DateTime, Decimal } from 'surrealdb';
+import type { DateTime, Decimal, Uuid } from 'surrealdb';
 
 import {
 	type Bound,
@@ -39,6 +39,7 @@ import {
 	count,
 	create,
 	type Diff,
+	declareThrows,
 	deleteFrom,
 	div,
 	eq,
@@ -56,6 +57,7 @@ import {
 	median,
 	min,
 	mul,
+	type NamedKeyOf,
 	not,
 	or,
 	type Params,
@@ -72,6 +74,7 @@ import {
 	stddev,
 	sub,
 	sum,
+	type Thrown,
 	timeMax,
 	timeMin,
 	type UniqueIndexes,
@@ -408,6 +411,29 @@ same<
 	>
 >(true);
 
+// ---- A statement can also declare the messages an event of a table it
+// writes throws: they join its own, and the rest of its type is unchanged.
+
+export const createPersonGuarded = declareThrows(createPerson, [
+	'person_refused',
+]);
+same<Thrown<typeof createPersonGuarded>, 'person_refused'>(true);
+same<Result<typeof createPersonGuarded>, PersonRow>(true);
+same<UniqueIndexes<typeof createPersonGuarded>, 'uniq_email'>(true);
+export const guardedAndRefused = declareThrows(guarded, ['row_refused']);
+same<Thrown<typeof guardedAndRefused>, 'Not the owner' | 'row_refused'>(true);
+export const ranGuarded = run(createPersonGuarded, {
+	person: {} as PersonCreate,
+});
+same<
+	typeof ranGuarded,
+	Effect.Effect<
+		PersonRow,
+		StatementError<'person_refused', 'uniq_email'>,
+		SurrealClient
+	>
+>(true);
+
 // ---- Client: a write declares its table's unique indexes, and a duplicate
 // on one is a typed error whose `index` is the union of their names.
 
@@ -727,6 +753,111 @@ export const cityWeek = select(
 	.only()
 	.build();
 same<keyof Input<(typeof cityWeek)['params']>, 'city' | 'start' | 'end'>(true);
+
+// ---- A record id that names its parts (`DEFINE FIELD id ON reading TYPE
+// [city: string, at: datetime]`): the parts are fields of every selected row
+// and of no write, and a key is given by position or by name.
+
+// The row carries each part with the type the key holds at its position.
+same<
+	typeof Corpus.Reading.Type,
+	{
+		readonly id: Corpus.ReadingId;
+		readonly city: string;
+		readonly at: DateTime;
+		readonly celsius: number;
+	}
+>(true);
+same<(typeof Corpus.Reading.Type)['city'], Corpus.ReadingId['id'][0]>(true);
+same<(typeof Corpus.Reading.Type)['at'], Corpus.ReadingId['id'][1]>(true);
+same<(typeof Corpus.Sample.Type)['device'], Corpus.SampleId['id'][0]>(true);
+same<(typeof Corpus.Sample.Type)['channel'], Corpus.SampleId['id'][1]>(true);
+same<(typeof Corpus.Sample.Type)['at'], Corpus.SampleId['id'][2]>(true);
+// No write takes them.
+same<typeof Corpus.ReadingCreate.Type, { readonly celsius: number }>(true);
+same<typeof Corpus.ReadingMerge.Type, { readonly celsius?: number }>(true);
+same<typeof Corpus.ReadingContent.Type, { readonly celsius: number }>(true);
+same<(typeof Corpus.ReadingTable)['idParts'], readonly ['city', 'at']>(true);
+same<
+	(typeof Corpus.SampleTable)['idParts'],
+	readonly ['device', 'channel', 'at']
+>(true);
+// The key by its parts' names: what each position holds, under its name.
+same<
+	NamedKeyOf<typeof Corpus.ReadingTable>,
+	{ readonly city: string; readonly at: DateTime }
+>(true);
+same<
+	NamedKeyOf<typeof Corpus.SampleTable>,
+	{ readonly device: Uuid; readonly channel: number; readonly at: DateTime }
+>(true);
+// A table whose id names nothing has no such key.
+same<NamedKeyOf<typeof Corpus.IdArrayTable>, never>(true);
+same<NamedKeyOf<typeof Corpus.IdObjectTable>, never>(true);
+export const readingByName = select(
+	Corpus.ReadingTable,
+	recordId(Corpus.ReadingTable, {
+		at: param('at', SurrealSchema.DateTime),
+		city: param('city', SurrealSchema.String),
+	}),
+)
+	.only()
+	.build();
+same<Result<typeof readingByName>, typeof Corpus.ReadingRow.Type | undefined>(
+	true,
+);
+same<
+	Input<(typeof readingByName)['params']>,
+	{ readonly city: string; readonly at: DateTime }
+>(true);
+// By position, as any array key.
+export const readingByPosition = select(
+	Corpus.ReadingTable,
+	recordId(Corpus.ReadingTable, [
+		'London',
+		param('at', SurrealSchema.DateTime),
+	]),
+).build();
+// A constant part is inlined; a three-part key.
+export const sampleByName = create(
+	Corpus.SampleTable,
+	recordId(Corpus.SampleTable, {
+		device: param('device', SurrealSchema.Uuid),
+		channel: 3,
+		at: param('at', SurrealSchema.DateTime),
+	}),
+)
+	.content(param('sample', Corpus.SampleCreate))
+	.build();
+same<keyof Input<(typeof sampleByName)['params']>, 'device' | 'at' | 'sample'>(
+	true,
+);
+// A range bound is a key: by name or by position.
+export const readingWeek = select(
+	Corpus.ReadingTable,
+	idRange(Corpus.ReadingTable, {
+		from: {
+			city: param('city', SurrealSchema.String),
+			at: param('start', SurrealSchema.DateTime),
+		},
+		to: [
+			param('city', SurrealSchema.String),
+			param('end', SurrealSchema.DateTime),
+		],
+	}),
+).build();
+same<keyof Input<(typeof readingWeek)['params']>, 'city' | 'start' | 'end'>(
+	true,
+);
+// A part is a field of the row, to compare and to project.
+export const readingsOfCity = select(Corpus.ReadingTable)
+	.where((row) => eq(row.city, param('city', SurrealSchema.String)))
+	.project((row) => ({ at: row.at, celsius: row.celsius }))
+	.build();
+same<
+	Result<typeof readingsOfCity>,
+	ReadonlyArray<{ readonly at: DateTime; readonly celsius: number }>
+>(true);
 
 // ---- UPSERT, INSERT and every RETURN mode: the result follows the verb,
 // the subject and the mode.

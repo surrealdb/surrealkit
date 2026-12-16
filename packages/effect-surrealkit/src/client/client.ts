@@ -16,7 +16,7 @@ import {
 	type Scope,
 	Stream,
 } from 'effect';
-import type { Surreal, SurrealSession } from 'surrealdb';
+import type { Surreal } from 'surrealdb';
 
 import type { ElementOf } from '../statement/expr.js';
 import type { LiveStatement } from '../statement/live.js';
@@ -62,7 +62,9 @@ import { checkValues, encode } from './internal/encode.js';
 import { joinWith, requestPart } from './internal/join.js';
 import { recording, traced } from './internal/trace.js';
 import {
+	contextRunner,
 	type Request,
+	type Signal,
 	sdkTransport,
 	sending,
 	type Transport,
@@ -83,16 +85,20 @@ import {
 } from './watch-query.js';
 
 /**
- * What a client needs from a connection or session. Interactive transactions
- * and live queries also require the corresponding optional SDK methods.
+ * What a client needs from a Promise client or session of
+ * `surrealdb/promise`: `runEffect`, which runs an Effect of the SDK on that
+ * client's connection and session. Interactive transactions and live queries
+ * also need the connection's layer to provide them.
  */
-export type Queryable = Pick<SurrealSession, 'query' | 'transaction'> &
-	Partial<Pick<SurrealSession, 'beginTransaction' | 'liveOf'>>;
-
-export interface ClientOptions {
-	/** The owning connection when observing queries on a child SDK session. */
-	readonly connection?: Surreal;
+export interface Queryable {
+	readonly runEffect: <A, E>(
+		program: Effect.Effect<A, E, Surreal>,
+		options?: { readonly signal?: Signal | undefined },
+	) => PromiseLike<A>;
 }
+
+/** Kept for the 0.x signature; nothing is read from it. */
+export type ClientOptions = Record<never, never>;
 
 export interface RunOptions {
 	/**
@@ -324,15 +330,28 @@ export class SurrealClient extends Context.Service<SurrealClient, Client>()(
 ) {}
 
 /**
- * A client over an SDK connection or session.
+ * A client over a Promise client or session of `surrealdb/promise`.
  *
  * @example
- * const db = new Surreal();
- * await db.connect(url, { namespace, database, authentication });
+ * const db = await SurrealClient.connect(url, { namespace, database });
  * const client = make(db);
  */
-export const make = (db: Queryable, options?: ClientOptions): Client =>
-	makeWith(sdkTransport(db, options?.connection));
+export const make = (db: Queryable, _options?: ClientOptions): Client =>
+	makeWith(sdkTransport(db));
+
+/**
+ * A client over the SDK's Effect API: the `Surreal` service in context, with
+ * the capabilities its layer provides (interactive transactions, live
+ * queries) where it provides them.
+ */
+export const fromSurreal: Effect.Effect<Client, never, Surreal> = Effect.map(
+	Effect.context<Surreal>(),
+	(context) => makeWith(sdkTransport(contextRunner(context))),
+);
+
+/** Provides {@link SurrealClient} from the SDK's `Surreal` service. */
+export const layerSurreal: Layer.Layer<SurrealClient, never, Surreal> =
+	Layer.effect(SurrealClient, fromSurreal);
 
 const makeRun =
 	(transport: Transport, sdkRetry?: false): Client['run'] =>
@@ -537,7 +556,7 @@ export const makeWith = (transport: Transport): Client => ({
 	watchQuery: makeWatchQuery(transport, makeRun(transport, false)),
 });
 
-/** Provides {@link SurrealClient} from an SDK connection or session. */
+/** Provides {@link SurrealClient} from a Promise client or session. */
 export const layer = (
 	db: Queryable,
 	options?: ClientOptions,

@@ -1,10 +1,11 @@
 import { Effect, Schedule, Schema } from 'effect';
-import { BoundQuery, QueryError } from 'surrealdb';
+import { BoundQuery, Surreal, SurrealQueryError } from 'surrealdb';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import {
 	bind,
 	make as makeClient,
+	type Queryable,
 	StatementConflict,
 } from '../src/client/index.js';
 import { make } from '../src/statement/index.js';
@@ -21,6 +22,15 @@ if (!engineConfigured) {
 		`[effect-surrealkit] conflicting session suite skipped: ${engineSkipReason}`,
 	);
 }
+
+/** Runs a call of the SDK's Effect API on a session, as the client does. */
+const through = <A>(
+	session: Queryable,
+	call: (db: Surreal['Service']) => Effect.Effect<A, unknown>,
+): Promise<A> =>
+	Promise.resolve(
+		session.runEffect(Effect.flatMap(Effect.service(Surreal), call)),
+	);
 
 const marker = 'injected conflict';
 const bump = make({
@@ -68,7 +78,10 @@ describe.skipIf(!engineConfigured)(
 					Effect.flip(client.run(bump)),
 				);
 				expect(failure).toBeInstanceOf(StatementConflict);
-				expect(failure).toHaveProperty('cause', expect.any(QueryError));
+				expect(failure).toHaveProperty(
+					'cause',
+					expect.any(SurrealQueryError),
+				);
 			}
 			expect(await count()).toEqual([0]);
 			expect(await session.query('1;')).toEqual([1]);
@@ -97,7 +110,9 @@ describe.skipIf(!engineConfigured)(
 				await Effect.runPromise(client.transaction([bind(bump)])),
 			).toEqual([1]);
 			expect(
-				await session.transaction([new BoundQuery(bump.sql)]),
+				await through(session, (db) =>
+					db.transaction([new BoundQuery(bump.sql)]),
+				),
 			).toEqual([2]);
 			expect(matched.count).toBe(4);
 			expect(await count()).toEqual([2]);
@@ -147,16 +162,13 @@ describe.skipIf(!engineConfigured)(
 				marker,
 				times: 1,
 			});
-			const slots = await session
-				.query(sql)
-				.signal(undefined)
-				.responses();
+			const slots = await through(session, (db) => db.queryAnswers(sql));
 			expect(slots).toHaveLength(6);
 			expect(
 				slots.map((slot) =>
-					slot.success
+					slot.ok
 						? 'ok'
-						: (slot.error as QueryError).details?.kind,
+						: (slot.error as SurrealQueryError).details?.kind,
 				),
 			).toEqual([
 				'NotExecuted',
@@ -168,110 +180,30 @@ describe.skipIf(!engineConfigured)(
 			]);
 			expect(matched.count).toBe(1);
 			expect(await count()).toEqual([0]);
-			expect(await session.query(bump.sql).responses()).toMatchObject([
-				{ success: true, result: 1 },
-			]);
+			expect(
+				await through(session, (db) => db.queryAnswers(bump.sql)),
+			).toMatchObject([{ ok: true, value: 1 }]);
 			expect(matched.count).toBe(2);
 		});
 
-		it('rejects errors in excluded response slots and keeps selected indexes', async () => {
-			await expect(
-				engine.db.query("1; THROW 'excluded';").responses(0),
-			).rejects.toMatchObject({
-				kind: 'Thrown',
-				message: 'An error occurred: excluded',
-			});
-
-			const { session, matched } = conflictingSession(engine.db, {
-				marker,
-				times: 5,
-			});
-			const single = await session
-				.query('/* injected conflict */ 2;')
-				.responses(0);
-			const conflict = {
-				success: false,
-				error: { isTransactionConflict: true },
-			};
-			const collateral = {
-				success: false,
-				error: { isNotExecuted: true },
-			};
-			expect(single).toMatchObject([conflict]);
-
-			const multi = session.query('1; /* injected conflict */ 2;');
-			await expect(multi.responses(0)).rejects.toMatchObject({
-				isTransactionConflict: true,
-			});
-			await expect(multi.responses(1)).rejects.toMatchObject({
-				isNotExecuted: true,
-			});
-			expect(await multi.responses(1, 0)).toMatchObject([
-				conflict,
-				collateral,
-			]);
-			const duplicate = await multi.responses(0, 1, 0);
-			expect(duplicate).toHaveLength(3);
-			expect(Object.hasOwn(duplicate, 0)).toBe(false);
-			expect(duplicate[1]).toMatchObject(conflict);
-			expect(duplicate[2]).toMatchObject(collateral);
-			expect(matched.count).toBe(5);
-		});
-
-		it('injects direct collector and view reads, and forwards later views and disposal', async () => {
-			await reset();
-			const { session, matched } = conflictingSession(engine.db, {
-				marker,
-				times: 3,
-			});
-			const lazy = session.query(new BoundQuery(bump.sql));
-			const abandoned = lazy.rows();
-			await abandoned[Symbol.asyncDispose]();
-			expect(matched.count).toBe(0);
-			await expect(lazy.collect()).rejects.toMatchObject({
-				isTransactionConflict: true,
-			});
-			await expect(lazy.rows().next()).rejects.toMatchObject({
-				isTransactionConflict: true,
-			});
-			await expect(lazy.statements().next()).rejects.toMatchObject({
-				isTransactionConflict: true,
-			});
-			expect(await count()).toEqual([0]);
-			const view = lazy.rows<number>((n) => Number(n));
-			expect(await view.next()).toEqual({ value: 1, done: false });
-			await view[Symbol.asyncDispose]();
-			expect((await view.next()).done).toBe(true);
-			expect(await count()).toEqual([1]);
-			expect(matched.count).toBe(4);
-		});
-
-		it('only counts dispatched requests and injects a raw stream frame', async () => {
+		it("injects the SDK's query and passes a later one through", async () => {
 			await reset();
 			const { session, matched } = conflictingSession(engine.db, {
 				marker,
 				times: 1,
 			});
-			const reason = new Error('already aborted');
-			const aborted = new AbortController();
-			aborted.abort(reason);
 			await expect(
-				session.query(bump.sql).signal(aborted.signal).collect(),
-			).rejects.toBe(reason);
-			await expect(
-				session.transaction([new BoundQuery(bump.sql)], {
-					signal: aborted.signal,
-				}),
-			).rejects.toBe(reason);
-			expect(matched.count).toBe(0);
-			const frames = [];
-			for await (const frame of session.query(bump.sql).stream())
-				frames.push(frame);
-			expect(frames).toMatchObject([
-				{ query: 0, error: { isTransactionConflict: true } },
-			]);
+				through(session, (db) => db.query(bump.sql)),
+			).rejects.toMatchObject({
+				_tag: 'SurrealQueryError',
+				details: { kind: 'TransactionConflict' },
+			});
 			expect(await count()).toEqual([0]);
-			expect(matched.count).toBe(1);
+			expect(await through(session, (db) => db.query(bump.sql))).toEqual([
+				1,
+			]);
+			expect(await through(session, (db) => db.query('1;'))).toEqual([1]);
+			expect(matched.count).toBe(2);
 		});
 
 		it('forwards mutable own and inherited session data through the real receiver', () => {
@@ -295,8 +227,7 @@ describe.skipIf(!engineConfigured)(
 				writable: true,
 			});
 			const original = Object.assign(new SessionState(), {
-				query: engine.db.query.bind(engine.db),
-				transaction: engine.db.transaction.bind(engine.db),
+				runEffect: engine.db.runEffect.bind(engine.db),
 			});
 			Object.defineProperty(original, 'fixed', { value: 7 });
 			const { session } = conflictingSession(original, {
@@ -334,13 +265,11 @@ describe.skipIf(!engineConfigured)(
 			});
 			expect(session).not.toBe(original);
 			expect(await session.version()).toEqual(await original.version());
-			expect(session.namespace).toBe(original.namespace);
-			expect(session.database).toBe(original.database);
+			expect(session.sdk).toBe(original.sdk);
 
 			const key = Symbol('extra');
 			const custom = {
-				query: original.query.bind(original),
-				transaction: original.transaction.bind(original),
+				runEffect: original.runEffect.bind(original),
 				[key]: 8,
 				hint: 'extra',
 			};
@@ -350,8 +279,10 @@ describe.skipIf(!engineConfigured)(
 			});
 			expect(forwarded.hint).toBe('extra');
 			expect(forwarded[key]).toBe(8);
-			expect(forwarded.query).not.toBe(custom.query);
-			expect(await forwarded.query('1;')).toEqual([1]);
+			expect(forwarded.runEffect).not.toBe(custom.runEffect);
+			expect(await through(forwarded, (db) => db.query('1;'))).toEqual([
+				1,
+			]);
 		});
 	},
 );

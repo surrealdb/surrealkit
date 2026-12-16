@@ -1,6 +1,8 @@
 import { Schema, Stream } from 'effect';
-
-import type { Client } from '../../src/client/index.js';
+import type { Capability, Transport } from 'surrealdb';
+import type { SurrealClient as SdkClient } from 'surrealdb/promise';
+import type { Client, TransactionClient } from '../../src/client/index.js';
+import { httpBulk } from '../../src/client/index.js';
 import { Int, RecordIdFor } from '../../src/index.js';
 import { make, param, updateEach } from '../../src/statement/index.js';
 
@@ -50,4 +52,34 @@ export const forbidden = (client: Client): void => {
 	updateEach(Row, param('rows', badRows));
 	// @ts-expect-error [bulk-record-id] updateEach requires ids from its own table
 	updateEach(Row, param('rows', wrongId));
+};
+
+export const scopedLimits = (tx: TransactionClient) => {
+	tx.bulk(
+		list,
+		{ rows: [1], label: 'one' },
+		{
+			over: 'rows',
+			// @ts-expect-error [bulk-scoped-limit] the guard belongs to HTTP, outside interactive transactions
+			maxRequestBytes: 1024,
+		},
+	);
+};
+
+export const noBudget = (
+	http: SdkClient<Capability.Endpoints | Capability.Transfer>,
+	ws: SdkClient<Capability.All>,
+	engine: SdkClient<Transport.EngineCapabilities>,
+) => {
+	const op = httpBulk(
+		list,
+		{ rows: [1], label: 'one' },
+		{ over: 'rows', maxRequestBytes: 512 },
+	);
+	// @ts-expect-error [http-bulk/not-granted] ordinary HTTP did not opt in
+	http.runEffect(op);
+	// @ts-expect-error [http-bulk/websocket] HTTP endpoints do not grant bounded RPC over WebSocket
+	ws.runEffect(op);
+	// @ts-expect-error [http-bulk/engine] an embedded engine has no HTTP query transport
+	engine.runEffect(op);
 };

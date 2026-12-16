@@ -43,6 +43,21 @@ describe('toCode metadata', () => {
 		expect(code.Type).toBe('{ readonly "nothing": {  } }');
 	});
 
+	it('a record id that names its parts prints the names', () => {
+		const code = print(
+			S.RecordIdFor('reading', {
+				key: Schema.Tuple([S.String, S.DateTime]),
+				parts: ['city', 'at'],
+			}),
+		);
+		expect(code.runtime).toBe(
+			'SurrealSchema.RecordIdFor("reading", { key: Schema.Tuple([SurrealSchema.String.annotate({ "expected": "a string" }), SurrealSchema.DateTime.annotate({ "expected": "a SurrealDB DateTime" })]), parts: ["city", "at"] }).annotate({ "expected": "a record id of table reading" })',
+		);
+		expect(code.Type).toBe(
+			'SurrealSchema.RecordIdOf<"reading", readonly [string, Surreal.DateTime]>',
+		);
+	});
+
 	it('every codec prints itself by name', () => {
 		const row = Schema.Struct({
 			id: S.RecordIdFor('person'),

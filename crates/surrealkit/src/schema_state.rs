@@ -3237,9 +3237,17 @@ DEFINE ACCESS acc ON DATABASE TYPE RECORD
 				path.contains("/schema/")
 					|| path.contains("embed_schema")
 					|| path.contains("embed_modules")
+					// Record ids whose parts are named: gated because 3.x refuses them, and
+					// every lane here is a 4.0 engine. `sync` has to split and re-apply
+					// `DEFINE FIELD id … TYPE [city: string, at: datetime]` like any other.
+					|| path.ends_with("schema-gated/32_named_ids.v4.0.surql")
 			})
 			.map(|(path, sql)| (path.clone(), sql.clone(), corpus_prior(path, &repo)))
 			.collect();
+		assert!(
+			corpus.iter().any(|(path, ..)| path.ends_with("32_named_ids.v4.0.surql")),
+			"the named-id module is part of this check"
+		);
 		corpus.push(("tricky".to_string(), TRICKY_SCHEMA.to_string(), String::new()));
 		corpus.push(("crlf".to_string(), TRICKY_SCHEMA.replace('\n', "\r\n"), String::new()));
 		for (path, sql, prior) in corpus {
@@ -3424,6 +3432,20 @@ DEFINE ACCESS acc ON DATABASE TYPE RECORD
 		let prepared = prepare(sql);
 		assert_eq!(prepared.sql.trim(), expected);
 		assert!(prepared.warnings.is_empty(), "{:?}", prepared.warnings);
+	}
+
+	// The server can tell a current online index from one needing repair. IF NOT
+	// EXISTS would bypass that decision, even if the stored text looked identical.
+	#[test_case("FIELDS body SEARCH ANALYZER words BM25" ; "search")]
+	#[test_case("FIELDS body FULLTEXT ANALYZER words BM25" ; "fulltext")]
+	#[test_case("FIELDS body" ; "plain")]
+	#[test_case("FIELDS body UNIQUE" ; "unique")]
+	fn index_replay_leaves_the_reuse_decision_to_the_server(clause: &str) {
+		for modifier in ["", "IF NOT EXISTS ", "OVERWRITE "] {
+			let prepared = prepare(&format!("DEFINE INDEX {modifier}i ON t {clause};"));
+			assert_eq!(prepared.statements, 1);
+			assert_eq!(prepared.sql.trim(), format!("DEFINE INDEX OVERWRITE i ON t {clause};"));
+		}
 	}
 
 	#[test]

@@ -1,0 +1,18 @@
+{
+	"compilerOptions": {
+		"strict": true,
+		"noUncheckedIndexedAccess": true,
+		"exactOptionalPropertyTypes": true,
+		"skipLibCheck": false,
+		"noEmitOnError": true,
+		"module": "Preserve",
+		"moduleResolution": "bundler",
+		"target": "ESNext",
+		"lib": ["ESNext", "DOM"],
+		"outDir": "dist",
+		"rootDir": ".",
+		"types": [],
+		"verbatimModuleSyntax": true
+	},
+	"include": ["queries.ts", "negative.ts", "generated/types/*.ts"]
+}

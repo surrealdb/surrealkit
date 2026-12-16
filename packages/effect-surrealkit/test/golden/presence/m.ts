@@ -65,20 +65,20 @@ export type MVisibleEncoded = typeof MVisible.Encoded;
 
 /** Input for `CREATE m CONTENT` / `INSERT`. The record id is an operation argument. */
 export const MCreate = Schema.Struct({
-	dalw: Schema.optionalKey(MFields.dalw),
-	dflt: Schema.optionalKey(MFields.dflt),
-	flex: Schema.optionalKey(Schema.StructWithRest(Schema.Struct({
-		a: Schema.optionalKey(SurrealSchema.Int),
+	dalw: SurrealSchema.createKey(MFields.dalw),
+	dflt: SurrealSchema.createKey(MFields.dflt),
+	flex: SurrealSchema.createKey(Schema.StructWithRest(Schema.Struct({
+		a: SurrealSchema.createKey(SurrealSchema.Int),
 	}), [Schema.Record(Schema.String, SurrealSchema.SurrealValue)])),
 	nul: MFields.nul,
-	obj: Schema.optionalKey(Schema.Struct({
-		a: Schema.optionalKey(SurrealSchema.Int),
+	obj: SurrealSchema.createKey(Schema.Struct({
+		a: SurrealSchema.createKey(SurrealSchema.Int),
 	})),
-	opt: Schema.optionalKey(MFields.opt),
-	optd: Schema.optionalKey(MFields.optd),
+	opt: SurrealSchema.createKey(MFields.opt),
+	optd: SurrealSchema.createKey(MFields.optd),
 	req: MFields.req,
-	ro: Schema.optionalKey(MFields.ro),
-	roopt: Schema.optionalKey(MFields.roopt),
+	ro: SurrealSchema.createKey(MFields.ro),
+	roopt: SurrealSchema.createKey(MFields.roopt),
 	vfall: MFields.vfall,
 	vin: MFields.vin,
 });

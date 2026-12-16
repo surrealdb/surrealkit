@@ -8,8 +8,9 @@ filesystem source set described below. Upgrading and running `surrealkit sync`
 on an existing project re-applies nothing and prunes nothing.
 
 Seven things do need attention, 1.0.0-beta.6 adds five more (8 to 12), and
-1.0.0-beta.7 two more (13 and 14), 1.0.0-beta.8 five more (15 to 19), and
-1.0.0-rc.1 three more (20 to 22). 1.0.0-rc.1 needs SurrealDB 4.0 (20); stay on
+1.0.0-beta.7 two more (13 and 14), 1.0.0-beta.8 five more (15 to 19),
+1.0.0-rc.1 three more (20 to 22), 1.0.0-rc.7 two more (23 and 24), 1.0.0-rc.8 another (25), 1.0.0-rc.9 another (26), 1.0.0-rc.10 three more (27 to 29), 1.0.0-rc.11 one more (30), 1.0.0-rc.12 one more (31), and 1.0.0-rc.13 one more (32).
+1.0.0-rc.1 needs SurrealDB 4.0 (20). Stay on
 1.0.0-beta.8 while your servers run 3.x.
 Upgrading from 0.7.0 or any 1.0 beta carries existing state forward; CI checks
 that against every published release, written on SurrealDB 3.3 and carried on
@@ -597,6 +598,213 @@ level. Two new commands, also MCP tools (`compat_status`, `compat_raise`):
   the `MIGRATE EXISTING ROWS` clause to add. Raise the level only once every
   node runs 4.0.
 
+### 23. Strict cross-file duplicate definitions (`1.0.0-rc.7`)
+
+Nothing changes by default: duplicate definitions keep emitting the
+`definition-duplicate` warning as before.
+
+Projects that want cross-file redefinitions refused can opt in via
+`surrealkit.toml` or CLI:
+
+```toml
+[definitions]
+strict_duplicates = true
+```
+
+Or pass `--strict-duplicates` to `surrealkit compile`, `surrealkit sync`, or
+`surrealkit typegen`. When enabled, any `table`, `field`, `index`, `event`,
+`function`, or `analyzer` defined across distinct schema files becomes an error
+(`sync` and `typegen` refuse before connecting to a database; `compile` emits
+`severity: "error"` under `definition-duplicate`). Same-file duplicates and
+other kinds stay warnings.
+
+### 24. `StatementRequestError.delivery` and `surrealdb` `^3.0.0-alpha.6` (`1.0.0-rc.7`)
+
+`effect-surrealkit`'s `surrealdb` peer floor is now `^3.0.0-alpha.6`. When a
+request fails and is classified into `StatementRequestError`, `error.delivery`
+carries the SDK's `Delivery` classification (`'never-sent'`,
+`'outcome-unknown'`, or `'answered'`) via `isSurrealError(cause) ?
+deliveryOf(cause) : undefined`. Because `isSurrealError` checks `instanceof`,
+`delivery` is absent (`undefined`) when `cause` is a non-SDK error or comes
+from a second installed copy of `surrealdb` (unlike the shape-based
+`serverKind`).
+
+### 25. Seed files, index rebuilds and generated peers (1.0.0-rc.8)
+
+Inspect subdirectories of `seed/` before the first run. The CLI now reads
+nested `.surql` files in path order, like `embed_seed!`. Move archived or
+disabled scripts outside that directory. Previously applied top-level
+files keep their tracking keys. Test hooks are optional. Suites without
+hooks retain their existing setup and teardown order.
+
+An idle sync still skips files whose contents have not changed. Changing
+another statement in a tracked file can send `DEFINE INDEX OVERWRITE`
+again. On SurrealDB 4.0 the engine checks the current definition, storage
+layout and build state before it reuses a healthy index. Keep that check
+in place so a later sync can repair an outdated or unhealthy index.
+For a deliberate rebuild, use the server's index rebuild operation.
+The CLI still requires 4.0 or later. The 3.3.5 tests cover the schema
+reader and generated clients only.
+
+Use the SDK alpha.7 package with the rc.8 emitter. Rebuild generated modules
+from the same schema and check the manifest for SDK 3.0.0-alpha.7 and
+Effect 4.2.1. The Effect peer floor stays at 4.1.7. Use the matching Node
+wrapper for embedded tests and install the native engine separately.
+
+### 26. Shared transactions and generated peers (1.0.0-rc.9)
+
+Upgrade the CLI and emitter together. Install a single copy of the SDK at
+3.0.0-alpha.10 or later. Regenerate the modules and run
+`surrealkit compile --check`. The manifest now records the new emitter and
+SDK versions. The standalone Kit transaction API remains available.
+
+With an SDK Effect transaction, use `runOnTransaction(tx, statement, ...args)`.
+When Kit opens the transaction, use `withScopedTransaction` and call
+`tx.execute(statement, ...args)` inside its callback. The opener owns the
+conflict schedule and the commit. Leave a failed write decoder in the error
+channel so that the opener cancels. Its `StatementDecodeError` now has
+`committed: false` inside the transaction. A missing commit reply still
+requires independent readback. See [shared transactions](packages/effect-surrealkit/README.md#sharing-an-sdk-transaction).
+
+### 27. Verify the database selected by each command (1.0.0-rc.10)
+
+Through rc.9, `setup`, `seed`, `status` and `apply` used the ambient connection
+even when a target was named. Check the actual databases before replaying an
+earlier operation. A seed may already have run, `apply` can contain arbitrary
+writes and even `status` can initialize the metadata tables.
+
+These commands now use the same single-target selection as online `typegen`.
+Name a target with `--target`. Without it, a primary or sole configured target
+takes precedence over the ambient connection. Unset target fields still inherit
+the connection flags and environment. If selection produces multiple targets,
+the command stops before connecting. Run one command per intended database.
+
+`test` creates separate databases per suite. It now refuses explicit `--target`
+and `--all` instead of silently ignoring them. Use an isolated test host.
+
+### 28. Bulk writes and lazy producers (1.0.0-rc.10)
+
+Upgrade to SDK 3.0.0-alpha.11 before installing `effect-surrealkit` rc.10.
+Regenerate the modules, manifest and checked layer together. Keep the
+previous generated files and lockfile together for a return to rc.9.
+
+To limit the encoded HTTP query body, create the connection with
+`HttpQueryBudget.layer` and use `httpBulk` with `maxRequestBytes`.
+An oversized atomic request fails before dispatch. Reduce the input or
+raise the limit explicitly. The client never splits an atomic write
+to meet the limit. Headers and response bodies are outside this budget.
+
+On rc.9, a generator could change `atomic` on the caller's options
+during the first pull. A batch prepared as atomic could then commit its
+first chunk and fail on a later chunk. Check stored rows before retrying
+a failed batch that used mutable options. Keep options stable on older
+clients. The new client captures the transaction mode and hooks before
+the first pull. A transaction-scoped call always uses its existing handle.
+
+Keep arrays, sets and maps stable until execution ends. A size mismatch
+or an iterator that produces a different number of rows now stops the
+write. Each `beforeChunk` hook gets a separate array containing the same
+row objects. Values are read lazily. A change to the array in the hook
+cannot extend the batch.
+
+For independent commits, pass `atomic: false` and `onOutcome` on the
+root client. Use the final counts for acknowledged, rejected, uncertain
+and unsent rows. An interrupted unsized source has an unknown remaining
+count. A decoding failure can follow a successful write. For a missing
+reply, check the database before replay. A timeout before dispatch now
+reports `StatementRequestError` with `delivery: 'never-sent'`. An atomic
+request or commit that timed out after dispatch still reports
+`TransactionOutcomeUnknown`. See the
+[client guide](packages/effect-surrealkit/README.md#bulk-writes).
+
+### 29. MCP commands and offline schema inspection (1.0.0-rc.10)
+
+Editors that generated files through MCP may now receive a refusal.
+If the project uses a configured formatter or emitter, review the project
+and follow the [two approval steps](README.md#configured-commands) for
+writing `typegen` and applying `sync`. Existing pruning confirmation
+does not authorize a command. The CLI keeps its own generation behavior.
+
+For a document from local files use [MCP `compile`](README.md#inspect-a-schema-offline).
+Its result is always schema document v2, even when the project's live
+`typegen` output uses v1. There is no output path to set. Enable `kv-mem`
+when embedding the server to provide the offline engine. The engine uses
+system temporary storage even though no project outputs are written.
+With no named modules, `--all` now compiles the default schema and refuses
+a missing or empty source. Nested CLI invocations read template variables
+from the same discovered project configuration as the MCP compiler.
+
+Rust callers constructing `SyncInput` or `TypegenInput` must now set
+`confirm_commands`. Use `false` for the default. A server created with
+`SurrealKitMcp::new(config)` keeps commands disabled unless the embedding
+application opts in with `.with_configured_commands()`.
+
+### 30. Streaming and generated peers (1.0.0-rc.11)
+
+Regenerate schema modules and their manifests with rc.11. The reference
+build uses SDK alpha.12 and Effect 4.2.1. The existing peer minimums
+remain in force. Keep the earlier generated modules and lockfile together
+for a return to rc.10.
+
+Check that the embedded engine and client resolve the same SDK and
+Effect installations. After an in-place upgrade, a nested copy under
+`@surrealdb/node` can still resolve the old SDK even though the top-level
+version is correct. Native values can then print identically but fail
+class checks. Run `bun run test -- test/peer-versions.test.ts` in
+`packages/effect-surrealkit`. If the two paths differ, verify the lockfile
+in a clean install before changing application codecs.
+
+A decoder which finishes synchronously now returns its result without
+setting up a separate finalizer for every successful row. Decode timing
+includes the synchronous parser work. Suspended decoders still run in
+the interruptible scope. Compare new trace timings with that change in
+mind. The [stream tests](packages/effect-surrealkit/test/stream.test.ts)
+check the timing and interruption paths. The
+[large-page tests](packages/effect-surrealkit/test/sdk-stream-page.test.ts)
+check demand, ordered output and the position of a malformed row.
+
+### 31. Source builds and generated peers (1.0.0-rc.12)
+
+Regenerate with the matching CLI and emitter. The manifests now record SDK
+alpha.13 and Effect 4.2.1. The runtime peer minimums are unchanged. Keep
+the rc.11 modules and their lockfile together if you need to roll back.
+
+For Git installs that run `prepare` and builds with tsup 9, use Node
+22.21.1 or later on 22.x, 24.11.0 or later on 24.x, or 26 or later.
+Built packages still require Node 22.21.1 or later on Node.
+
+Review authored blocks that run inside `client.transaction` or
+`pipeline` with `each: 'transaction'`. On SurrealDB 3.3.5 a nested
+`RETURN` can finish the transaction while later writes are still
+pending. The earlier writes can commit. For a branch value write
+`IF $ready { 1 } ELSE { 0 }`. Use `THROW` to reject the transaction.
+
+The client now rejects a detected early exit with `StatementScopeError`
+before dispatch, including on 4.x. It checks both branches without
+evaluating their conditions. A final value and a write output clause
+such as `UPDATE item:one SET n = 1 RETURN AFTER` remain valid. If a
+past call reported fewer results than expected, check the stored
+records before deciding whether to repeat a write.
+
+### 32. Checked operations and optional changefeed reads (1.0.0-rc.13)
+
+Regenerate the schema and modules together. The emitter records SDK
+alpha.14 and Effect 4.2.1. Runtime peer minimums stay unchanged. Use a
+branch value in a transaction that needs to continue after the branch.
+SDK alpha.14 can reject an early return on older servers before sending.
+
+Use `expectOperation` and `expectRollback` from `effect-surrealkit/testing`
+with a disposable database. A successful ordinary write persists. The
+[linked-search example](examples/linked-search/README.md) compares single
+and multiple requests and checks ordered results and query plans.
+
+For a server-side projection, `effect-surrealkit/changefeed` requires
+SurrealDB 4.0.2, an authorized reader and a retained bigint checkpoint.
+Commit each batch and its next checkpoint atomically. On continuity loss
+stop and rebuild the projection and checkpoint under a new generation.
+A LIVE reconnect alone cannot recover missed changes. To return to rc.12,
+stop polling first and restore the old generated modules and lockfile.
+
 ## Opting into multiple schema modules
 
 Adopting modules is additive. Your existing schema stays in the default module
@@ -657,8 +865,8 @@ surrealkit sync --all --keep-going # don't stop at the first failing target
 ```
 
 Targets are applied one at a time and there is no cross-database transaction, so
-a failing run can leave some targets applied and others not. Every operation is
-idempotent, so re-running after a fix is safe.
+a failing run can leave some targets applied and others not. Check which targets completed before retrying. Do not assume that a seed or
+a file passed to `apply` can be repeated.
 
 ## If you use the tester
 

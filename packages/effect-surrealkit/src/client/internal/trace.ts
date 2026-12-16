@@ -112,7 +112,10 @@ export const traced = <A, E extends { readonly _tag: string }>(
 export interface Recorder {
 	readonly encode: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, E>;
 	/** Measures one client transport attempt. Wrap this effect in the retry, if any. */
-	readonly wait: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, E>;
+	readonly wait: <A, E>(
+		effect: Effect.Effect<A, E>,
+		dispatched?: () => boolean,
+	) => Effect.Effect<A, E>;
 	readonly decode: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, E>;
 	/** Registers the next statement, whether or not its duration is available. */
 	readonly server: (
@@ -213,6 +216,8 @@ const measure = <A, E>(
 
 /** A stream measures the time spent pulling frames across one transport request. */
 export interface ScopedRecorder extends Recorder {
+	/** Time spent in row parsers before they return an Effect. */
+	readonly parsed: (nanos: bigint) => void;
 	readonly pull: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, E>;
 }
 
@@ -224,22 +229,22 @@ const startRecording = (kind: RequestKind, name: string) =>
 		let encode = Duration.zero;
 		let wait = Duration.zero;
 		let decode = Duration.zero;
+		let parseNanos = 0n;
 		let server: Duration.Duration | undefined;
 		const recorder: ScopedRecorder = {
+			parsed: (nanos) => {
+				parseNanos += nanos;
+			},
 			encode: (effect) =>
 				measure(effect, (elapsed) => {
 					encode = Duration.sum(encode, elapsed);
 				}),
-			wait: (effect) =>
-				measure(
-					effect,
-					(elapsed) => {
-						wait = elapsed;
-					},
-					() => {
-						sends++;
-					},
-				),
+			wait: (effect, dispatched) =>
+				measure(effect, (elapsed) => {
+					if (dispatched && !dispatched()) return;
+					wait = elapsed;
+					sends++;
+				}),
 			pull: (effect) =>
 				measure(
 					effect,
@@ -286,7 +291,10 @@ const startRecording = (kind: RequestKind, name: string) =>
 				sends,
 				encode,
 				wait,
-				decode,
+				decode:
+					parseNanos === 0n
+						? decode
+						: Duration.sum(decode, Duration.nanos(parseNanos)),
 				total,
 				statements: statements.slice(),
 				...(server === undefined ? {} : { server }),
@@ -312,3 +320,35 @@ export const recordingScoped = (
 		startRecording(kind, name),
 		({ finish }) => finish,
 	).pipe(Effect.map(({ recorder }) => recorder));
+
+/** The SDK owns the request and does not expose its bind and decode clocks.
+ * Count one completed statement only after it returns. In particular, a
+ * rejected binding or an expired scope cannot imply a transport send. */
+export const recordExecution = <A, E, R>(
+	request: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E, R> =>
+	Effect.gen(function* () {
+		const collectors = yield* timingCollectors;
+		if (collectors.length === 0) return yield* request;
+		const start = yield* Clock.currentTimeNanos;
+		const result = yield* request;
+		const total = Duration.nanos((yield* Clock.currentTimeNanos) - start);
+		const name = 'transaction.execute';
+		for (const collect of collectors)
+			collect({
+				name,
+				kind: 'interactive',
+				sends: 1,
+				total,
+				wait: total,
+				encode: Duration.zero,
+				decode: Duration.zero,
+				statements: [{ statement: name }],
+			});
+		return result;
+	}).pipe(
+		withClientSpan('transaction.execute', {
+			kind: 'client',
+			attributes: { 'db.system.name': 'surrealdb' },
+		}),
+	);

@@ -26,3 +26,24 @@ export class IndexExpectationError extends Data.TaggedError(
 	readonly plan: unknown;
 	readonly message: string;
 }> {}
+
+/**
+ * The engine's plan for a statement did not read `table` by a range of its
+ * record ids: `keyRanges` lists the key ranges the plan does read (of other
+ * tables), `sources` the operators of the nodes it reads rows from, and
+ * `plan` is the plan as `EXPLAIN` returned it.
+ */
+export class KeyRangeExpectationError extends Data.TaggedError(
+	'KeyRangeExpectationError',
+)<{
+	readonly statement: string;
+	readonly table: string;
+	readonly keyRanges: ReadonlyArray<{
+		readonly table: string;
+		readonly key?: string;
+		readonly range?: string;
+	}>;
+	readonly sources: ReadonlyArray<string>;
+	readonly plan: unknown;
+	readonly message: string;
+}> {}

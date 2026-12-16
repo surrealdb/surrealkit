@@ -1,7 +1,7 @@
 {
 	"engine": "surrealdb-4.0.0",
-	"statements": 191,
-	"accepted": 190,
+	"statements": 199,
+	"accepted": 198,
 	"rejected": [
 		{
 			"file": "31_module.v4.0.surql",
