@@ -9,7 +9,7 @@ on an existing project re-applies nothing and prunes nothing.
 
 Seven things do need attention, 1.0.0-beta.6 adds five more (8 to 12), and
 1.0.0-beta.7 two more (13 and 14), 1.0.0-beta.8 five more (15 to 19),
-1.0.0-rc.1 three more (20 to 22), 1.0.0-rc.7 two more (23 and 24), 1.0.0-rc.8 another (25), 1.0.0-rc.9 another (26), and 1.0.0-rc.10 three more (27 to 29).
+1.0.0-rc.1 three more (20 to 22), 1.0.0-rc.7 two more (23 and 24), 1.0.0-rc.8 another (25), 1.0.0-rc.9 another (26), 1.0.0-rc.10 three more (27 to 29), and 1.0.0-rc.11 one more (30).
 1.0.0-rc.1 needs SurrealDB 4.0 (20). Stay on
 1.0.0-beta.8 while your servers run 3.x.
 Upgrading from 0.7.0 or any 1.0 beta carries existing state forward; CI checks
@@ -738,6 +738,30 @@ Rust callers constructing `SyncInput` or `TypegenInput` must now set
 `confirm_commands`. Use `false` for the default. A server created with
 `SurrealKitMcp::new(config)` keeps commands disabled unless the embedding
 application opts in with `.with_configured_commands()`.
+
+### 30. Streaming and generated peers (1.0.0-rc.11)
+
+Regenerate schema modules and their manifests with rc.11. The reference
+build uses SDK alpha.12 and Effect 4.2.1. The existing peer minimums
+remain in force. Keep the earlier generated modules and lockfile together
+for a return to rc.10.
+
+Check that the embedded engine and client resolve the same SDK and
+Effect installations. After an in-place upgrade, a nested copy under
+`@surrealdb/node` can still resolve the old SDK even though the top-level
+version is correct. Native values can then print identically but fail
+class checks. Run `bun run test -- test/peer-versions.test.ts` in
+`packages/effect-surrealkit`. If the two paths differ, verify the lockfile
+in a clean install before changing application codecs.
+
+A decoder which finishes synchronously now returns its result without
+setting up a separate finalizer for every successful row. Decode timing
+includes the synchronous parser work. Suspended decoders still run in
+the interruptible scope. Compare new trace timings with that change in
+mind. The [stream tests](packages/effect-surrealkit/test/stream.test.ts)
+check the timing and interruption paths. The
+[large-page tests](packages/effect-surrealkit/test/sdk-stream-page.test.ts)
+check demand, ordered output and the position of a malformed row.
 
 ## Opting into multiple schema modules
 

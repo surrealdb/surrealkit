@@ -28,13 +28,14 @@ Prebuilt binaries are published for:
 - **macOS**: `aarch64-apple-darwin` (Apple Silicon), `x86_64-apple-darwin` (Intel)
 - **Windows**: `x86_64-pc-windows-msvc`
 
-### Installing 1.0.0-rc.10
+### Installing 1.0.0-rc.11
 
-The commands above install the published release. This fork provides rc.8 as a
-source tag. Once the tag is available, build the CLI with the pinned dependencies.
+The commands above install the upstream release. Build this fork's CLI
+from its source tag with the locked dependencies. See the
+[streaming and generation changes](MIGRATING.md#30-streaming-and-generated-peers-100-rc11).
 
 ```sh
-cargo install --git https://github.com/benpsnyder/surrealkit --tag surrealkit-1.0.0-rc.10 --locked surrealkit
+cargo install --git https://github.com/benpsnyder/surrealkit --tag surrealkit-1.0.0-rc.11 --locked surrealkit
 surrealkit --version
 ```
 

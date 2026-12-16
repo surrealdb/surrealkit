@@ -6,6 +6,7 @@
  * either dependency that leaves it behind fails here.
  */
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 
 import { expect, it } from 'vitest';
@@ -27,4 +28,15 @@ it('PEER_VERSIONS names the effect and surrealdb installed in node_modules', () 
 		effect: installed('effect'),
 		surrealdb: installed('surrealdb'),
 	});
+});
+
+it('the embedded engine and the client resolve the same SDK and Effect', () => {
+	const client = createRequire(import.meta.url);
+	const engine = createRequire(client.resolve('@surrealdb/node'));
+	for (const peer of ['surrealdb', 'effect']) {
+		expect(
+			engine.resolve(peer),
+			`Duplicate ${peer} under @surrealdb/node. Reinstall from the lockfile in a clean directory.`,
+		).toBe(client.resolve(peer));
+	}
 });

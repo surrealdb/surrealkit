@@ -1,6 +1,6 @@
 # The first rollout on a populated database
 
-This walkthrough uses a disposable SurrealDB 4.x database and the 1.0.0-rc.10 CLI.
+This walkthrough uses a disposable SurrealDB 4.x database and the 1.0.0-rc.11 CLI.
 It adds an index to a table with one existing row. It exercises both directions
 before completing the rollout. Keep a separate verified backup of data and
 permissions before adopting any existing database. Rehearse on a copy.

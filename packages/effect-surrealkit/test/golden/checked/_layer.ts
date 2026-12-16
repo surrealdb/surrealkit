@@ -7,11 +7,11 @@ import { store, type Store } from "./_store.js";
 import { manifest } from "./manifest.js";
 
 /** A store checked against this session and an independent introspection document. */
-export class StoreService extends Context.Service<StoreService, Store>()("effect-surrealkit/store/checked/sha256:6097b19af3ac8210daff3978a66e64563434663195ecb42d899a87cf39b65277") {}
+export class StoreService extends Context.Service<StoreService, Store>()("effect-surrealkit/store/checked/sha256:c1d28e3035e87fa9d1c645e1314ff1f4e3b6988fc3ddb42636928d485e8d4351") {}
 
 /** Supply a fresh SurrealKit typegen document for this namespace and database. */
 export const check = <E, R>(observed: Effect.Effect<unknown, E, R>) =>
-	checkStore(store, manifest, "sha256:6097b19af3ac8210daff3978a66e64563434663195ecb42d899a87cf39b65277", observed);
+	checkStore(store, manifest, "sha256:c1d28e3035e87fa9d1c645e1314ff1f4e3b6988fc3ddb42636928d485e8d4351", observed);
 
 /** The checked descriptors and Kit client reuse the Surreal service supplied by the caller. */
 export const layer = <E, R>(observed: Effect.Effect<unknown, E, R>) =>

@@ -6,8 +6,21 @@ that turns a SurrealKit schema document v2 into typed Effect modules, and
 typed statements built from those modules.
 
 ```sh
-npm i github:benpsnyder/surrealkit#effect-surrealkit-1.0.0-rc.10 effect@4.1.7 github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.11
+npm i github:benpsnyder/surrealkit#effect-surrealkit-1.0.0-rc.11 effect@4.1.7 github:benpsnyder/surrealdb.js#surrealdb-3.0.0-alpha.12
 ```
+
+Use a single SDK and Effect installation with the embedded Node engine.
+The [peer check](test/peer-versions.test.ts) compares resolution from the
+engine and from the client. A stale nested dependency can otherwise make
+a record ID fail a class check while it still prints the expected value.
+
+To reproduce the large-page comparison, build the package and run
+`node scripts/bench-stream-page.mjs` from this folder using Node 26.
+Pass the path to a second built package root to compare two implementations
+using the same SDK and Effect. The [benchmark](scripts/bench-stream-page.mjs)
+separates a cold single-row read from consuming an ordered 150,000-row
+synthetic page. It measures allocation during the operation. Check first
+row, completion and allocated bytes separately. No database is involved.
 
 The peers are `effect` 4.1.7 or later and `surrealdb` 3.0.0-alpha.11 or later
 (and `@surrealdb/node` 4 for the test kit's embedded engine), and the package
@@ -190,6 +203,11 @@ the comparison reserves tables starting with `__` for Kit metadata. Use an indep
 reviewed snapshot for the same engine patch. A later migration requires a new
 check. The current CLI requires 4.0 or later for introspection.
 
+The [catalog test](test/checked-layer.test.ts) changes only the expression
+for `serial` on `pair` from `record::id(id)[1]` to `record::id(id)[0]`.
+The same generated store now fails with `StoreSchemaChanged` (reason
+`catalog`). Restoring the expression makes the check pass again.
+
 Each table gets one schema per operation, derived from the field-presence
 matrix of the contract (section 7):
 
@@ -360,7 +378,7 @@ encode instead of reaching SurrealDB (see
 an `effect-surrealkit` that exports `EmptyObject`.
 
 `manifest.ts` records under `peers` the versions the generated code is
-written and tested against, `effect` 4.2.1 and `surrealdb` 3.0.0-alpha.11
+written and tested against, `effect` 4.2.1 and `surrealdb` 3.0.0-alpha.12
 (`PEER_VERSIONS` of `effect-surrealkit/emitter`); 1.0.0-rc.6 recorded
 `effect` 4.1.7, and 1.0.0-rc.4 still recorded 4.1.5 and 2.2.2. A project
 that compares its generated files byte for byte (`surrealkit compile
@@ -826,6 +844,12 @@ Set `requireVerifiedContent: true` in its third argument to return unresolved
 obligations as problems. Use a disposable engine to verify the application
 when inference stops. A text can pass the offline checks and still fail to
 parse on a server.
+
+In the [offline checks](test/content.test.ts), `site` requires a string
+`label`. Writing `CREATE site CONTENT {lable:'ok'};` reports both an
+undeclared field and a missing required field. For `{label:$name}`,
+`params: { name: Schema.NumberFromString }` passes because the codec encodes
+a number as a string. `params: { name: Schema.Number }` gives `contentKind`.
 
 ### What it does not check
 
@@ -2793,8 +2817,8 @@ const client = make(db);
 | `StatementUnsupported` | the connection or engine refuses the requested feature | the feature did not start |
 | `TransactionOutcomeUnknown` | the commit of an interactive transaction, an atomic bulk write, or a multi-statement bulk chunk lacked an acknowledgement | unknown. Read back before replaying |
 | `BulkWriteError` | a non-atomic bulk chunk failed. Carries the failed chunk, confirmed preceding counts and the statement error | preceding chunks completed. The cause describes the failed chunk's outcome |
-| `LiveQueryClosed` | the engine killed the live query or the connection was lost | closing the subscription does not write data |
-| `WatchQueryClosed` | the observer lost its session, authorization or connection permanently, or the SDK reported a live-source overflow | the observer re-executes a read-only statement |
+| `LiveQueryClosed` | the engine killed the live query, the connection closed or the source reported a gap or overflow | closing the subscription does not write data |
+| `WatchQueryClosed` | the observer lost its session, authorization or connection permanently, or a live source reported a gap or overflow | the observer re-executes a read-only statement |
 
 Client error messages, default inspection, and JSON output omit raw server
 diagnostics, undeclared `THROW` text, keys from preflight binding values,
@@ -3395,7 +3419,11 @@ embedded engine and WebSocket), the rows of the value slot are emitted as
 the server sends them, before later statements of the request end. Over
 HTTP, or on a server that refuses to stream, the request is answered whole
 and its rows are emitted from that answer.
+
 Each consumer pull reads only far enough to decode and emit the next row.
+The [stream tests](test/sdk-stream-page.test.ts) take one row from a scripted
+SDK chunk of 150,000 rows. In a separate case the third row fails decoding.
+The first two reach the consumer and Kit never reads the fourth.
 Taking the first few rows or interrupting the effect closes the iterator
 and aborts the request. The connection can serve subsequent requests.
 `timed` reports one send, the time spent pulling from the iterator, the
@@ -3514,8 +3542,14 @@ Registering a live source requires a supported transport such as WebSocket.
 
 The Stream exposes `Loading`, `Current` with the decoded result, and `Stale`.
 After a transient disconnect, it reacquires listeners on the restored session
-and reads the current result. Periodic reads (every 30 seconds by default)
-also pick up changes in visibility that produced no notification. Reads,
+and [reads again even without a new notification](test/continuity.test.ts).
+An event that arrives during a read or while the result waits for delivery
+invalidates that snapshot. The [burst test](test/watch-query.test.ts) sends
+2,048 notifications during a read and checks the very next `Current` value.
+Continuous changes can delay a fresh snapshot.
+
+Periodic reads (every 30 seconds by default) also pick up changes in
+visibility that produced no notification. Reads,
 registrations and connection events all go through the `runEffect` of the
 client or session given to `make`, so they share one session and its own
 connection: a child session (`client.newSession()`, `session.fork()`) needs
@@ -3529,14 +3563,12 @@ observation. Start a new one after a token rotation, identity change or
 permanent disconnect. Interrupting the Stream releases the listeners.
 
 Use the current snapshot for display or cache refresh. For processing every
-committed change, keep a durable journal and checkpoint. On SDK 2.2.2, a
-notification can be lost between server registration and SDK attachment.
-The initial and periodic reads reconcile the view after such a gap. The
-published Node engine adapter 3.2.0 can silently discard early notifications
-at its dispatcher limit even with an SDK that reports overflow after attachment.
-When a source reports overflow, the observer fails with
-`WatchQueryClosed` (reason `source-overflow`). Start a fresh observation to
-acquire new registrations and read the current result.
+committed change, keep a durable journal and checkpoint. If a source reports
+a gap or overflow, the observer marks a previously published result `Stale`
+and fails with `WatchQueryClosed` (reason `source-gap` or `source-overflow`).
+Start a fresh observation to register again and read the current result.
+A raw live subscription reports `LiveQueryClosed` with reason `gap` or
+`overflow` instead.
 
 #### Transports
 
@@ -3548,7 +3580,7 @@ record IDs, and nested lists and objects.
 
 | Capability | 4.0.2 embedded | 4.0.2 WebSocket | 4.0.2 HTTP | 3.3.5 WebSocket | 3.3.5 HTTP | 3.3.4 WebSocket | 3.3.4 HTTP |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| JavaScript SDK | 3.0.0-alpha.11 | 3.0.0-alpha.11 | 3.0.0-alpha.11 | 3.0.0-alpha.11 | 3.0.0-alpha.11 | 3.0.0-alpha.11 | 3.0.0-alpha.11 |
+| JavaScript SDK | 3.0.0-alpha.12 | 3.0.0-alpha.12 | 3.0.0-alpha.12 | 3.0.0-alpha.12 | 3.0.0-alpha.12 | 3.0.0-alpha.12 | 3.0.0-alpha.12 |
 | `run` | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only |
 | `transaction` | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only | 1 request, client timing only |
 | `pipeline`, each statement | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing | 1 request, server timing |
@@ -3954,6 +3986,18 @@ after an engine upgrade a failing expectation may mean that the names
 changed, not the plan. SurrealDB 3.3 has neither named parts nor the node,
 and the expectation always fails there.
 
+The [ledger test](test/keyset-engine.test.ts) resumes after ordinal 3 in
+zone `east` with `ordinal > 3 AND ordinal <= 9`. SurrealDB 4.0.2 uses
+`KeyRangeScan` on the named key. The 3.3.5 fixture uses mirrored fields and
+a `TableScan`. The test interrupts the reader between fetching a page and
+saving progress. The checkpoint stays at 3. Inserts above 9 stay outside the
+result. A page of `[4, 6, 7]` fails because 5 is missing.
+
+This example requires a writer that guarantees an immutable, gap-free prefix
+through 9 and a reader that checks the checkpoint against independent sink
+progress. A cursor alone can miss late inserts below it. Refetch a complete
+snapshot when the application cannot prove continuity.
+
 The scripted client is the real client over a scripted transport, so it
 refuses what the real one refuses before anything would be sent: a binding
 its codec or the value check refuses, the scope rules of a transaction, and,
@@ -4267,7 +4311,4 @@ node scripts/bench-report.mjs < measurements.jsonl > summary.json
 The timing script uses fresh processes, 1, 128 and 1,024 rows, and 0, 10 and
 40 ms of added delay. It distinguishes first-row latency, completion, V8
 allocation and process peak RSS. Time to first row can regress even when
-total allocations fall. The [keyset test](test/keyset-engine.test.ts)
-also requires an independently known, immutable prefix. An ordinary page
-cursor alone cannot exclude inserts below that cursor. Refetch a complete
-snapshot when the application cannot prove continuity.
+total allocations fall.

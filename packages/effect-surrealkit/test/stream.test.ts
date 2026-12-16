@@ -7,9 +7,11 @@ import {
 	Metric,
 	Result,
 	Schema,
+	SchemaGetter,
 	Stream,
 	Tracer,
 } from 'effect';
+import { TestClock } from 'effect/testing';
 import { SurrealQueryError, SurrealThrownError } from 'surrealdb';
 import { describe, expect, it } from 'vitest';
 
@@ -93,6 +95,82 @@ describe('stream decoding', () => {
 			Effect.provide(fakeLayer({ numbers: ['1', '2', '3'] })),
 		);
 		expect(await run(effect)).toEqual([1, 2, 3]);
+	});
+
+	it('runs a suspended row decoder once per demanded row and measures its effect', async () => {
+		const seen: number[] = [];
+		const codec = Schema.Number.pipe(
+			Schema.decodeTo(Schema.Number, {
+				decode: SchemaGetter.transformEffect((n) =>
+					Effect.gen(function* () {
+						seen.push(n);
+						yield* TestClock.adjust('3 millis');
+						return n + 1;
+					}),
+				),
+				encode: SchemaGetter.passthrough(),
+			}),
+		);
+		const statement = make({ ...numbers, result: Schema.Array(codec) });
+		const { client } = withFrames([
+			{ kind: 'rows', slot: 0, values: [1, 2, 3] },
+			done(),
+		]);
+		const [values, timing] = await run(
+			timed(
+				Stream.runCollect(Stream.take(client.stream(statement), 2)),
+			).pipe(Effect.provide(TestClock.layer())),
+		);
+		expect(values).toEqual([2, 3]);
+		expect(seen).toEqual([1, 2]);
+		expect(timing[0]?.decode).toEqual(Duration.nanos(6_000_000n));
+	});
+
+	it('interrupts a pending decoder and finalizes it without starting the next row', async () => {
+		const seen: number[] = [];
+		const finalized: number[] = [];
+		const exit = await run(
+			Effect.scoped(
+				Effect.gen(function* () {
+					const started = yield* Deferred.make<void>();
+					const codec = Schema.Number.pipe(
+						Schema.decodeTo(Schema.Number, {
+							decode: SchemaGetter.transformEffect((n) =>
+								Effect.gen(function* () {
+									seen.push(n);
+									yield* Deferred.succeed(started, undefined);
+									return yield* Effect.never;
+								}).pipe(
+									Effect.ensuring(
+										Effect.sync(() => {
+											finalized.push(n);
+										}),
+									),
+								),
+							),
+							encode: SchemaGetter.passthrough(),
+						}),
+					);
+					const statement = make({
+						...numbers,
+						result: Schema.Array(codec),
+					});
+					const { client } = withFrames([
+						{ kind: 'rows', slot: 0, values: [1, 2] },
+						done(),
+					]);
+					const fiber = yield* Effect.forkScoped(
+						Stream.runDrain(client.stream(statement)),
+					);
+					yield* Deferred.await(started);
+					yield* Fiber.interrupt(fiber);
+					return yield* Fiber.await(fiber);
+				}),
+			).pipe(Effect.timeout('5 seconds')),
+		);
+		expect(Exit.hasInterrupts(exit)).toBe(true);
+		expect(seen).toEqual([1]);
+		expect(finalized).toEqual([1]);
 	});
 
 	it('starts the transport only when run and sends a single request with encoded bindings', async () => {

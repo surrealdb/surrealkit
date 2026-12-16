@@ -216,6 +216,8 @@ const measure = <A, E>(
 
 /** A stream measures the time spent pulling frames across one transport request. */
 export interface ScopedRecorder extends Recorder {
+	/** Time spent in row parsers before they return an Effect. */
+	readonly parsed: (nanos: bigint) => void;
 	readonly pull: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, E>;
 }
 
@@ -227,8 +229,12 @@ const startRecording = (kind: RequestKind, name: string) =>
 		let encode = Duration.zero;
 		let wait = Duration.zero;
 		let decode = Duration.zero;
+		let parseNanos = 0n;
 		let server: Duration.Duration | undefined;
 		const recorder: ScopedRecorder = {
+			parsed: (nanos) => {
+				parseNanos += nanos;
+			},
 			encode: (effect) =>
 				measure(effect, (elapsed) => {
 					encode = Duration.sum(encode, elapsed);
@@ -285,7 +291,10 @@ const startRecording = (kind: RequestKind, name: string) =>
 				sends,
 				encode,
 				wait,
-				decode,
+				decode:
+					parseNanos === 0n
+						? decode
+						: Duration.sum(decode, Duration.nanos(parseNanos)),
 				total,
 				statements: statements.slice(),
 				...(server === undefined ? {} : { server }),

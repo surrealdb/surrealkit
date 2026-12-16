@@ -1,5 +1,5 @@
 {
-	"sdk": "3.0.0-alpha.11",
+	"sdk": "3.0.0-alpha.12",
 	"engine": "4.0.2",
 	"transport": "embedded",
 	"signedZero": {

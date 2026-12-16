@@ -52,7 +52,9 @@ export const makeStream =
 		const index = valueSlot - 1;
 		const writes = changesOf([statement]);
 		const input = (args[0] ?? {}) as Readonly<Record<string, unknown>>;
-		const decodeRow = Schema.decodeUnknownEffect(result.value);
+		const decodeRow = Schema.decodeUnknownEffect(result.value, {
+			onExcessProperty: 'error',
+		});
 		const classifyError = (cause: unknown) =>
 			isUnsupported(cause)
 				? new StatementUnsupported({
@@ -197,6 +199,13 @@ export const makeStream =
 						.decode(decode(statement, values, 0, 'none'))
 						.pipe(Effect.mapError(decodeError));
 				};
+				const rowError = (error: Schema.SchemaError) =>
+					decodeError(
+						makeDecodeError(
+							valueSlot,
+							codecIssueText(error.issue, result.value.ast),
+						),
+					);
 				const checkedFrame = nextFrame.pipe(
 					Effect.catchIf(Cause.isDone, (end) =>
 						Effect.gen(function* () {
@@ -283,25 +292,20 @@ export const makeStream =
 								yield* validate(slot, [frame.value]);
 								continue;
 							}
-							const row = yield* recorder
-								.decode(
-									decodeRow(frame.value, {
-										onExcessProperty: 'error',
-									}),
-								)
-								.pipe(
-									Effect.mapError((error) =>
-										decodeError(
-											makeDecodeError(
-												valueSlot,
-												codecIssueText(
-													error.issue,
-													result.value.ast,
-												),
-											),
-										),
-									),
-								);
+							// A completed parser needs no per-row finalizer. Suspended
+							// decoders still run under the interruptible timing scope.
+							const start = yield* Clock.currentTimeNanos;
+							const parsed = decodeRow(frame.value);
+							recorder.parsed(
+								(yield* Clock.currentTimeNanos) - start,
+							);
+							const row =
+								Exit.isExit(parsed) && Exit.isSuccess(parsed)
+									? parsed.value
+									: yield* Effect.mapError(
+											recorder.decode(parsed),
+											rowError,
+										);
 							rows++;
 							return [row] as const;
 						}
