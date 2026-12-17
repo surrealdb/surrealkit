@@ -108,6 +108,13 @@ pub struct Cli {
 	#[arg(long, global = true, help_heading = CONNECTION)]
 	pass: Option<String>,
 
+	/// Access token (JWT) to authenticate with instead of --user/--pass.
+	///
+	/// Also read from SURREALDB_TOKEN. --auth-level still says what the token is
+	/// for (root by default), which decides how `surrealkit test` isolates suites.
+	#[arg(long, global = true, help_heading = CONNECTION)]
+	token: Option<String>,
+
 	/// Authentication level: root (default), namespace/ns, or database/db
 	#[arg(long, global = true, help_heading = CONNECTION)]
 	auth_level: Option<String>,
@@ -573,6 +580,7 @@ async fn run_offline(args: &Cli) -> Result<bool> {
 					pretty: !compact,
 					ts_out: typegen_cfg.typescript_path()?,
 					ts_format: typegen_cfg.format.clone(),
+					ts_table_constants: typegen_cfg.table_constants,
 					strict: !lenient,
 					check: *check,
 					omit_generated_at: true,
@@ -613,6 +621,7 @@ async fn run_offline(args: &Cli) -> Result<bool> {
 					pretty: !compact,
 					ts_out: typegen_cfg.typescript_path()?,
 					ts_format: typegen_cfg.format.clone(),
+					ts_table_constants: typegen_cfg.table_constants,
 					strict: *strict || typegen_cfg.strict,
 					check: *check,
 					omit_generated_at: *no_generated_at || !typegen_cfg.stamps_generated_at(),
@@ -754,6 +763,7 @@ async fn run_mcp(args: &Cli) -> Result<()> {
 		db: args.db.clone(),
 		user: args.user.clone(),
 		pass: args.pass.clone(),
+		token: args.token.clone(),
 		auth_level: args.auth_level.clone(),
 		folder: args.folder.clone(),
 		connect_timeout_secs: args.connect_timeout_secs,
@@ -919,6 +929,7 @@ async fn run(args: Cli) -> Result<i32> {
 		db: args.db,
 		user: args.user,
 		pass: args.pass,
+		token: args.token,
 		auth_level: args.auth_level,
 		folder: args.folder,
 		connect_timeout_secs: args.connect_timeout_secs,
@@ -1048,6 +1059,7 @@ async fn run(args: Cli) -> Result<i32> {
 						module: module.clone(),
 						typegen_ts_out: typegen_ts_out.clone(),
 						typegen_ts_format: typegen_cfg.format.clone(),
+						typegen_ts_table_constants: typegen_cfg.table_constants,
 						typegen_json_out: typegen_json_out.clone(),
 						typegen_strict: typegen_cfg.strict,
 						typegen_omit_generated_at: !typegen_cfg.stamps_generated_at(),
@@ -1403,6 +1415,7 @@ async fn run(args: Cli) -> Result<i32> {
 					pretty: !compact,
 					ts_out,
 					ts_format: typegen_cfg.format.clone(),
+					ts_table_constants: typegen_cfg.table_constants,
 					strict: strict || typegen_cfg.strict,
 					check,
 					omit_generated_at: no_generated_at || !typegen_cfg.stamps_generated_at(),

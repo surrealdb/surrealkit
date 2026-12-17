@@ -114,6 +114,25 @@ surrealkit --host http://localhost:8000 --ns my_ns --db my_db --user root --pass
 | `--user`       | Database user                                                          | `root`                  |
 | `--pass`       | Database password                                                      | `root`                  |
 | `--auth-level` | Authentication level: `root`, `namespace` / `ns`, `database` / `db`, or `none` | `root`                  |
+| `--token`      | Access token (JWT) to authenticate with instead of `--user` / `--pass` | none                    |
+
+### Connecting with a token
+
+Pass an access token with `--token`, or set `SURREALDB_TOKEN`, to authenticate
+with it instead of signing in with a username and password. This suits a
+deployment that already holds a token, such as a SurrealDB Cloud owner token,
+and saves creating a user only for SurrealKit:
+
+```bash
+SURREALDB_TOKEN="$(cat token.jwt)" surrealkit --host wss://my-instance.example.com sync
+```
+
+When a token is set, `--user` and `--pass` are not used. `--auth-level` still
+says what the token is for (`root` by default): `surrealkit test` reads it to
+decide whether each suite gets its own namespace (`root`) or its own database
+(`namespace`). A token that fails to authenticate is an error; SurrealKit does
+not fall back to the username and password. `surrealkit test --exec` never
+passes `SURREALDB_TOKEN` on to the command.
 
 ### Version and output for scripts
 
@@ -159,6 +178,7 @@ Embedded engines are single-process, so run the CLI while your application is st
 - `SURREALDB_NAMESPACE`
 - `SURREALDB_USER`
 - `SURREALDB_PASSWORD`
+- `SURREALDB_TOKEN`, an access token used instead of the user and password (see [Connecting with a token](#connecting-with-a-token))
 - `SURREALDB_AUTH_LEVEL`, accepted values: `root`, `namespace` / `ns`, `database` / `db`, `none`
 
 > The `DATABASE_*` aliases were removed in 1.0. If one is set without its
@@ -340,6 +360,19 @@ Passwords are read from the environment via `pass_env`. A literal `pass` or
 `password` key in `surrealkit.toml` is rejected, and an unset `pass_env` fails
 before any connection is opened rather than part-way through a fan-out.
 
+A target can authenticate with an access token instead, read from the
+environment via `token_env`. A literal `token` key is rejected like a password.
+A target that inherits an ambient token (`--token` / `SURREALDB_TOKEN`) uses it,
+unless it names its own `user` or `pass_env`, in which case it signs in with
+those:
+
+```toml
+[target.globex]
+ns = "globex"
+db = "prod"
+token_env = "GLOBEX_DB_TOKEN"
+```
+
 A target may restrict which modules apply to it:
 
 ```toml
@@ -359,7 +392,7 @@ query_timeout_secs = 900    # default unset, meaning no deadline on step SQL
 ```
 
 Full key list for `[target.<name>]`: `host`, `ns`, `db`, `user`, `pass_env`,
-`auth_level`, `schemas`, `primary`, `connect_timeout_secs`,
+`token_env`, `auth_level`, `schemas`, `primary`, `connect_timeout_secs`,
 `query_timeout_secs`.
 
 **A value set here wins over the equivalent CLI flag and environment variable.**
@@ -414,6 +447,10 @@ filename = "schema.generated.ts"
 # final argument. Failures are warnings, not errors, unless `strict` is set.
 format = "biome check --write"
 
+# Follow each interface with a typed `Table` constant (default: false). Needs
+# surrealdb JS SDK 2.1 or later. See "Table constants" below.
+table_constants = true
+
 # Where the JSON schema document goes (written as schema.json in that
 # directory). Setting this makes `surrealkit sync` write it too, and
 # `surrealkit typegen` writes it here instead of database/types.
@@ -434,6 +471,29 @@ generated_at = false
 # either way.
 schema_version = 2
 ```
+
+#### Table constants
+
+With `table_constants = true`, each generated interface is followed by a
+constant that carries both the table name and its record type:
+
+```ts
+import { Table } from 'surrealdb';
+import type { RecordId } from 'surrealdb';
+
+export interface User {
+  id: RecordId<'user'>;
+  name: string;
+}
+export const userTable = new Table<'user', User>('user');
+```
+
+SDK calls on the constant then infer the record type, so
+`await db.select(userTable)` returns `User` records without a type argument.
+The constant is named after the interface in camelCase, followed by `Table`
+(`user_profile` gives `userProfileTable`). The option is off by default because
+the file then imports `Table` as a value, and `Table` only takes a record type
+from SDK 2.1.
 
 Generated files are written atomically (to a temporary sibling, then renamed),
 so a bundler or `tsc --watch` never reads half a file and a failure leaves the
@@ -1583,12 +1643,53 @@ signin_params = { email = "viewer@example.com", password = "viewer-password" }
 kind = "token"
 token_env = "TEST_API_JWT"
 
+[actors.idp_user]
+kind = "token"
+access = "app"
+claims = { sub = "user_123", email = "alice@example.com", "https://example.com/org" = "org_1" }
+
 [actors.custom_client]
 kind = "headers"
 headers = { "x-tenant-id" = "tenant_a" }
 ```
 
 For record access actors, `signup_params` is optional and runs before authentication. `signin_params` is used for the actual signin step, and legacy `params` still works as a signin alias for backward compatibility.
+
+### Token actors with claims
+
+A token actor can carry a token you supply (`token` / `token_env`), or have
+SurrealKit mint one from `claims`. Minting is for an application that signs
+users in with an external identity provider, whose tokens a test cannot get
+signed:
+
+```toml
+[actors.alice]
+kind = "token"
+access = "app"            # the DEFINE ACCESS ... ON DATABASE the token is for
+claims = { sub = "user_alice", "https://example.com/org" = "org_1" }
+
+[actors.bob]
+kind = "token"
+access = "app"
+claims = { sub = "user_bob", "https://example.com/org" = "org_2" }
+```
+
+Each suite generates its own HS512 signing key. Before any actor signs in, every
+access method a claims actor names is redefined, in the suite's database only,
+to verify tokens with that key: its `URL` or `ALGORITHM ... KEY` clause is
+replaced, and its `AUTHENTICATE`, `AUDIENCE`, `DURATION` and other clauses stay
+as written. The token is then signed with the suite key. So the access method's
+own `AUTHENTICATE` decides who the bearer is, and `$token`, `$auth` and
+`$access` hold what they would hold in production. Your project's databases are
+never changed.
+
+A minted token carries `iss`, `iat`, `nbf`, `exp` (one hour), `NS`, `DB` and
+`AC`, then the actor's `claims`, which take precedence over those defaults. Use
+uppercase for SurrealDB's own claims, such as `ID` for a record access without
+`AUTHENTICATE`. The access method must be a `JWT` or `RECORD` access defined
+`ON DATABASE`; a bearer access has no key to replace and is refused. Token
+actors work in every case kind, `permissions_matrix` included, and an actor
+whose `AUTHENTICATE` returns a record can be used with `record_id = "$auth"`.
 
 ### Permission Matrix Example
 

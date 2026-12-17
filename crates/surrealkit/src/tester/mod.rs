@@ -3,6 +3,7 @@ mod api;
 mod assertions;
 mod exec;
 mod filters;
+mod jwt;
 mod loader;
 mod report;
 mod runner;

@@ -198,6 +198,12 @@ pub struct TypegenConfig {
 	/// The generated file path is appended as the final argument. Failures are
 	/// non-fatal warnings.
 	pub format: Option<String>,
+	/// Follow each generated interface with a `Table<'table', Interface>` constant
+	/// (`export const userTable = new Table<'user', User>('user')`), so SDK calls on
+	/// it infer the record type. Off by default: it needs surrealdb JS SDK 2.1 or
+	/// later, and makes the file import `Table` as a value.
+	#[serde(default)]
+	pub table_constants: bool,
 	/// Where the JSON schema document goes. When set, `sync` writes it after
 	/// applying schema changes, and `surrealkit typegen` writes it there instead
 	/// of `{folder}/types/schema.json` (`--out` still wins). A path ending in

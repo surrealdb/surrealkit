@@ -39,8 +39,13 @@ pub(super) const EXEC_USER: &str = "__surrealkit_exec";
 
 /// The runner's own credentials, which the command does not inherit: it gets the suite
 /// database's token instead, so it cannot reach past that database with them.
-const WITHHELD_CREDENTIALS: &[&str] =
-	&["SURREALDB_USER", "SURREALDB_PASSWORD", "DATABASE_USER", "DATABASE_PASSWORD"];
+const WITHHELD_CREDENTIALS: &[&str] = &[
+	"SURREALDB_USER",
+	"SURREALDB_PASSWORD",
+	"SURREALDB_TOKEN",
+	"DATABASE_USER",
+	"DATABASE_PASSWORD",
+];
 
 /// Where the command runs.
 pub(super) struct ExecTarget<'a> {
@@ -256,6 +261,7 @@ mod tests {
 		}
 		assert_eq!(envs.get("SURREALKIT_EXEC_TOKEN"), Some(&Some("t".to_string())));
 		assert!(WITHHELD_CREDENTIALS.contains(&"SURREALDB_PASSWORD"));
+		assert!(WITHHELD_CREDENTIALS.contains(&"SURREALDB_TOKEN"));
 	}
 
 	#[tokio::test]

@@ -191,6 +191,12 @@ pub struct ActorSpec {
 	pub params: Option<toml::Value>,
 	pub token: Option<String>,
 	pub token_env: Option<String>,
+	/// For `kind = "token"`: claims to mint a token with, in place of `token`.
+	///
+	/// The token is signed with a key generated for the suite, and `access` names
+	/// the access method it is for, which the suite redefines to verify with that
+	/// key. See [`super::jwt`].
+	pub claims: Option<toml::Value>,
 	#[serde(default)]
 	pub headers: BTreeMap<String, String>,
 }
