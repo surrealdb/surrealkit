@@ -3,10 +3,13 @@
 use std::fs;
 use std::process::Command;
 
+/// Run the binary with an unreachable ambient connection, 127.0.0.1:1. It comes from
+/// `SURREALDB_HOST`, not `--host`, because `--host` without `--target` selects the
+/// ambient connection over a declared target.
 fn surrealkit(dir: &std::path::Path, args: &[&str]) -> (bool, String) {
 	let output = Command::new(env!("CARGO_BIN_EXE_surrealkit"))
 		.current_dir(dir)
-		.args(["--host", "http://127.0.0.1:1"])
+		.env("SURREALDB_HOST", "http://127.0.0.1:1")
 		.args(args)
 		.output()
 		.expect("run surrealkit");
@@ -123,6 +126,30 @@ fn typegen_connects_to_the_selected_target_not_the_ambient_one() {
 	let (ok, text) = surrealkit(tmp.path(), &["--connect-timeout-secs", "5", "typegen"]);
 	assert!(!ok);
 	assert!(text.contains("127.0.0.1:3"), "the primary target is the default: {text}");
+
+	// `--host` without `--target` names the connection to use instead of the primary.
+	let (ok, text) = surrealkit(
+		tmp.path(),
+		&["--connect-timeout-secs", "5", "--host", "http://127.0.0.1:4", "typegen"],
+	);
+	assert!(!ok);
+	assert!(text.contains("127.0.0.1:4"), "--host beats the primary target: {text}");
+
+	// A named target still wins over the flag.
+	let (ok, text) = surrealkit(
+		tmp.path(),
+		&[
+			"--connect-timeout-secs",
+			"5",
+			"--host",
+			"http://127.0.0.1:4",
+			"typegen",
+			"--target",
+			"acme",
+		],
+	);
+	assert!(!ok);
+	assert!(text.contains("127.0.0.1:2"), "--target beats --host: {text}");
 
 	let (ok, text) = surrealkit(tmp.path(), &["typegen", "--all"]);
 	assert!(!ok);

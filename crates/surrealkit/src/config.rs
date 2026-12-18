@@ -152,6 +152,10 @@ pub struct DbCfg {
 	/// How long to wait for a single rollout step's SQL. `None` waits forever,
 	/// which stays the default: a legitimate index build can take hours.
 	pub query_timeout: Option<Duration>,
+	/// Whether `--host`, `--ns` or `--db` was passed. Naming a connection on the
+	/// command line selects it over the `primary` target when no `--target` is
+	/// given; see [`crate::selection::Selection::resolve`].
+	named_by_flags: bool,
 }
 
 /// Shown in place of a password so `{:?}` cannot leak one.
@@ -174,6 +178,7 @@ impl std::fmt::Debug for DbCfg {
 			.field("folder", &self.folder)
 			.field("connect_timeout", &self.connect_timeout)
 			.field("query_timeout", &self.query_timeout)
+			.field("named_by_flags", &self.named_by_flags)
 			.finish()
 	}
 }
@@ -315,6 +320,9 @@ impl DbCfg {
 			folder,
 			connect_timeout,
 			query_timeout,
+			named_by_flags: overrides.host.is_some()
+				|| overrides.ns.is_some()
+				|| overrides.db.is_some(),
 		})
 	}
 
@@ -340,6 +348,8 @@ impl DbCfg {
 			folder: self.folder.clone(),
 			connect_timeout: self.connect_timeout,
 			query_timeout: self.query_timeout,
+			// A target's connection is described by `surrealkit.toml`, not flags.
+			named_by_flags: false,
 		}
 	}
 
@@ -406,6 +416,12 @@ impl DbCfg {
 	/// The project folder holding schema, seeds and rollouts.
 	pub fn folder(&self) -> &str {
 		&self.folder
+	}
+
+	/// Whether `--host`, `--ns` or `--db` named this connection on the command
+	/// line, rather than the environment, `.env` or the defaults.
+	pub fn named_by_flags(&self) -> bool {
+		self.named_by_flags
 	}
 }
 

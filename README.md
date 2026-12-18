@@ -318,6 +318,7 @@ database/
 
 ```bash
 surrealkit sync                              # every declared module, primary target
+surrealkit sync --db scratch                 # every module, the ambient connection with db scratch
 surrealkit sync --schema billing             # billing (and core, its dependency)
 surrealkit sync --schema billing --no-deps   # billing alone
 surrealkit sync --target acme                # every module, one target
@@ -395,6 +396,13 @@ Full key list for `[target.<name>]`: `host`, `ns`, `db`, `user`, `pass_env`,
 `token_env`, `auth_level`, `schemas`, `primary`, `connect_timeout_secs`,
 `query_timeout_secs`.
 
+Without `--target` or `--all`, a command uses the target marked `primary =
+true`, else the only declared target, else the ambient connection. Passing
+`--host`, `--ns` or `--db` without `--target` names a connection, so the
+command uses the ambient connection instead of the primary target. `sync`,
+`seed`, `typegen` and the other single-database commands all resolve their
+database this way, so a project's schema and seed data always land together.
+
 **A value set here wins over the equivalent CLI flag and environment variable.**
 That holds for every key, not just the timeouts: naming a target selects a
 described connection, so `--host` does not override a target's `host`, and
@@ -425,7 +433,8 @@ surrealkit typegen --out types.json
 surrealkit typegen --target staging
 ```
 
-Typegen reads one database: the `--target` you name, else the target marked
+Typegen reads one database: the `--target` you name, else the ambient
+connection when `--host`/`--ns`/`--db` is given, else the target marked
 `primary = true`, else the only declared target, else the ambient connection.
 With `--schema`, that target must accept the module (its `schemas` list).
 Unknown keys in `[typegen]` are an error, so a misspelt key cannot silently turn
@@ -1371,7 +1380,9 @@ The runner executes declarative TOML suites from `database/tests/suites/*.toml` 
 
 By default, each suite runs in an isolated ephemeral namespace/database and fails CI on any test failure.
 The runner performs filesystem sync first, so the same non-empty source preflight
-applies. Use `--no-sync` when the suite's fixtures intentionally own the complete
+applies. Each suite database gets every schema module `surrealkit sync` would
+apply, in dependency order; `--schema <NAME>` and `--no-deps` narrow that the
+same way. Use `--no-sync` when the suite's fixtures intentionally own the complete
 schema instead.
 
 ### Testing against replayed rollouts

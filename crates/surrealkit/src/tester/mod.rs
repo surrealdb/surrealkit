@@ -16,6 +16,8 @@ use rust_dotenv::dotenv::DotEnv;
 pub use types::{AssertionReport, CaseReport, RunReport, SchemaSource, SuiteReport, TestOpts};
 
 use crate::config::{AuthLevel, DbCfg, DbOverrides};
+use crate::project::ProjectConfig;
+use crate::selection::select_modules;
 use crate::variables::TemplateVars;
 
 /// How [`run_test_to`] writes a run's report.
@@ -98,6 +100,14 @@ pub async fn run_test_report(
 			 use a server endpoint with auth level 'root' or 'namespace'/'ns'."
 		);
 	}
+	// The modules each suite database is synced with, resolved before any suite
+	// database exists, so an unknown module or a bad `depends_on` fails the run
+	// up front instead of in every suite.
+	let project = ProjectConfig::load(opts.config.as_deref())?;
+	let schema_layouts = select_modules(&project, &opts.schema, false, opts.no_deps)?
+		.iter()
+		.map(|module| project.layout_for(cfg.folder(), module))
+		.collect();
 	let loaded = loader::load_specs(cfg.folder(), !opts.exec.is_empty())?;
 	let filter_input = types::FilterInput::from_opts(&opts);
 	let suites = filters::apply_filters(loaded.suites, &filter_input);
@@ -107,8 +117,15 @@ pub async fn run_test_report(
 
 	let base_url = resolve_base_url(&opts, &loaded.global);
 	let timeout_ms = resolve_timeout_ms(&opts, &loaded.global);
-	let ctx =
-		runner::RunnerContext::new(cfg, opts.clone(), loaded.global, base_url, timeout_ms, vars);
+	let ctx = runner::RunnerContext::new(
+		cfg,
+		opts.clone(),
+		loaded.global,
+		base_url,
+		timeout_ms,
+		vars,
+		schema_layouts,
+	);
 	ctx.run(suites).await
 }
 
