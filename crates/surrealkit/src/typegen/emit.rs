@@ -173,7 +173,7 @@ fn build_field_tree(fields: &[FieldDef]) -> Node {
 				continue;
 			}
 
-			node = node.children.entry(name.clone()).or_default();
+			node = node.children.entry(name).or_default();
 			if is_array {
 				// Older `name[*]` syntax: the named field itself is the array.
 				node.child_array = true;
