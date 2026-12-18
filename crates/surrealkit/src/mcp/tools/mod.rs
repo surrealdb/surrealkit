@@ -900,31 +900,43 @@ impl SurrealKitMcp {
 			},
 			|| async move {
 				let ctx = server.context(&input.work)?;
+				let json_out = ctx.typegen.json_path()?;
+				let ts_out = ctx.typegen.typescript_path()?;
+				let schema_version = ctx.typegen.schema_version()?;
+				let emitters = ctx.typegen.emitters()?;
+				let acknowledge = ctx.typegen.acknowledgements()?;
+				let omit_generated_at = !ctx.typegen.stamps_generated_at();
 				let selection = ctx.selection(&input.work)?;
 				let target = selection.typegen_target(!input.work.schema.is_empty())?;
 				let db = connect(target.cfg())
 					.await
 					.with_context(|| format!("connecting to target {:?}", target.name()))?;
-				let doc = crate::typegen::generate(&db).await?;
+				let doc = crate::typegen::generate_v1_checked(
+					&db,
+					ctx.typegen.strict,
+					&acknowledge,
+					omit_generated_at,
+				)
+				.await?;
 				if input.write {
 					let _guard = server.lock_folder(&ctx.folder).await;
 					crate::typegen::run_typegen(
 						&db,
 						&ctx.folder,
 						crate::typegen::TypegenOpts {
-							out: ctx.typegen.json_path()?,
+							out: json_out,
 							// Never true: on stdio, stdout is the JSON-RPC channel.
 							stdout: false,
 							pretty: true,
-							ts_out: ctx.typegen.typescript_path()?,
+							ts_out,
 							ts_format: ctx.typegen.format.clone(),
 							ts_table_constants: ctx.typegen.table_constants,
 							strict: ctx.typegen.strict,
 							check: false,
-							omit_generated_at: !ctx.typegen.stamps_generated_at(),
-							schema_version: ctx.typegen.schema_version()?,
-							emitters: ctx.typegen.emitters()?,
-							acknowledge: ctx.typegen.acknowledgements()?,
+							omit_generated_at,
+							schema_version,
+							emitters,
+							acknowledge,
 							emitter_failures_fatal: false,
 						},
 					)

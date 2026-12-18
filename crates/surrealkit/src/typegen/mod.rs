@@ -539,6 +539,34 @@ pub async fn generate_v2(db: &Surreal<Any>) -> Result<SchemaDocument> {
 	introspect_v2::introspect(db, document::EngineMode::Remote).await
 }
 
+/// Introspect into schema document v1 and enforce `strict` / `acknowledge` diagnostics.
+#[doc(hidden)]
+pub async fn generate_v1_checked(
+	db: &Surreal<Any>,
+	strict: bool,
+	acknowledge: &BTreeMap<String, String>,
+	omit_generated_at: bool,
+) -> Result<SchemaTypes> {
+	let (mut doc, diagnostics) = generate_with_diagnostics(db).await?;
+	report_diagnostics(&diagnostics, strict, acknowledge)?;
+	if !omit_generated_at {
+		doc.generated_at = now_rfc3339()?;
+	}
+	Ok(doc)
+}
+
+/// Introspect into schema document v2 and enforce `strict` / `acknowledge` diagnostics.
+#[doc(hidden)]
+pub async fn generate_v2_checked(
+	db: &Surreal<Any>,
+	strict: bool,
+	acknowledge: &BTreeMap<String, String>,
+) -> Result<SchemaDocument> {
+	let doc = generate_v2(db).await?;
+	report_diagnostics(&doc.diagnostics, strict, acknowledge)?;
+	Ok(doc)
+}
+
 /// Regenerate the configured outputs after `sync` applied schema changes.
 ///
 /// Without `strict` this never fails: a problem is logged and the sync, which has

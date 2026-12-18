@@ -319,6 +319,14 @@ impl SurrealKitMcp {
 				// Baseline records state for exactly one module; refusing here is
 				// better than silently baselining the wrong one.
 				let module = selection.single_module()?.clone();
+				if !module.is_default() {
+					anyhow::bail!(
+						"rollouts operate on the default schema folder ({}/schema), not named \
+						 schema module {:?}; use `sync` for named modules",
+						ctx.folder,
+						module.name()
+					);
+				}
 				let _rollouts = server.lock_rollouts().await;
 				let _guard = server.lock_folder(&ctx.folder).await;
 				let (db, target) = connect_single(&selection).await?;

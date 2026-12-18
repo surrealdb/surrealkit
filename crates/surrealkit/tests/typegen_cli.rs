@@ -180,3 +180,33 @@ fn a_contradictory_typegen_config_fails_before_connecting() {
 	assert!(!ok);
 	assert!(text.contains("127.0.0.1:1"), "expected to get as far as connecting: {text}");
 }
+
+#[test]
+fn typegen_under_json_honours_check_and_generated_at() {
+	let tmp = tempfile::TempDir::new().expect("tempdir");
+
+	// `--json typegen --no-generated-at` emits the schema document on stdout with
+	// an empty `generatedAt` field, and writes no files on disk.
+	let out = Command::new(env!("CARGO_BIN_EXE_surrealkit"))
+		.current_dir(tmp.path())
+		.args(["--json", "--host", "mem://", "typegen", "--no-generated-at"])
+		.output()
+		.expect("run surrealkit");
+	assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+	let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json stdout");
+	assert!(doc.get("generatedAt").is_none(), "{doc}");
+	assert!(!tmp.path().join("database/types/schema.json").exists());
+
+	// `--json typegen --check` checks disk drift rather than returning 0 with a
+	// fresh document on stdout.
+	let check = Command::new(env!("CARGO_BIN_EXE_surrealkit"))
+		.current_dir(tmp.path())
+		.args(["--json", "--host", "mem://", "typegen", "--check"])
+		.output()
+		.expect("run surrealkit");
+	assert_eq!(check.status.code(), Some(1), "{}", String::from_utf8_lossy(&check.stderr));
+	assert!(check.stdout.is_empty(), "{}", String::from_utf8_lossy(&check.stdout));
+	let envelope: serde_json::Value =
+		serde_json::from_slice(&check.stderr).expect("json error envelope");
+	assert!(envelope["message"].as_str().unwrap_or_default().contains("missing"), "{envelope}");
+}

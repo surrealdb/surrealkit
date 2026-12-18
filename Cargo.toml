@@ -8,7 +8,6 @@ edition = '2024'
 rust-version = '1.100'
 authors = ['Chiru Boggavarapu <chiru@foretag.co>', 'Tobie Morgan Hitchcock <tobie@surrealdb.com>']
 repository = 'https://github.com/surrealdb/surrealkit'
-homepage = 'https://github.com/surrealdb/surrealkit'
 license = 'Apache-2.0'
 
 [workspace.dependencies]
