@@ -84,7 +84,8 @@ pub(crate) fn unreverted(rollout: &LoadedRolloutSpec) -> Result<Vec<StartMigrati
 			} => entities.iter().any(|entity| {
 				(entity.kind == EntityKind::Field
 					&& entity.scope.as_deref().map(crate::migrate::unquote).as_deref()
-						== Some(table) && crate::migrate::unquote(&entity.name) == field)
+						== Some(table)
+					&& crate::migrate::unquote(&entity.name) == field)
 					|| (entity.kind == EntityKind::Table
 						&& crate::migrate::unquote(&entity.name) == table)
 			}),

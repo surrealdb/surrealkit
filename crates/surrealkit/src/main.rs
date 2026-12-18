@@ -553,7 +553,8 @@ async fn run_offline(args: &Cli) -> Result<bool> {
 			// `sync` and `typegen` write the configured JSON in the configured version; compile
 			// writing v2 there would make the commands overwrite one another.
 			if out.is_none()
-				&& !*stdout && typegen_cfg.json_path()?.is_some()
+				&& !*stdout
+				&& typegen_cfg.json_path()?.is_some()
 				&& typegen_cfg.schema_version()? != surrealkit::typegen::SchemaVersion::V2
 			{
 				anyhow::bail!(
