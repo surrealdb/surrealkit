@@ -38,7 +38,7 @@ jobs:
             matrix:
                 # SurrealKit 1.0.0-rc.1 needs SurrealDB 4.0 and refuses a 3.x server;
                 # the upgrade job below covers state written on 3.x.
-                surrealdb: ["v4.0.0"]
+                surrealdb: ["v4.1.1"]
         env:
             SURREALKIT_TEST_BASE_URL: http://127.0.0.1:8000
             SURREALDB_FOLDER: ${{ github.workspace }}/database
@@ -91,7 +91,7 @@ jobs:
             - name: Install Rust toolchain
               uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
               with:
-                  toolchain: 1.95.0
+                  toolchain: 1.100.1
 
             - name: Build surrealkit (debug)
               env:
@@ -219,7 +219,7 @@ jobs:
             matrix:
                 # The minimum supported server, which is also the embedded engine's
                 # version.
-                surrealdb: ["v4.0.0"]
+                surrealdb: ["v4.1.1"]
         env:
             SURREALDB_HOST: ws://127.0.0.1:8000
             SURREALDB_NAME: rollout_db
@@ -239,7 +239,7 @@ jobs:
             - name: Install Rust toolchain
               uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
               with:
-                  toolchain: 1.95.0
+                  toolchain: 1.100.1
 
             - name: Build surrealkit (debug)
               env:
@@ -332,7 +332,7 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                surrealdb: ["v4.0.0"]
+                surrealdb: ["v4.1.1"]
         env:
             SURREALDB_USER: root
             SURREALDB_PASSWORD: secret
@@ -343,7 +343,7 @@ jobs:
             - name: Install Rust toolchain
               uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
               with:
-                  toolchain: 1.95.0
+                  toolchain: 1.100.1
 
             - name: Build surrealkit (debug)
               env:
@@ -404,7 +404,7 @@ jobs:
     # 4.0, so the server changes between the two. 1.0.0-beta.3 and beta.4 never
     # published; beta.5 contains both.
     upgrade_compat:
-        name: Upgrade from ${{ matrix.release }} (SurrealDB 3.3.5 to 4.0.0)
+        name: Upgrade from ${{ matrix.release }} (SurrealDB 3.3.5 to 4.1.1)
         runs-on: ubuntu-22.04
         timeout-minutes: 25
         strategy:
@@ -417,7 +417,7 @@ jobs:
             SURREALDB_USER: root
             SURREALDB_PASSWORD: secret
             OLD_SERVER: surrealdb/surrealdb:v3.3.5
-            NEW_SERVER: surrealdb/surrealdb:v4.0.0
+            NEW_SERVER: surrealdb/surrealdb:v4.1.1
         steps:
             - name: Checkout repository
               uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
@@ -425,7 +425,7 @@ jobs:
             - name: Install Rust toolchain
               uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
               with:
-                  toolchain: 1.95.0
+                  toolchain: 1.100.1
 
             - name: Build surrealkit (debug)
               env:

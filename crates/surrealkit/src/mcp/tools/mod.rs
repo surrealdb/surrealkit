@@ -990,6 +990,9 @@ impl SurrealKitMcp {
 					// Never from tool input: a tool call must not choose a command to run.
 					exec: Vec::new(),
 					exec_root_token: false,
+					schema: input.work.schema.clone(),
+					no_deps: input.work.no_deps,
+					config: ctx.config_path.clone(),
 				};
 				let _guard = server.lock_folder(&ctx.folder).await;
 				crate::tester::run_test_report(None, opts, ctx.vars.clone(), &overrides).await

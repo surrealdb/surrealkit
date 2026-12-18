@@ -402,6 +402,9 @@ async fn test_runner_rejects_database_auth_level() {
 		schema_from: None,
 		exec: Vec::new(),
 		exec_root_token: false,
+		schema: Vec::new(),
+		no_deps: false,
+		config: None,
 	};
 	let err = run_test(None, opts, TemplateVars::default(), &overrides)
 		.await

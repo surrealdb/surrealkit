@@ -230,6 +230,10 @@ enum Commands {
 	///
 	/// Each file runs only on first boot or when its content changes (tracked
 	/// in the `__seed` table). Use `--force` to re-run all.
+	///
+	/// Writes to the database `sync` writes to: `--target`, else the ambient
+	/// connection when `--host`/`--ns`/`--db` is given, else the `primary`
+	/// target, else the only declared target, else the ambient connection.
 	Seed {
 		/// Re-run every seed file, ignoring the `__seed` tracking table.
 		#[arg(long)]
@@ -315,7 +319,8 @@ enum Commands {
 	Mcp,
 	/// Introspect the database and generate a typed schema document (JSON).
 	///
-	/// Reads one database: `--target`, else the `primary` target, else the only
+	/// Reads one database: `--target`, else the ambient connection when
+	/// `--host`/`--ns`/`--db` is given, else the `primary` target, else the only
 	/// declared target, else the ambient connection.
 	Typegen {
 		/// Output path (default: `[typegen] json`, else
@@ -1253,7 +1258,9 @@ async fn run(args: Cli) -> Result<i32> {
 		Commands::Seed {
 			force,
 		} => {
-			let db = connect(&cfg).await?;
+			// The same database `sync` writes the schema to, so a project's schema
+			// and its seed data never land in two different places.
+			let db = connect(selection.single_target()?.cfg()).await?;
 			surrealkit::Seed::from_dir(folder.clone())
 				.vars(template_vars)
 				.force(force)
@@ -1348,6 +1355,9 @@ async fn run(args: Cli) -> Result<i32> {
 					schema_from,
 					exec,
 					exec_root_token,
+					schema: args.schema.clone(),
+					no_deps: args.no_deps,
+					config: None,
 				},
 				template_vars,
 				&overrides,
