@@ -619,11 +619,9 @@ variables and `.env` do not change the choice: with a primary target declared,
 a command without flags still uses it. A named `--target` still wins over the
 flags, as before.
 
-### 25. SurrealDB 4.1 and Rust 1.100 (1.0.0-rc.4)
+### 25. Rust 1.100 (1.0.0-rc.4)
 
-SurrealKit builds against the SurrealDB 4.1.1 SDK, so the embedded engines are
-4.1. A 4.0 server is still supported. Building SurrealKit, or a crate that
-depends on it, needs Rust 1.100.
+Building SurrealKit, or a crate that depends on it, needs Rust 1.100.
 
 ## Opting into multiple schema modules
 
