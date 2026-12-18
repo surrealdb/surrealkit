@@ -497,6 +497,7 @@ impl RunnerContext {
 						module: crate::module::Module::default_module(),
 						typegen_ts_out: None,
 						typegen_ts_format: None,
+						typegen_ts_table_constants: false,
 						typegen_json_out: None,
 						typegen_strict: false,
 						typegen_omit_generated_at: false,
@@ -1533,14 +1534,9 @@ async fn cleanup_suite_db(cfg: &DbCfg, host: &str, namespace: &str, database: &s
 	let db = create_surreal_client(&host.to_string())
 		.await
 		.with_context(|| format!("connecting for cleanup {host}"))?;
+	super::actors::sign_in_as_connection(&db, cfg, namespace, "cleanup").await?;
 	match cfg.auth_level() {
 		AuthLevel::Root => {
-			db.signin(surrealdb::opt::auth::Root {
-				username: cfg.user().to_string(),
-				password: cfg.pass().to_string(),
-			})
-			.await
-			.context("cleanup signin failed (auth_level=root)")?;
 			db.use_ns(namespace).await?;
 			let drop_db = format!("REMOVE DATABASE IF EXISTS {};", database);
 			let resp = db.query(drop_db).await?;
@@ -1550,13 +1546,7 @@ async fn cleanup_suite_db(cfg: &DbCfg, host: &str, namespace: &str, database: &s
 			let _ = resp.check();
 		}
 		AuthLevel::Namespace => {
-			db.signin(surrealdb::opt::auth::Namespace {
-				namespace: namespace.to_string(),
-				username: cfg.user().to_string(),
-				password: cfg.pass().to_string(),
-			})
-			.await
-			.context("cleanup signin failed (auth_level=namespace)")?;
+			db.use_ns(namespace).await?;
 			let drop_db = format!("REMOVE DATABASE IF EXISTS {};", database);
 			let resp = db.query(drop_db).await?;
 			let _ = resp.check();

@@ -327,6 +327,9 @@ pub struct ConnectionInfo {
 	pub database: String,
 	pub user: String,
 	pub auth_level: String,
+	/// Whether the connection authenticates with an access token rather than
+	/// `user`/`pass`. The token itself is never shown.
+	pub uses_token: bool,
 }
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
@@ -492,6 +495,7 @@ impl SurrealKitMcp {
 						database: ctx.cfg.db().to_string(),
 						user: ctx.cfg.user().to_string(),
 						auth_level: format!("{:?}", ctx.cfg.auth_level()).to_lowercase(),
+						uses_token: ctx.cfg.token().is_some(),
 					},
 					schema_modules,
 					targets,
@@ -638,6 +642,7 @@ impl SurrealKitMcp {
 						module: module.clone(),
 						typegen_ts_out: typegen_ts_out.clone(),
 						typegen_ts_format: ctx.typegen.format.clone(),
+						typegen_ts_table_constants: ctx.typegen.table_constants,
 						typegen_json_out: typegen_json_out.clone(),
 						typegen_strict: ctx.typegen.strict,
 						typegen_omit_generated_at: !ctx.typegen.stamps_generated_at(),
@@ -913,6 +918,7 @@ impl SurrealKitMcp {
 							pretty: true,
 							ts_out: ctx.typegen.typescript_path()?,
 							ts_format: ctx.typegen.format.clone(),
+							ts_table_constants: ctx.typegen.table_constants,
 							strict: ctx.typegen.strict,
 							check: false,
 							omit_generated_at: !ctx.typegen.stamps_generated_at(),
