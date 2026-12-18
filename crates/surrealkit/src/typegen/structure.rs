@@ -18,18 +18,25 @@
 //! `presign_nonce` and a table's `migrations`, none of which is schema.
 //!
 //! Plain `INFO` text, when the caller has it, is attached to tables and fields as `define`
-//! evidence. It is never the source of a semantic value.
+//! evidence. For a known 3.3 wildcard duplicate it can corroborate which structured entry
+//! is effective. Structured entries remain the source of semantic values.
+
+use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
 use super::build_v2::{RawField, RawFunction, RawIndex, RawSchema, RawTable};
+use super::define::parse_field;
 use super::diagnostics::{Diagnostic, Severity, codes};
 use super::document::{
 	Access, AccessMethod, Analyzer, Api, ApiAction, BearerSubject, Bucket, Changefeed, Config,
-	Durations, Event, Executable, FieldPermissions, Middleware, ModuleDef, Param, Permission,
+	Durations, Event, Executable, FieldPermissions, Kind, Middleware, ModuleDef, Param, Permission,
 	Sequence, TablePermissions, TableType, User, Verify, VerifyAlg, VerifyUrl,
 };
+use super::info_v2;
+use super::kind_v2::parse_top;
 use super::refine::strip_statement_parens;
+use super::scan::{field_path, split_field_name};
 
 /// A supported engine minor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -750,7 +757,129 @@ fn read_table_info(
 			comment: r.string(e, "comment", "event", t),
 		});
 	}
-	(fields, indexes, events)
+	(normalize_fields(r, table, fields, plain), indexes, events)
+}
+
+fn normalize_fields(
+	r: &mut Reader,
+	table: &str,
+	fields: Vec<RawField>,
+	plain: Option<&Value>,
+) -> Vec<RawField> {
+	let mut by_path: BTreeMap<Vec<String>, Vec<RawField>> = BTreeMap::new();
+	for field in fields {
+		by_path.entry(field_path(&field.name)).or_default().push(field);
+	}
+	let mut shadows = Vec::new();
+	for (path, entries) in &by_path {
+		if entries.len() == 1 {
+			continue;
+		}
+		let winner = if r.adapter == Adapter::Structure33 {
+			wildcard_definition(table, path, entries, &by_path, plain)
+		} else {
+			None
+		};
+		if let Some(winner) = winner {
+			shadows.push((path.clone(), winner));
+		} else {
+			r.diagnostics.push(
+				Diagnostic::new(
+					Severity::Error,
+					codes::FIELD_PATH_AMBIGUOUS,
+					entries[0].name.clone(),
+					"INFO STRUCTURE returned repeated definitions without a provable effective field.",
+				)
+				.on_table(table)
+				.on_field(path.clone()),
+			);
+		}
+	}
+	for (path, winner) in shadows {
+		if let Some(entries) = by_path.get_mut(&path) {
+			let field = entries.swap_remove(winner);
+			*entries = vec![field];
+		}
+	}
+	by_path.into_values().flatten().collect()
+}
+
+/// In 3.3 the recursively generated wildcard can be stored under its SQL-rendered name,
+/// while the explicit definition is stored under its raw name. Both render alike in
+/// STRUCTURE. Require that key mismatch, a matching parent element type, an unadorned
+/// generated entry, and a matching plain INFO definition before combining the pair.
+fn wildcard_definition(
+	table: &str,
+	path: &[String],
+	entries: &[RawField],
+	by_path: &BTreeMap<Vec<String>, Vec<RawField>>,
+	plain: Option<&Value>,
+) -> Option<usize> {
+	let [left, right] = entries else {
+		return None;
+	};
+	let name = &left.name;
+	let parts = split_field_name(name);
+	if name != &right.name
+		|| !parts.last().is_some_and(|(part, quoted)| part == "*" && !quoted)
+		|| left.kind != right.kind
+	{
+		return None;
+	}
+	let (_, parent_path) = path.split_last()?;
+	let (parent, others) = by_path.get(parent_path)?.split_first()?;
+	if others.iter().any(|other| other.kind != parent.kind || other.flexible != parent.flexible) {
+		return None;
+	}
+	let kind = parse_top(left.kind.as_deref()?);
+	let container = parse_top(parent.kind.as_deref()?);
+	let item = match container.kind {
+		Kind::Array {
+			item,
+			..
+		}
+		| Kind::Set {
+			item,
+			..
+		} => item,
+		_ => return None,
+	};
+	if kind.optional
+		|| !kind.problems.is_empty()
+		|| !container.problems.is_empty()
+		|| *item != kind.kind
+	{
+		return None;
+	}
+	let mut plain_fields =
+		plain?.get("fields")?.as_object()?.iter().filter(|(key, _)| field_path(key) == path);
+	let (key, definition) = plain_fields.next()?;
+	if key == name || plain_fields.next().is_some() {
+		return None;
+	}
+	let definition = definition.as_str()?;
+	let parsed = parse_field(definition);
+	if field_path(parsed.table) != [table] {
+		return None;
+	}
+	let mut decoded = info_v2::read_field(definition, parsed);
+	entries.iter().enumerate().find_map(|(index, field)| {
+		decoded.define.clone_from(&field.define);
+		(&decoded == field && is_wildcard_shadow(&entries[1 - index], parent)).then_some(index)
+	})
+}
+
+fn is_wildcard_shadow(field: &RawField, parent: &RawField) -> bool {
+	field.flexible == parent.flexible
+		&& !field.readonly
+		&& !field.inline
+		&& field.default.is_none()
+		&& field.value.is_none()
+		&& field.computed.is_none()
+		&& field.assert.is_none()
+		&& field.reference.is_none()
+		&& field.permissions == FieldPermissions::full()
+		&& field.comment.is_none()
 }
 
 fn read_function(r: &mut Reader, value: &Value) -> Option<RawFunction> {
@@ -1051,6 +1180,75 @@ mod tests {
 		let on_32 = read(Adapter::Structure32, &input).diagnostics;
 		let sources: Vec<&str> = on_32.iter().map(|d| d.source.as_str()).collect();
 		assert_eq!(sources, vec!["table.surprise", "table.kind.lightweight"]);
+	}
+
+	#[test]
+	fn wildcard_shadow_needs_corroboration_from_plain_info() {
+		let parent = serde_json::json!({"name": "`after`.links", "kind": "array<object>"});
+		let shadow = serde_json::json!({"name": "`after`.links.*", "kind": "object"});
+		let explicit = serde_json::json!({
+			"name": "`after`.links.*", "kind": "object", "assert": "$value != NONE"
+		});
+		let plain = serde_json::json!({
+			"fields": {
+				"after.links.*": "DEFINE FIELD `after`.links.* ON probe TYPE object ASSERT $value != NONE PERMISSIONS FULL"
+			}
+		});
+		let wrong_table = serde_json::json!({
+			"fields": {
+				"after.links.*": "DEFINE FIELD `after`.links.* ON other TYPE object ASSERT $value != NONE PERMISSIONS FULL"
+			}
+		});
+		let info = serde_json::json!({"fields": [&explicit, &parent, &shadow]});
+		let read = |adapter, info: &_, plain| {
+			let mut reader = Reader {
+				adapter,
+				diagnostics: Vec::new(),
+			};
+			let (fields, _, _) = read_table_info(&mut reader, "probe", info, plain);
+			(fields, reader.diagnostics)
+		};
+		let (fields, diagnostics) = read(Adapter::Structure33, &info, Some(&plain));
+		assert!(diagnostics.is_empty(), "{diagnostics:?}");
+		assert_eq!(fields.len(), 2);
+		assert_eq!(fields[1].assert.as_deref(), Some("$value != NONE"));
+		for (adapter, plain) in [
+			(Adapter::Structure33, None),
+			(Adapter::Structure33, Some(&wrong_table)),
+			(Adapter::Structure40, Some(&plain)),
+		] {
+			let (fields, diagnostics) = read(adapter, &info, plain);
+			assert_eq!(fields.len(), 3);
+			assert_eq!(diagnostics.len(), 1);
+			assert_eq!(diagnostics[0].severity, Severity::Error);
+			assert_eq!(diagnostics[0].code, codes::FIELD_PATH_AMBIGUOUS);
+			assert_eq!(diagnostics[0].field, Some(field_path("`after`.links.*")));
+		}
+	}
+
+	#[test]
+	fn a_matching_plain_definition_cannot_hide_another_assertion() {
+		let info = serde_json::json!({
+			"fields": [
+				{"name": "`after`.links", "kind": "array<object>"},
+				{"name": "`after`.links.*", "kind": "object", "assert": "$value != NONE"},
+				{"name": "`after`.links.*", "kind": "object", "assert": "type::is_object($value)"}
+			]
+		});
+		let plain = serde_json::json!({
+			"fields": {
+				"after.links.*": "DEFINE FIELD `after`.links.* ON probe TYPE object ASSERT type::is_object($value) PERMISSIONS FULL"
+			}
+		});
+		let mut reader = Reader {
+			adapter: Adapter::Structure33,
+			diagnostics: Vec::new(),
+		};
+		let (fields, _, _) = read_table_info(&mut reader, "probe", &info, Some(&plain));
+		assert_eq!(fields.len(), 3);
+		assert_eq!(reader.diagnostics.len(), 1);
+		assert_eq!(reader.diagnostics[0].severity, Severity::Error);
+		assert_eq!(reader.diagnostics[0].code, codes::FIELD_PATH_AMBIGUOUS);
 	}
 
 	/// Both adapters preserve the engine-rendered authentication expression.
