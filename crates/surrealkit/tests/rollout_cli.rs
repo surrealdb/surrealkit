@@ -759,3 +759,34 @@ fn lint_refuses_a_hand_written_rename_on_a_schemaless_table() {
 		);
 	}
 }
+
+#[test]
+fn offline_rollout_commands_do_not_require_target_env_vars() {
+	let temp = TempDir::new().expect("tempdir");
+	let root = temp.path();
+	write_project(
+		root,
+		"[target.prod]\ndb = \"prod\"\nprimary = true\npass_env = \"SURREALKIT_TEST_UNSET_PASS\"\n",
+	);
+
+	let planned = run(root, &["rollout", "plan", "--name", "offline"]);
+	assert!(planned.status.success(), "{}", combined(&planned));
+
+	let linted = run(root, &["rollout", "lint"]);
+	assert!(linted.status.success(), "{}", combined(&linted));
+}
+
+#[test]
+fn rollout_rejects_named_schema_modules() {
+	let temp = TempDir::new().expect("tempdir");
+	let root = temp.path();
+	write_project(root, "[schema.core]\n");
+
+	let by_flag = run(root, &["--schema", "core", "rollout", "plan", "--name", "m"]);
+	assert!(!by_flag.status.success(), "{}", combined(&by_flag));
+	assert!(combined(&by_flag).contains("default schema folder"), "{}", combined(&by_flag));
+
+	let baseline = run(root, &["rollout", "baseline"]);
+	assert!(!baseline.status.success(), "{}", combined(&baseline));
+	assert!(combined(&baseline).contains("default schema folder"), "{}", combined(&baseline));
+}

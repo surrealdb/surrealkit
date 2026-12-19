@@ -3,16 +3,15 @@ members = ['crates/surrealkit', 'crates/surrealkit-macros']
 resolver = '2'
 
 [workspace.package]
-version = '1.0.0-rc.4'
+version = '1.0.0'
 edition = '2024'
 rust-version = '1.100'
 authors = ['Chiru Boggavarapu <chiru@foretag.co>', 'Tobie Morgan Hitchcock <tobie@surrealdb.com>']
 repository = 'https://github.com/surrealdb/surrealkit'
-homepage = 'https://github.com/surrealdb/surrealkit'
 license = 'Apache-2.0'
 
 [workspace.dependencies]
-surrealkit-macros = { path = 'crates/surrealkit-macros', version = '1.0.0-rc.4' }
+surrealkit-macros = { path = 'crates/surrealkit-macros', version = '1.0.0' }
 surrealdb = { version = '4.0.0', features = ['protocol-http', 'jwks'] }
 surrealdb-types = { version = '4.0.0' }
 anyhow = '1'

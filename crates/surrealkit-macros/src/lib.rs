@@ -178,8 +178,6 @@ fn parse_invocation(input: TokenStream, macro_name: &str) -> Invocation {
 ///
 /// # Usage
 ///
-/// # Usage
-///
 /// ```rust,ignore
 /// // One unnamed (default) module -- the pre-1.0 forms, unchanged.
 /// surrealkit::embed_schema!();

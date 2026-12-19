@@ -289,12 +289,7 @@ impl DbCfg {
 			.filter(|t| !t.is_empty());
 		let auth_level_str =
 			resolve(&overrides.auth_level, &["SURREALDB_AUTH_LEVEL"], dotenv, "root");
-		let auth_level = AuthLevel::parse(&auth_level_str).ok_or_else(|| {
-			anyhow::anyhow!(
-				"invalid auth level {:?}: expected root, namespace/ns, or database/db",
-				auth_level_str
-			)
-		})?;
+		let auth_level = AuthLevel::parse_str(&auth_level_str)?;
 		let folder = resolve(&overrides.folder, &["SURREALDB_FOLDER"], dotenv, DEFAULT_ROOT_DIR);
 		let connect_timeout = resolve_timeout(
 			overrides.connect_timeout_secs,
