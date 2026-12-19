@@ -125,6 +125,9 @@ impl Project {
 			schema_from: None,
 			exec: Vec::new(),
 			exec_root_token: false,
+			schema: Vec::new(),
+			no_deps: false,
+			config: None,
 		};
 		customize(&mut opts);
 		let result = run_test(None, opts, TemplateVars::default(), &overrides).await;
@@ -1053,4 +1056,81 @@ sql = "RETURN 1;"
 	let err = err.expect("a failed before_all fails the run");
 	assert!(err.contains("before_all 'setup' failed"), "{err}");
 	assert_eq!(leftover_namespaces(&url, &ns).await, Vec::<String>::new());
+}
+
+const MODULES_SUITE: &str = r#"name = "modules"
+
+[[cases]]
+name = "every module's tables exist"
+kind = "schema_metadata"
+actor = "root"
+sql = "INFO FOR DB;"
+contains = ["account", "invoice"]
+"#;
+
+/// A project with no default-module schema and two declared modules, `billing`
+/// depending on `core`, with its `surrealkit.toml` beside the database folder.
+fn modules_project() -> (Project, PathBuf) {
+	let project = Project::new();
+	project.write("modules/core/schema/account.surql", "DEFINE TABLE account SCHEMAFULL;\n");
+	project.write(
+		"modules/billing/schema/invoice.surql",
+		"DEFINE TABLE invoice SCHEMAFULL;\nDEFINE FIELD total ON invoice TYPE int;\n",
+	);
+	project.write("tests/suites/modules.toml", MODULES_SUITE);
+	let config = project.root.parent().unwrap().join("surrealkit.toml");
+	fs::write(&config, "[schema.core]\n[schema.billing]\ndepends_on = [\"core\"]\n").unwrap();
+	(project, config)
+}
+
+#[tokio::test]
+async fn suites_are_synced_with_every_declared_module() {
+	let url = require_server!();
+	let (project, config) = modules_project();
+	let (err, report) = project
+		.test_custom(&url, None, |opts| {
+			opts.config = Some(config);
+		})
+		.await;
+	assert_eq!(err, None, "{report:#}");
+	assert_eq!(case(&report, "modules", "every module's tables exist")["passed"], true);
+}
+
+#[tokio::test]
+async fn a_selected_module_brings_its_dependencies_into_the_suite() {
+	let url = require_server!();
+	let (project, config) = modules_project();
+	let (err, report) = project
+		.test_custom(&url, None, |opts| {
+			opts.config = Some(config.clone());
+			opts.schema = vec!["billing".to_string()];
+		})
+		.await;
+	assert_eq!(err, None, "core comes in with billing: {report:#}");
+
+	// Without its dependency, billing alone does not define `account`.
+	let (err, report) = project
+		.test_custom(&url, None, |opts| {
+			opts.config = Some(config);
+			opts.schema = vec!["billing".to_string()];
+			opts.no_deps = true;
+		})
+		.await;
+	assert!(err.is_some(), "billing alone has no account table: {report:#}");
+	assert_eq!(case(&report, "modules", "every module's tables exist")["passed"], false);
+}
+
+#[tokio::test]
+async fn an_unknown_module_fails_before_any_suite_runs() {
+	// Resolved before any suite database is created.
+	let url = require_server!();
+	let (project, config) = modules_project();
+	let (err, _) = project
+		.test_custom(&url, None, |opts| {
+			opts.config = Some(config);
+			opts.schema = vec!["ghost".to_string()];
+		})
+		.await;
+	let err = err.unwrap();
+	assert!(err.contains("unknown schema module \"ghost\""), "{err}");
 }

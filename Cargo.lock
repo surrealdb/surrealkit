@@ -5399,8 +5399,10 @@ name = "surrealkit"
 version = "1.0.0-rc.13"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
  "hex",
+ "hmac 0.12.1",
  "indoc",
  "inquire",
  "insta",

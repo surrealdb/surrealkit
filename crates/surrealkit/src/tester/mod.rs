@@ -3,6 +3,7 @@ mod api;
 mod assertions;
 mod exec;
 mod filters;
+mod jwt;
 mod loader;
 mod report;
 mod runner;
@@ -15,6 +16,8 @@ use rust_dotenv::dotenv::DotEnv;
 pub use types::{AssertionReport, CaseReport, RunReport, SchemaSource, SuiteReport, TestOpts};
 
 use crate::config::{AuthLevel, DbCfg, DbOverrides};
+use crate::project::ProjectConfig;
+use crate::selection::select_modules;
 use crate::variables::TemplateVars;
 
 /// How [`run_test_to`] writes a run's report.
@@ -97,6 +100,14 @@ pub async fn run_test_report(
 			 use a server endpoint with auth level 'root' or 'namespace'/'ns'."
 		);
 	}
+	// The modules each suite database is synced with, resolved before any suite
+	// database exists, so an unknown module or a bad `depends_on` fails the run
+	// up front instead of in every suite.
+	let project = ProjectConfig::load(opts.config.as_deref())?;
+	let schema_layouts = select_modules(&project, &opts.schema, false, opts.no_deps)?
+		.iter()
+		.map(|module| project.layout_for(cfg.folder(), module))
+		.collect();
 	let loaded = loader::load_specs(cfg.folder(), !opts.exec.is_empty())?;
 	let filter_input = types::FilterInput::from_opts(&opts);
 	let suites = filters::apply_filters(loaded.suites, &filter_input);
@@ -104,19 +115,35 @@ pub async fn run_test_report(
 		bail!("No suites matched the selected filters");
 	}
 
-	let base_url = resolve_base_url(&opts, &loaded.global);
+	let base_url = resolve_base_url(&opts, &loaded.global, dotenv, overrides);
 	let timeout_ms = resolve_timeout_ms(&opts, &loaded.global);
-	let ctx =
-		runner::RunnerContext::new(cfg, opts.clone(), loaded.global, base_url, timeout_ms, vars);
+	let ctx = runner::RunnerContext::new(
+		cfg,
+		opts.clone(),
+		loaded.global,
+		base_url,
+		timeout_ms,
+		vars,
+		schema_layouts,
+	);
 	ctx.run(suites).await
 }
 
-fn resolve_base_url(opts: &TestOpts, global: &types::GlobalTestConfig) -> Option<String> {
+fn resolve_base_url(
+	opts: &TestOpts,
+	global: &types::GlobalTestConfig,
+	dotenv: Option<&DotEnv>,
+	overrides: &DbOverrides,
+) -> Option<String> {
 	opts.base_url
 		.clone()
 		.or_else(|| global.defaults.base_url.clone())
-		.or_else(|| env::var("SURREALKIT_TEST_BASE_URL").ok())
-		.or_else(|| env::var("SURREALDB_HOST").ok())
+		.or_else(|| env::var("SURREALKIT_TEST_BASE_URL").ok().filter(|v| !v.is_empty()))
+		.or_else(|| overrides.host.clone().filter(|v| !v.is_empty()))
+		.or_else(|| env::var("SURREALDB_HOST").ok().filter(|v| !v.is_empty()))
+		.or_else(|| {
+			dotenv.and_then(|d| d.get_var("SURREALDB_HOST".to_string())).filter(|v| !v.is_empty())
+		})
 		.map(normalize_base_url)
 }
 
@@ -130,11 +157,28 @@ fn resolve_timeout_ms(opts: &TestOpts, global: &types::GlobalTestConfig) -> u64 
 }
 
 fn normalize_base_url(raw: String) -> String {
-	if let Some(rest) = raw.strip_prefix("ws://") {
+	let trimmed = raw.trim().trim_end_matches('/');
+	let stripped = trimmed.strip_suffix("/rpc").unwrap_or(trimmed).trim_end_matches('/');
+	if let Some(rest) = stripped.strip_prefix("ws://") {
 		return format!("http://{rest}");
 	}
-	if let Some(rest) = raw.strip_prefix("wss://") {
+	if let Some(rest) = stripped.strip_prefix("wss://") {
 		return format!("https://{rest}");
 	}
-	raw
+	stripped.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn normalize_base_url_strips_rpc_and_trailing_slashes() {
+		assert_eq!(normalize_base_url("ws://127.0.0.1:8000/rpc".into()), "http://127.0.0.1:8000");
+		assert_eq!(
+			normalize_base_url("wss://db.example.com/rpc/".into()),
+			"https://db.example.com"
+		);
+		assert_eq!(normalize_base_url("http://127.0.0.1:8000/".into()), "http://127.0.0.1:8000");
+	}
 }

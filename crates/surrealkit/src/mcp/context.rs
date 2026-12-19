@@ -22,6 +22,7 @@ use serde::Deserialize;
 use crate::config::{DbCfg, DbOverrides};
 use crate::constants::Layout;
 use crate::module::Module;
+use crate::paths::safe_join;
 use crate::project::{CONFIG_FILE_NAME, ProjectConfig};
 use crate::selection::Selection;
 use crate::variables::{TemplateVars, TypegenConfig};
@@ -135,26 +136,26 @@ impl CallContext {
 		let project = ProjectConfig::load(config_path.as_deref())
 			.with_context(|| format!("loading {CONFIG_FILE_NAME}"))?;
 
-		// 2. Connection: the server's own flags, with the call's folder layered on.
-		let mut overrides = server.overrides.clone();
-		if let Some(folder) = &req.folder {
-			overrides.folder = Some(folder.clone());
-		}
-		let cfg = DbCfg::from_env(None, &overrides)?;
+		// 2. Connection: the server's own startup configuration.
+		let mut cfg = DbCfg::from_env(None, &server.overrides)?;
 
-		// 3. Make the folder absolute against the project root. This is the single
-		//    lever that makes the library working-directory independent: every
-		//    `constants::*` path is `PathBuf::from(folder).join(..)`, so absolute
-		//    in means absolute out.
-		let folder = {
-			let f = Path::new(cfg.folder());
-			if f.is_absolute() {
-				f.to_path_buf()
-			} else {
-				normalize(&server.root.join(f))
+		// 3. Make the folder absolute against the project root. A per-call `folder`
+		//    is resolved relative to `server.root` through `safe_join`; the server's
+		//    own startup folder may also be an absolute path (e.g. `SURREALDB_FOLDER`
+		//    in a container).
+		let folder = match &req.folder {
+			Some(req_folder) => safe_join(&server.root, req_folder)?,
+			None => {
+				let configured = Path::new(cfg.folder());
+				if configured.is_absolute() {
+					normalize(configured)
+				} else {
+					safe_join(&server.root, cfg.folder())?
+				}
 			}
 		};
 		let folder = folder.to_string_lossy().into_owned();
+		cfg.folder.clone_from(&folder);
 
 		// 4. Variables: config `[variables]`, then the server's `.env`, then
 		//    `SURREALKIT_VAR_*`, then the server's `--var` flags, then this call's
@@ -169,9 +170,17 @@ impl CallContext {
 			)?,
 		};
 
+		let config_dir =
+			config_path.as_deref().and_then(Path::parent).unwrap_or(server.root.as_path());
 		let mut typegen = project.typegen.clone();
-		if let Some(root) = config_path.as_deref().and_then(Path::parent) {
-			typegen.resolve_output_paths(root);
+		if let Some(ts) = &mut typegen.typescript {
+			anchor_relative(config_dir, ts);
+		}
+		if let Some(json) = &mut typegen.json {
+			anchor_relative(config_dir, json);
+		}
+		for emitter in typegen.emit.values_mut() {
+			anchor_relative(config_dir, &mut emitter.out);
 		}
 		Ok(Self {
 			root: server.root.clone(),
@@ -199,4 +208,10 @@ impl CallContext {
 /// `<root>/./database` in tool output.
 fn normalize(path: &Path) -> PathBuf {
 	path.components().filter(|c| !matches!(c, std::path::Component::CurDir)).collect()
+}
+
+fn anchor_relative(base: &Path, path: &mut PathBuf) {
+	if !path.as_os_str().is_empty() && path.is_relative() {
+		*path = normalize(&base.join(&*path));
+	}
 }

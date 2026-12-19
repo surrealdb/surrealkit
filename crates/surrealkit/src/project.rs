@@ -22,6 +22,10 @@
 //! ns = "acme"
 //! db = "prod"
 //! pass_env = "ACME_DB_PASSWORD"   # never inline a password
+//!
+//! [target.globex]
+//! ns = "globex"
+//! token_env = "GLOBEX_DB_TOKEN"   # authenticate with a token instead
 //! ```
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -64,6 +68,11 @@ pub struct TargetConfig {
 	/// Passwords are never read from the config file itself — see the
 	/// `pass`/`password` rejection in [`ProjectConfig::parse`].
 	pub pass_env: Option<String>,
+	/// Name of an environment variable holding an access token for this target,
+	/// used in place of `user`/`pass`.
+	///
+	/// Like passwords, tokens are never read from the config file itself.
+	pub token_env: Option<String>,
 	pub auth_level: Option<String>,
 	/// Restrict which schema modules apply to this target. `None` means all.
 	pub schemas: Option<Vec<String>>,
@@ -152,10 +161,11 @@ impl ProjectConfig {
 				.collect::<Vec<_>>()
 				.join("\n");
 			bail!(
-				"passwords must not be committed to source control, but \
+				"passwords and tokens must not be committed to source control, but \
 				 {CONFIG_FILE_NAME} sets them inline:\n{offenders}\n\
 				 Use environment indirection instead:\n\
-				 \x20   pass_env = \"MY_DB_PASSWORD\""
+				 \x20   pass_env = \"MY_DB_PASSWORD\"\n\
+				 \x20   token_env = \"MY_DB_TOKEN\""
 			);
 		}
 		let cfg: Self = toml::from_str(raw)?;
@@ -291,7 +301,7 @@ fn find_inline_password(raw: &str) -> Vec<(String, String)> {
 		};
 		if let Some(key) = t.split('=').next() {
 			let key = key.trim();
-			if key == "pass" || key == "password" {
+			if key == "pass" || key == "password" || key == "token" {
 				out.push((key.to_string(), sec.clone()));
 			}
 		}
@@ -323,8 +333,13 @@ impl Target {
 
 	/// Resolve `[target.<name>]` against the ambient `base` config.
 	///
-	/// A `pass_env` naming an unset variable fails here, before any connection is
-	/// attempted, so a misconfigured target cannot half-apply a fan-out.
+	/// A `pass_env` or `token_env` naming an unset variable fails here, before any
+	/// connection is attempted, so a misconfigured target cannot half-apply a
+	/// fan-out.
+	///
+	/// A target that names its own `user` or `pass_env` but no `token_env` signs
+	/// in with those, even when the ambient connection has a token: the target's
+	/// own credentials are the more specific choice.
 	pub fn resolve(name: &str, tc: &TargetConfig, base: &DbCfg) -> Result<Self> {
 		let pass = match &tc.pass_env {
 			Some(var) => Some(std::env::var(var).with_context(|| {
@@ -335,6 +350,22 @@ impl Target {
 			})?),
 			None => None,
 		};
+		let token = match &tc.token_env {
+			Some(var) => Some(Some(
+				std::env::var(var)
+					.ok()
+					.map(|t| t.trim().to_string())
+					.filter(|t| !t.is_empty())
+					.with_context(|| {
+						format!(
+							"[target.{name}] sets token_env = {var:?}, but that environment \
+							 variable is not set"
+						)
+					})?,
+			)),
+			None if tc.user.is_some() || tc.pass_env.is_some() => Some(None),
+			None => None,
+		};
 		let auth_level = match &tc.auth_level {
 			Some(raw) => Some(
 				AuthLevel::parse_str(raw)
@@ -342,18 +373,22 @@ impl Target {
 			),
 			None => None,
 		};
+		let mut cfg = base
+			.overridden(
+				tc.host.clone(),
+				tc.ns.clone(),
+				tc.db.clone(),
+				tc.user.clone(),
+				pass,
+				auth_level,
+			)
+			.with_timeouts(tc.connect_timeout_secs, tc.query_timeout_secs);
+		if let Some(token) = token {
+			cfg = cfg.with_token(token);
+		}
 		Ok(Self {
 			name: name.to_string(),
-			cfg: base
-				.overridden(
-					tc.host.clone(),
-					tc.ns.clone(),
-					tc.db.clone(),
-					tc.user.clone(),
-					pass,
-					auth_level,
-				)
-				.with_timeouts(tc.connect_timeout_secs, tc.query_timeout_secs),
+			cfg,
 			schemas: tc.schemas.clone(),
 		})
 	}
@@ -546,6 +581,45 @@ primary = true
 		let base = DbCfg::from_env(None, &Default::default()).unwrap();
 		let err = Target::resolve("acme", &c.target["acme"], &base).unwrap_err().to_string();
 		assert!(err.contains("SURREALKIT_DEFINITELY_UNSET_VAR"), "got: {err}");
+	}
+
+	#[test]
+	fn rejects_an_inline_token() {
+		let err =
+			ProjectConfig::parse("[target.acme]\ntoken = \"eyJ.x.y\"\n").unwrap_err().to_string();
+		assert!(err.contains("[target.acme] token"), "got: {err}");
+		assert!(err.contains("token_env"), "error must point at token_env: {err}");
+	}
+
+	#[test]
+	fn token_env_sets_the_target_token() {
+		let var = "SURREALKIT_TEST_TARGET_TOKEN_SET";
+		unsafe { std::env::set_var(var, "target.jwt") };
+		let c = cfg(&format!("[target.acme]\ntoken_env = \"{var}\"\n"));
+		let base = DbCfg::from_env(None, &Default::default()).unwrap();
+		let t = Target::resolve("acme", &c.target["acme"], &base).unwrap();
+		assert_eq!(t.cfg().token(), Some("target.jwt"));
+		unsafe { std::env::remove_var(var) };
+	}
+
+	#[test]
+	fn unset_token_env_fails_before_connecting() {
+		let c = cfg("[target.acme]\ntoken_env = \"SURREALKIT_DEFINITELY_UNSET_TOKEN\"\n");
+		let base = DbCfg::from_env(None, &Default::default()).unwrap();
+		let err = Target::resolve("acme", &c.target["acme"], &base).unwrap_err().to_string();
+		assert!(err.contains("SURREALKIT_DEFINITELY_UNSET_TOKEN"), "got: {err}");
+	}
+
+	#[test]
+	fn a_target_with_its_own_user_drops_the_ambient_token() {
+		let base =
+			DbCfg::from_env(None, &Default::default()).unwrap().with_token(Some("amb".into()));
+		let own_user = cfg("[target.acme]\nuser = \"acme_admin\"\n");
+		let t = Target::resolve("acme", &own_user.target["acme"], &base).unwrap();
+		assert_eq!(t.cfg().token(), None);
+		let ns_only = cfg("[target.acme]\nns = \"acme\"\n");
+		let t = Target::resolve("acme", &ns_only.target["acme"], &base).unwrap();
+		assert_eq!(t.cfg().token(), Some("amb"), "a target naming only ns/db inherits the token");
 	}
 
 	#[test]

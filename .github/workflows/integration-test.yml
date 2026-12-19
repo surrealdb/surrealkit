@@ -108,7 +108,7 @@ jobs:
             - name: Install Rust toolchain
               uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
               with:
-                  toolchain: 1.95.0
+                  toolchain: 1.100.1
 
             # Build the CLI and auth test together so Cargo unifies dependency
             # features, including tokio/test-util from the test dependencies.
@@ -268,7 +268,7 @@ jobs:
             - name: Install Rust toolchain
               uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
               with:
-                  toolchain: 1.95.0
+                  toolchain: 1.100.1
 
             - name: Build surrealkit (debug)
               env:
@@ -372,7 +372,7 @@ jobs:
             - name: Install Rust toolchain
               uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
               with:
-                  toolchain: 1.95.0
+                  toolchain: 1.100.1
 
             - name: Build surrealkit (debug)
               env:
@@ -454,7 +454,7 @@ jobs:
             - name: Install Rust toolchain
               uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
               with:
-                  toolchain: 1.95.0
+                  toolchain: 1.100.1
 
             - name: Build surrealkit (debug)
               env:

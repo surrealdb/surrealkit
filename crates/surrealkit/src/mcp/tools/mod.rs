@@ -355,6 +355,9 @@ pub struct ConnectionInfo {
 	pub database: String,
 	pub user: String,
 	pub auth_level: String,
+	/// Whether the connection authenticates with an access token rather than
+	/// `user`/`pass`. The token itself is never shown.
+	pub uses_token: bool,
 }
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
@@ -520,6 +523,7 @@ impl SurrealKitMcp {
 						database: ctx.cfg.db().to_string(),
 						user: ctx.cfg.user().to_string(),
 						auth_level: format!("{:?}", ctx.cfg.auth_level()).to_lowercase(),
+						uses_token: ctx.cfg.token().is_some(),
 					},
 					schema_modules,
 					targets,
@@ -679,6 +683,7 @@ impl SurrealKitMcp {
 						module: module.clone(),
 						typegen_ts_out: typegen_ts_out.clone(),
 						typegen_ts_format: ctx.typegen.format.clone(),
+						typegen_ts_table_constants: ctx.typegen.table_constants,
 						typegen_json_out: typegen_json_out.clone(),
 						typegen_strict: ctx.typegen.strict,
 						typegen_omit_generated_at: !ctx.typegen.stamps_generated_at(),
@@ -1043,6 +1048,7 @@ impl SurrealKitMcp {
 				opts.out = ctx.typegen.json_path()?;
 				opts.ts_out = ctx.typegen.typescript_path()?;
 				opts.ts_format.clone_from(&ctx.typegen.format);
+				opts.ts_table_constants = ctx.typegen.table_constants;
 				opts.emitters = ctx.typegen.emitters()?;
 				crate::typegen::typegen_document(&db, Some(&ctx.folder), opts).await
 			},
@@ -1104,6 +1110,9 @@ impl SurrealKitMcp {
 					// Never from tool input: a tool call must not choose a command to run.
 					exec: Vec::new(),
 					exec_root_token: false,
+					schema: input.work.schema.clone(),
+					no_deps: input.work.no_deps,
+					config: ctx.config_path.clone(),
 				};
 				let _guard = server.lock_folder(&ctx.folder).await;
 				crate::tester::run_test_report(None, opts, ctx.vars.clone(), &overrides).await

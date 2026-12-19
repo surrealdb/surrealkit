@@ -74,7 +74,7 @@ worker threads an 8 MiB stack as the MCP binary does.
 
 SurrealKit builds against SurrealDB 4.0, so the embedded engines are 4.0. It
 needs a SurrealDB 4.0 or later server, and refuses an older one; use
-1.0.0-beta.8 with 3.x. It needs Rust 1.95.
+1.0.0-beta.8 with 3.x. It needs Rust 1.100.
 
 > You do not need these features to target an embedded engine from a library:
 > cargo unifies features across the dependency graph, so enabling e.g.

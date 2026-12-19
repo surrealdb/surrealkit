@@ -56,6 +56,9 @@ pub struct SyncOpts {
 	/// Optional formatter command (`[typegen] format`) run on the regenerated
 	/// TypeScript file.
 	pub typegen_ts_format: Option<String>,
+	/// `[typegen] table_constants`: follow each regenerated interface with a
+	/// `Table` constant.
+	pub typegen_ts_table_constants: bool,
 	/// When set (via `[typegen] json` in `surrealkit.toml`), write the JSON
 	/// schema document to this file after applying schema changes.
 	pub typegen_json_out: Option<std::path::PathBuf>,
@@ -307,6 +310,7 @@ impl<'a> Sync<'a> {
 			folder: String::new(),
 			typegen_ts_out: None,
 			typegen_ts_format: None,
+			typegen_ts_table_constants: false,
 			typegen_json_out: None,
 			typegen_strict: false,
 			typegen_omit_generated_at: false,
@@ -682,6 +686,7 @@ async fn run_sync_with_files(
 				typescript: ts_file
 					.as_deref()
 					.map(|path| (path, opts.typegen_ts_format.as_deref())),
+				table_constants: opts.typegen_ts_table_constants,
 			};
 			crate::typegen::regenerate_after_sync(
 				db,

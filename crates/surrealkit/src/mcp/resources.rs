@@ -35,17 +35,85 @@ const SCHEME: &str = "surrealkit";
 /// A secret-shaped key whose value is replaced before the file is served.
 fn is_secret_key(key: &str) -> bool {
 	let key = key.trim().to_ascii_lowercase();
-	["pass", "password", "secret", "token", "api_key", "api-key", "apikey"]
-		.iter()
-		.any(|needle| key == *needle || key.ends_with(&format!("_{needle}")))
+	[
+		"pass",
+		"password",
+		"passphrase",
+		"secret",
+		"token",
+		"api_key",
+		"api-key",
+		"apikey",
+		"authorization",
+		"cookie",
+	]
+	.iter()
+	.any(|needle| {
+		key == *needle
+			|| key.ends_with(&format!("_{needle}"))
+			|| key.ends_with(&format!("-{needle}"))
+	})
 }
 
 /// Blank the value of any secret-shaped assignment in a TOML document.
 ///
-/// Deliberately a line scan rather than a parse-and-reserialize: comments in a
-/// schema or config file are genuinely useful to an agent, and round-tripping
-/// TOML would drop them.
+/// Uses [`toml_edit`] so comments, key order and formatting stay intact while
+/// walking nested tables, inline tables, arrays and multiline strings.
 pub fn redact_toml(raw: &str) -> String {
+	match raw.parse::<toml_edit::DocumentMut>() {
+		Ok(mut doc) => {
+			redact_table(doc.as_table_mut());
+			doc.to_string()
+		}
+		Err(_) => redact_toml_lines(raw),
+	}
+}
+
+fn redact_table(table: &mut toml_edit::Table) {
+	for (key, item) in table.iter_mut() {
+		let secret = is_secret_key(key.get());
+		match item {
+			toml_edit::Item::Value(val) if secret => replace_with_redacted(val),
+			toml_edit::Item::Value(val) => redact_value(val),
+			toml_edit::Item::Table(sub) => redact_table(sub),
+			toml_edit::Item::ArrayOfTables(aot) => {
+				for sub in aot.iter_mut() {
+					redact_table(sub);
+				}
+			}
+			toml_edit::Item::None => {}
+		}
+	}
+}
+
+fn redact_value(val: &mut toml_edit::Value) {
+	match val {
+		toml_edit::Value::InlineTable(inline) => {
+			for (key, nested) in inline.iter_mut() {
+				if is_secret_key(key.get()) {
+					replace_with_redacted(nested);
+				} else {
+					redact_value(nested);
+				}
+			}
+		}
+		toml_edit::Value::Array(arr) => {
+			for elem in arr.iter_mut() {
+				redact_value(elem);
+			}
+		}
+		_ => {}
+	}
+}
+
+fn replace_with_redacted(val: &mut toml_edit::Value) {
+	let decor = val.decor().clone();
+	let mut replacement = toml_edit::Value::from("<redacted>");
+	*replacement.decor_mut() = decor;
+	*val = replacement;
+}
+
+fn redact_toml_lines(raw: &str) -> String {
 	raw.lines()
 		.map(|line| {
 			let trimmed = line.trim_start();
@@ -199,18 +267,19 @@ pub fn read(ctx: &CallContext, uri: &str) -> Result<Vec<ResourceContents>> {
 				.typegen
 				.json_path()?
 				.unwrap_or_else(|| crate::constants::typegen_output_path(&ctx.folder));
-			let relative = generated.strip_prefix(&ctx.root).context(
-				"the generated document is outside the MCP server root. Start the server from the project root",
-			)?;
-			let relative = relative.to_str().context("the schema document path is not UTF-8")?;
-			let raw = safe_join(&ctx.root, relative)
-				.and_then(|path| Ok(std::fs::read_to_string(path)?))
-				.with_context(|| {
-					format!(
-						"cannot read {}. Generate the document with the `typegen` tool and write: true",
-						generated.display()
-					)
-				})?;
+			let allowed_root =
+				ctx.config_path.as_deref().and_then(Path::parent).unwrap_or(&ctx.root);
+			let canonical = generated.canonicalize().with_context(|| {
+				format!(
+					"{} has not been generated yet; call the `typegen` tool with write: true",
+					generated.display()
+				)
+			})?;
+			if !canonical.starts_with(&ctx.root) && !canonical.starts_with(allowed_root) {
+				bail!("schema document {} is outside {}", canonical.display(), ctx.root.display());
+			}
+			let raw = std::fs::read_to_string(&canonical)
+				.with_context(|| format!("reading {}", canonical.display()))?;
 			return Ok(vec![text(uri, &raw)]);
 		}
 		"schema" => (folder.join("schema"), false),
@@ -270,5 +339,25 @@ mod tests {
 	fn comments_are_preserved() {
 		let out = redact_toml("# password = \"in a comment\"\nregion = \"x\"\n");
 		assert!(out.contains("# password = \"in a comment\""), "got: {out}");
+	}
+
+	#[test]
+	fn inline_tables_headers_and_multiline_strings_are_redacted() {
+		let raw = indoc::indoc! {r#"
+			[actors.member]
+			signup_params = { email = "a@example.com", password = "pw-value", passphrase = "pp-value" }
+			secret = """
+			line-one
+			line-two
+			"""
+
+			[[cases]]
+			headers = { Authorization = "Bearer tok-value", "X-Api-Key" = "key-value" }
+		"#};
+		let out = redact_toml(raw);
+		assert!(out.contains("email = \"a@example.com\""), "{out}");
+		for val in ["pw-value", "pp-value", "line-one", "line-two", "tok-value", "key-value"] {
+			assert!(!out.contains(val), "{val} was not redacted: {out}");
+		}
 	}
 }

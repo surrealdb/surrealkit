@@ -19,6 +19,15 @@ pub struct TestOpts {
 	pub keep_db: bool,
 	/// How each suite's database gets its schema, overriding the config files.
 	pub schema_from: Option<SchemaSource>,
+	/// Schema modules `sync` applies to each suite database, with their dependencies
+	/// unless [`TestOpts::no_deps`]. Empty: every module `surrealkit.toml` declares, else
+	/// the default module, as `surrealkit sync` selects them.
+	pub schema: Vec<String>,
+	/// Apply only the [`TestOpts::schema`] modules, not the modules they depend on.
+	pub no_deps: bool,
+	/// The `surrealkit.toml` declaring the schema modules. `None` looks for one in the
+	/// working directory and its parents.
+	pub config: Option<PathBuf>,
 	/// A command (program and arguments) run against each suite's prepared database, after
 	/// its cases and before the database is removed; empty for none. Besides the parent's
 	/// environment it receives:
@@ -191,6 +200,12 @@ pub struct ActorSpec {
 	pub params: Option<toml::Value>,
 	pub token: Option<String>,
 	pub token_env: Option<String>,
+	/// For `kind = "token"`: claims to mint a token with, in place of `token`.
+	///
+	/// The token is signed with a key generated for the suite, and `access` names
+	/// the access method it is for, which the suite redefines to verify with that
+	/// key. See [`super::jwt`].
+	pub claims: Option<toml::Value>,
 	#[serde(default)]
 	pub headers: BTreeMap<String, String>,
 }

@@ -722,10 +722,11 @@ pub(crate) fn reconcile_garbled(
 					cut_from(&entity.name, &candidate.name)
 				} else {
 					candidate.name == entity.name
-				} && match (&entity.scope, &candidate.scope) {
-				(Some(old), Some(new)) if scope_garbled => cut_from(old, new),
-				(old, new) => old == new,
-			}
+				}
+				&& match (&entity.scope, &candidate.scope) {
+					(Some(old), Some(new)) if scope_garbled => cut_from(old, new),
+					(old, new) => old == new,
+				}
 		};
 		match desired.iter().find(matches) {
 			Some(found) => {

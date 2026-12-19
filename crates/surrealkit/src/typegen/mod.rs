@@ -87,6 +87,9 @@ pub struct TypegenOpts {
 	/// Optional formatter command run on the generated TypeScript file after writing.
 	/// Configured via `[typegen] format` in `surrealkit.toml`.
 	pub ts_format: Option<String>,
+	/// Follow each TypeScript interface with a `Table` constant.
+	/// `[typegen] table_constants = true`.
+	pub ts_table_constants: bool,
 	/// Fail instead of warning when an output cannot be produced exactly as
 	/// configured: a formatter that fails, or a [`Diagnostic`] of
 	/// [`Severity::Error`] (a kind that could not be parsed). `--strict`, or
@@ -165,6 +168,7 @@ pub fn write_typescript_formatted(
 		&Outputs {
 			json: None,
 			typescript: Some((&path, format)),
+			table_constants: false,
 		},
 		false,
 		false,
@@ -384,6 +388,7 @@ pub fn produce(
 	let outputs = Outputs {
 		json: json_path.as_deref().map(|path| (path, opts.pretty)),
 		typescript: ts_path.as_deref().map(|path| (path, opts.ts_format.as_deref())),
+		table_constants: opts.ts_table_constants,
 	};
 	let artifacts = render(v1, json_v2, &outputs, opts.strict, opts.check)?;
 	let rendered = render_emitters(
@@ -563,6 +568,34 @@ pub async fn generate_v2(db: &Surreal<Any>) -> Result<SchemaDocument> {
 	introspect_v2::introspect(db, document::EngineMode::Remote).await
 }
 
+/// Introspect into schema document v1 and enforce `strict` / `acknowledge` diagnostics.
+#[doc(hidden)]
+pub async fn generate_v1_checked(
+	db: &Surreal<Any>,
+	strict: bool,
+	acknowledge: &BTreeMap<String, String>,
+	omit_generated_at: bool,
+) -> Result<SchemaTypes> {
+	let (mut doc, diagnostics) = generate_with_diagnostics(db).await?;
+	report_diagnostics(&diagnostics, strict, acknowledge)?;
+	if !omit_generated_at {
+		doc.generated_at = now_rfc3339()?;
+	}
+	Ok(doc)
+}
+
+/// Introspect into schema document v2 and enforce `strict` / `acknowledge` diagnostics.
+#[doc(hidden)]
+pub async fn generate_v2_checked(
+	db: &Surreal<Any>,
+	strict: bool,
+	acknowledge: &BTreeMap<String, String>,
+) -> Result<SchemaDocument> {
+	let doc = generate_v2(db).await?;
+	report_diagnostics(&doc.diagnostics, strict, acknowledge)?;
+	Ok(doc)
+}
+
 /// Regenerate the configured outputs after `sync` applied schema changes.
 ///
 /// Without `strict` this never fails: a problem is logged and the sync, which has
@@ -685,6 +718,8 @@ pub struct Outputs<'a> {
 	/// The TypeScript file (already resolved with [`typescript_file`]) and its
 	/// optional formatter command.
 	pub typescript: Option<(&'a Path, Option<&'a str>)>,
+	/// `[typegen] table_constants`: follow each interface with a `Table` constant.
+	pub table_constants: bool,
 }
 
 /// One rendered output, ready to publish or check.
@@ -736,7 +771,7 @@ fn render(
 		});
 	}
 	if let Some((path, format)) = outputs.typescript {
-		let raw = emit::to_typescript(doc)?.into_bytes();
+		let raw = emit::to_typescript_with(doc, outputs.table_constants)?.into_bytes();
 		let bytes = match format.filter(|cmd| !cmd.trim().is_empty()) {
 			None => raw,
 			Some(cmd) => format_typescript(cmd, path, raw, strict, checking)?,
@@ -972,6 +1007,7 @@ mod tests {
 		let outputs = Outputs {
 			json: None,
 			typescript: Some((&ts, Some(&fail))),
+			table_constants: false,
 		};
 
 		let lenient =
@@ -992,6 +1028,7 @@ mod tests {
 		let outputs = Outputs {
 			json: None,
 			typescript: Some((&ts, Some(&fmt))),
+			table_constants: false,
 		};
 		let artifacts = render(&doc(), None, &outputs, true, false).unwrap();
 		publish(&artifacts, log::Level::Debug, OnWriteError::Propagate).unwrap();
@@ -1015,6 +1052,7 @@ mod tests {
 		let outputs = Outputs {
 			json: None,
 			typescript: Some((&ts, Some("surrealkit-no-such-formatter-xyz"))),
+			table_constants: false,
 		};
 		let artifacts = render(&doc(), None, &outputs, true, true).expect("no formatter run");
 		assert!(!tmp.path().join("absent").exists());

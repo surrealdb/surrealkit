@@ -397,3 +397,51 @@ async fn rollout_plan_reports_the_renames_it_proposes() {
 	assert!(text.contains("proposed 1 field rename whose copy step must be confirmed"), "{text}");
 	client.cancel().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn folder_parameter_resolves_relative_to_the_project_root() {
+	let dir = project();
+	let client = connect(&dir).await;
+	let root = dir.path().canonicalize().expect("canonicalize");
+
+	let mut nested = serde_json::Map::new();
+	nested.insert("folder".to_string(), serde_json::json!("services/api/database"));
+	let ok = client.call_tool(call_params("project_info", nested)).await.expect("tools/call");
+	assert_ne!(ok.is_error, Some(true), "{ok:?}");
+	let expected = root.join("services/api/database");
+	assert_eq!(
+		ok.structured_content.as_ref().and_then(|v| v["folder"].as_str()),
+		Some(expected.to_string_lossy().as_ref())
+	);
+
+	for out_of_root in ["../other", "/other/database"] {
+		let mut args = serde_json::Map::new();
+		args.insert("folder".to_string(), serde_json::json!(out_of_root));
+		let rejected =
+			client.call_tool(call_params("project_info", args)).await.expect("tools/call");
+		assert_eq!(rejected.is_error, Some(true), "{out_of_root:?} should be rejected");
+	}
+	client.cancel().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn types_resource_follows_configured_json_output_path() {
+	let dir = project();
+	std::fs::write(
+		dir.path().join("surrealkit.toml"),
+		"[typegen]\njson = \"src/generated/schema.json\"\n",
+	)
+	.expect("write config");
+	let out = dir.path().join("src/generated");
+	std::fs::create_dir_all(&out).expect("mkdir");
+	std::fs::write(out.join("schema.json"), "{\"version\":1,\"tables\":[]}\n").expect("write");
+
+	let client = connect(&dir).await;
+	let read = client
+		.read_resource(read_params("surrealkit://types/schema"))
+		.await
+		.expect("resources/read");
+	let text = serde_json::to_string(&read.contents).expect("serialize");
+	assert!(text.contains("\\\"version\\\":1"), "{text}");
+	client.cancel().await.expect("shutdown");
+}

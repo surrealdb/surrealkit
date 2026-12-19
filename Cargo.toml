@@ -5,10 +5,9 @@ resolver = '2'
 [workspace.package]
 version = '1.0.0-rc.13'
 edition = '2024'
-rust-version = '1.95'
+rust-version = '1.100'
 authors = ['Chiru Boggavarapu <chiru@foretag.co>', 'Tobie Morgan Hitchcock <tobie@surrealdb.com>']
 repository = 'https://github.com/surrealdb/surrealkit'
-homepage = 'https://github.com/surrealdb/surrealkit'
 license = 'Apache-2.0'
 
 [workspace.dependencies]
@@ -20,6 +19,11 @@ serde = { version = '1.0.225', features = ['derive'] }
 serde_json = '1.0'
 log = '0.4'
 walkdir = '2.5'
+
+# surrealdb-core's debug info makes it the largest and most memory-hungry crate
+# in a dev or test build. SurrealKit's own code keeps its debug info.
+[profile.dev.package.surrealdb-core]
+debug = 0
 
 [profile.release]
 lto = true

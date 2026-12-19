@@ -26,6 +26,7 @@ use super::types::{
 	TestOpts, effective_schema_source,
 };
 use crate::config::{AuthLevel, DbCfg};
+use crate::constants::Layout;
 use crate::core::create_surreal_client;
 use crate::seed;
 use crate::setup::run_setup;
@@ -39,6 +40,9 @@ pub struct RunnerContext {
 	pub base_url: Option<String>,
 	pub timeout_ms: u64,
 	pub vars: TemplateVars,
+	/// Where each schema module `sync` applies to a suite database lives, in
+	/// dependency order.
+	schema_layouts: Vec<Layout>,
 	run_id: String,
 	/// Set by Ctrl-C while an --exec run is in progress: stop, tear down, fail.
 	interrupted: Arc<AtomicBool>,
@@ -52,6 +56,7 @@ impl RunnerContext {
 		base_url: Option<String>,
 		timeout_ms: u64,
 		vars: TemplateVars,
+		schema_layouts: Vec<Layout>,
 	) -> Self {
 		Self {
 			cfg,
@@ -60,6 +65,7 @@ impl RunnerContext {
 			base_url,
 			timeout_ms,
 			vars,
+			schema_layouts,
 			run_id: unique_run_id(),
 			interrupted: Arc::new(AtomicBool::new(false)),
 		}
@@ -212,6 +218,7 @@ impl RunnerContext {
 			base_url: self.base_url.clone(),
 			timeout_ms: self.timeout_ms,
 			vars: self.vars.clone(),
+			schema_layouts: self.schema_layouts.clone(),
 			run_id: self.run_id.clone(),
 			interrupted: self.interrupted.clone(),
 		}
@@ -481,9 +488,17 @@ impl RunnerContext {
 	async fn build_schema(&self, db: &Surreal<Any>, source: SchemaSource) -> Result<()> {
 		match source {
 			SchemaSource::Sync | SchemaSource::Both => {
-				sync::run_sync(
-					db,
-					SyncOpts {
+				// Every selected module, in dependency order, as `surrealkit sync`
+				// applies them, so a suite database holds the whole schema.
+				for layout in &self.schema_layouts {
+					let module = layout.module();
+					let files = sync::collect_filesystem_schema_files(
+						layout.folder(),
+						&layout.schema_dir(),
+						module,
+						false,
+					)?;
+					let opts = SyncOpts {
 						watch: false,
 						debounce_ms: 250,
 						dry_run: false,
@@ -494,9 +509,10 @@ impl RunnerContext {
 						allow_all_statements: false,
 						vars: self.vars.clone(),
 						folder: self.cfg.folder().to_owned(),
-						module: crate::module::Module::default_module(),
+						module: module.clone(),
 						typegen_ts_out: None,
 						typegen_ts_format: None,
+						typegen_ts_table_constants: false,
 						typegen_json_out: None,
 						typegen_strict: false,
 						typegen_omit_generated_at: false,
@@ -504,9 +520,12 @@ impl RunnerContext {
 						typegen_emitters: Vec::new(),
 						typegen_acknowledge: Default::default(),
 						strict_duplicates: false,
-					},
-				)
-				.await
+					};
+					sync::run_sync_with_filesystem_sources(db, opts, layout, &files)
+						.await
+						.with_context(|| format!("syncing schema module {:?}", module.name()))?;
+				}
+				Ok(())
 			}
 			SchemaSource::Rollouts => {
 				let report = crate::rollout::run_up(
@@ -1534,14 +1553,9 @@ async fn cleanup_suite_db(cfg: &DbCfg, host: &str, namespace: &str, database: &s
 	let db = create_surreal_client(&host.to_string())
 		.await
 		.with_context(|| format!("connecting for cleanup {host}"))?;
+	super::actors::sign_in_as_connection(&db, cfg, namespace, "cleanup").await?;
 	match cfg.auth_level() {
 		AuthLevel::Root => {
-			db.signin(surrealdb::opt::auth::Root {
-				username: cfg.user().to_string(),
-				password: cfg.pass().to_string(),
-			})
-			.await
-			.context("cleanup signin failed (auth_level=root)")?;
 			db.use_ns(namespace).await?;
 			let drop_db = format!("REMOVE DATABASE IF EXISTS {};", database);
 			let resp = db.query(drop_db).await?;
@@ -1551,13 +1565,7 @@ async fn cleanup_suite_db(cfg: &DbCfg, host: &str, namespace: &str, database: &s
 			let _ = resp.check();
 		}
 		AuthLevel::Namespace => {
-			db.signin(surrealdb::opt::auth::Namespace {
-				namespace: namespace.to_string(),
-				username: cfg.user().to_string(),
-				password: cfg.pass().to_string(),
-			})
-			.await
-			.context("cleanup signin failed (auth_level=namespace)")?;
+			db.use_ns(namespace).await?;
 			let drop_db = format!("REMOVE DATABASE IF EXISTS {};", database);
 			let resp = db.query(drop_db).await?;
 			let _ = resp.check();

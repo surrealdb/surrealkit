@@ -772,6 +772,7 @@ mod corpus {
 				module: crate::module::Module::default_module(),
 				typegen_ts_out: None,
 				typegen_ts_format: None,
+				typegen_ts_table_constants: false,
 				typegen_json_out: None,
 				typegen_strict: false,
 				typegen_omit_generated_at: false,

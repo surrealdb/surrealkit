@@ -101,10 +101,7 @@ fn merge_vars(
 	let mut map: HashMap<String, String> = HashMap::new();
 
 	// Lowest priority: surrealkit.toml [variables]
-	let cfg_path = toml_path.unwrap_or_else(|| Path::new("surrealkit.toml"));
-	if cfg_path.exists() {
-		let raw = std::fs::read_to_string(cfg_path)?;
-		let cfg: ProjectConfig = toml::from_str(&raw)?;
+	if let Some(cfg) = load_project_config(toml_path)? {
 		for (k, v) in cfg.variables {
 			map.insert(k.to_ascii_uppercase(), v);
 		}
@@ -169,12 +166,18 @@ impl TemplateVars {
 	}
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct ProjectConfig {
-	#[serde(default)]
-	variables: HashMap<String, String>,
-	#[serde(default)]
-	typegen: TypegenConfig,
+fn load_project_config(toml_path: Option<&Path>) -> Result<Option<crate::project::ProjectConfig>> {
+	let found = match toml_path {
+		Some(path) => path.exists().then(|| path.to_path_buf()),
+		None => {
+			let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+			crate::project::ProjectConfig::discover(&cwd)
+		}
+	};
+	match found {
+		Some(path) => Ok(Some(crate::project::ProjectConfig::load(Some(&path))?)),
+		None => Ok(None),
+	}
 }
 
 /// The `[typegen]` section of `surrealkit.toml`.
@@ -198,6 +201,12 @@ pub struct TypegenConfig {
 	/// The generated file path is appended as the final argument. Failures are
 	/// non-fatal warnings.
 	pub format: Option<String>,
+	/// Follow each generated interface with a `Table<'table', Interface>` constant
+	/// (`export const userTable = new Table<'user', User>('user')`), so SDK calls on
+	/// it infer the record type. Off by default: it needs surrealdb JS SDK 2.1 or
+	/// later, and makes the file import `Table` as a value.
+	#[serde(default)]
+	pub table_constants: bool,
 	/// Where the JSON schema document goes. When set, `sync` writes it after
 	/// applying schema changes, and `surrealkit typegen` writes it there instead
 	/// of `{folder}/types/schema.json` (`--out` still wins). A path ending in
@@ -436,17 +445,12 @@ pub fn is_typescript_file(path: &Path) -> bool {
 	path.extension().is_some_and(|ext| ext == "ts" || ext == "mts" || ext == "cts")
 }
 
-/// Load the `[typegen]` section from `surrealkit.toml`. `toml_path` defaults to
-/// `./surrealkit.toml` when `None`. A missing file (or missing section) yields
-/// [`TypegenConfig::default`].
+/// Load the `[typegen]` section from `surrealkit.toml`. When `toml_path` is
+/// `None`, searches upwards from the working directory via
+/// [`crate::project::ProjectConfig::discover`]. A missing file (or missing
+/// section) yields [`TypegenConfig::default`].
 pub fn load_typegen_config(toml_path: Option<&Path>) -> Result<TypegenConfig> {
-	let cfg_path = toml_path.unwrap_or_else(|| Path::new("surrealkit.toml"));
-	if !cfg_path.exists() {
-		return Ok(TypegenConfig::default());
-	}
-	let raw = std::fs::read_to_string(cfg_path)?;
-	let cfg: ProjectConfig = toml::from_str(&raw)?;
-	Ok(cfg.typegen)
+	Ok(load_project_config(toml_path)?.map(|cfg| cfg.typegen).unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -824,7 +828,7 @@ mod tests {
 
 	#[test]
 	fn emitters_parse_and_validate() {
-		let parse = |raw: &str| toml::from_str::<ProjectConfig>(raw).map(|c| c.typegen);
+		let parse = |raw: &str| crate::project::ProjectConfig::parse(raw).map(|c| c.typegen);
 		let cfg = parse(
 			"[typegen.emit.effect]\ncommand = \"effect-surrealkit --profile safe\"\nout = \
 			 \"src/gen\"\n\n[typegen.emit.docs]\ncommand = [\"bun\", \"x\", \"my emitter\"]\nout \
@@ -875,7 +879,7 @@ mod tests {
 	#[test]
 	fn schema_version_is_1_by_default_and_only_1_or_2() {
 		use crate::typegen::SchemaVersion;
-		let parse = |raw: &str| toml::from_str::<ProjectConfig>(raw).unwrap().typegen;
+		let parse = |raw: &str| crate::project::ProjectConfig::parse(raw).unwrap().typegen;
 		assert_eq!(TypegenConfig::default().schema_version().unwrap(), SchemaVersion::V1);
 		assert_eq!(
 			parse("[typegen]\nschema_version = 2\n").schema_version().unwrap(),

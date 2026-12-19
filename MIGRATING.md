@@ -9,7 +9,7 @@ on an existing project re-applies nothing and prunes nothing.
 
 Seven things do need attention, 1.0.0-beta.6 adds five more (8 to 12), and
 1.0.0-beta.7 two more (13 and 14), 1.0.0-beta.8 five more (15 to 19),
-1.0.0-rc.1 three more (20 to 22), 1.0.0-rc.7 two more (23 and 24), 1.0.0-rc.8 another (25), 1.0.0-rc.9 another (26), 1.0.0-rc.10 three more (27 to 29), 1.0.0-rc.11 one more (30), 1.0.0-rc.12 one more (31), and 1.0.0-rc.13 one more (32).
+1.0.0-rc.1 three more (20 to 22), 1.0.0-rc.7 two more (23 and 24), 1.0.0-rc.8 another (25), 1.0.0-rc.9 another (26), 1.0.0-rc.10 three more (27 to 29), 1.0.0-rc.11 one more (30), 1.0.0-rc.12 one more (31), 1.0.0-rc.13 one more (32), and upstream 1.0.0-rc.4 three more (33 to 35).
 1.0.0-rc.1 needs SurrealDB 4.0 (20). Stay on
 1.0.0-beta.8 while your servers run 3.x.
 Upgrading from 0.7.0 or any 1.0 beta carries existing state forward; CI checks
@@ -805,6 +805,31 @@ stop and rebuild the projection and checkpoint under a new generation.
 A LIVE reconnect alone cannot recover missed changes. To return to rc.12,
 stop polling first and restore the old generated modules and lockfile.
 
+### 33. `seed` writes to the same database as `sync` (upstream 1.0.0-rc.4)
+
+`surrealkit seed` used to connect through the ambient connection on every run.
+`--target` was accepted and ignored, and in a project with a `primary` target,
+`sync` applied the schema to that target while `seed` wrote the rows to the
+ambient database. `seed` now resolves its database the way `sync` does (34).
+If you relied on `seed` reaching the ambient database while `sync` went to a
+target, pass the same `--target` or `--db` to both. `seed --all` across several
+targets is refused, as it already was for the MCP `seed` tool.
+
+### 34. `--host`/`--ns`/`--db` win over the primary target (upstream 1.0.0-rc.4)
+
+Without `--target` or `--all`, every command that connects resolves its database
+in this order: the ambient connection when `--host`, `--ns` or `--db` is passed,
+else the `primary` target, else the only declared target, else the ambient
+connection. Before, a declared target won over those flags, so `surrealkit sync
+--db scratch` applied the schema to the primary target. The `SURREALDB_*`
+variables and `.env` do not change the choice: with a primary target declared,
+a command without flags still uses it. A named `--target` still wins over the
+flags, as before.
+
+### 35. Rust 1.100 (upstream 1.0.0-rc.4)
+
+Building SurrealKit, or a crate that depends on it, needs Rust 1.100.
+
 ## Opting into multiple schema modules
 
 Adopting modules is additive. Your existing schema stays in the default module
@@ -930,6 +955,20 @@ Two behaviour changes:
   `allow = false` create rule on such a table passed exactly when the actor was
   allowed to create. Test those creates with a `sql_expect` case that sets its
   own unique values.
+
+### Suites are synced with every schema module (1.0.0-rc.4)
+
+`surrealkit test` used to sync only the default module into each suite
+database, so a project with `[schema.*]` modules got no schema from them, and
+the usual workaround was to generate one combined schema file for the tests.
+Each suite database now gets every module `surrealkit sync` applies, in
+dependency order, from where `[schema.<name>] path` puts it. `--schema` and
+`--no-deps` narrow the set. Remove any combined schema file you generated for
+the tests, or its definitions will be applied twice under two modules.
+
+Library users building `TestOpts` with a struct literal add `schema`,
+`no_deps` and `config` (`Vec::new()`, `false` and `None` keep the default
+selection).
 
 ### `--schema-from` wins over the suite, and `--exec` (1.0.0-beta.8)
 

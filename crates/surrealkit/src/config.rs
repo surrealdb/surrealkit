@@ -118,6 +118,8 @@ pub struct DbOverrides {
 	pub db: Option<String>,
 	pub user: Option<String>,
 	pub pass: Option<String>,
+	/// An access token (a JWT) to authenticate with in place of `user`/`pass`.
+	pub token: Option<String>,
 	pub auth_level: Option<String>,
 	pub folder: Option<String>,
 	/// Seconds to wait for the connection and sign-in to complete. `0` disables
@@ -138,6 +140,10 @@ pub struct DbCfg {
 	db: String,
 	user: String,
 	pass: String,
+	/// When set, the connection authenticates with this token instead of signing
+	/// in with `user`/`pass`. `auth_level` then says what the token is for: it
+	/// decides how `surrealkit test` isolates its suites.
+	token: Option<String>,
 	pub auth_level: AuthLevel,
 	pub folder: String,
 	/// How long to wait for connect + sign-in before giving up. `None` waits
@@ -146,6 +152,10 @@ pub struct DbCfg {
 	/// How long to wait for a single rollout step's SQL. `None` waits forever,
 	/// which stays the default: a legitimate index build can take hours.
 	pub query_timeout: Option<Duration>,
+	/// Whether `--host`, `--ns` or `--db` was passed. Naming a connection on the
+	/// command line selects it over the `primary` target when no `--target` is
+	/// given; see [`crate::selection::Selection::resolve`].
+	named_by_flags: bool,
 }
 
 /// Shown in place of a password so `{:?}` cannot leak one.
@@ -163,10 +173,12 @@ impl std::fmt::Debug for DbCfg {
 			.field("db", &self.db)
 			.field("user", &self.user)
 			.field("pass", &REDACTED)
+			.field("token", &self.token.as_ref().map(|_| REDACTED))
 			.field("auth_level", &self.auth_level)
 			.field("folder", &self.folder)
 			.field("connect_timeout", &self.connect_timeout)
 			.field("query_timeout", &self.query_timeout)
+			.field("named_by_flags", &self.named_by_flags)
 			.finish()
 	}
 }
@@ -179,6 +191,7 @@ impl std::fmt::Debug for DbOverrides {
 			.field("db", &self.db)
 			.field("user", &self.user)
 			.field("pass", &self.pass.as_ref().map(|_| REDACTED))
+			.field("token", &self.token.as_ref().map(|_| REDACTED))
 			.field("auth_level", &self.auth_level)
 			.field("folder", &self.folder)
 			.field("connect_timeout_secs", &self.connect_timeout_secs)
@@ -271,14 +284,12 @@ impl DbCfg {
 		let ns = resolve(&overrides.ns, &["SURREALDB_NAMESPACE"], dotenv, "db");
 		let user = resolve(&overrides.user, &["SURREALDB_USER"], dotenv, "root");
 		let pass = resolve(&overrides.pass, &["SURREALDB_PASSWORD"], dotenv, "root");
+		let token = Some(resolve(&overrides.token, &["SURREALDB_TOKEN"], dotenv, ""))
+			.map(|t| t.trim().to_string())
+			.filter(|t| !t.is_empty());
 		let auth_level_str =
 			resolve(&overrides.auth_level, &["SURREALDB_AUTH_LEVEL"], dotenv, "root");
-		let auth_level = AuthLevel::parse(&auth_level_str).ok_or_else(|| {
-			anyhow::anyhow!(
-				"invalid auth level {:?}: expected root, namespace/ns, or database/db",
-				auth_level_str
-			)
-		})?;
+		let auth_level = AuthLevel::parse_str(&auth_level_str)?;
 		let folder = resolve(&overrides.folder, &["SURREALDB_FOLDER"], dotenv, DEFAULT_ROOT_DIR);
 		let connect_timeout = resolve_timeout(
 			overrides.connect_timeout_secs,
@@ -299,10 +310,14 @@ impl DbCfg {
 			db,
 			user,
 			pass,
+			token,
 			auth_level,
 			folder,
 			connect_timeout,
 			query_timeout,
+			named_by_flags: overrides.host.is_some()
+				|| overrides.ns.is_some()
+				|| overrides.db.is_some(),
 		})
 	}
 
@@ -323,11 +338,22 @@ impl DbCfg {
 			db: db.unwrap_or_else(|| self.db.clone()),
 			user: user.unwrap_or_else(|| self.user.clone()),
 			pass: pass.unwrap_or_else(|| self.pass.clone()),
+			token: self.token.clone(),
 			auth_level: auth_level.unwrap_or_else(|| self.auth_level.clone()),
 			folder: self.folder.clone(),
 			connect_timeout: self.connect_timeout,
 			query_timeout: self.query_timeout,
+			// A target's connection is described by `surrealkit.toml`, not flags.
+			named_by_flags: false,
 		}
+	}
+
+	/// A copy of this config that authenticates with `token`, or with `user`/`pass`
+	/// when `token` is `None`.
+	pub fn with_token(&self, token: Option<String>) -> Self {
+		let mut out = self.clone();
+		out.token = token;
+		out
 	}
 
 	/// A copy of this config with per-target timeout overrides applied. `None`
@@ -372,6 +398,11 @@ impl DbCfg {
 		&self.pass
 	}
 
+	/// The access token used in place of `user`/`pass`, if one is set.
+	pub fn token(&self) -> Option<&str> {
+		self.token.as_deref()
+	}
+
 	/// The authentication level used when connecting.
 	pub fn auth_level(&self) -> &AuthLevel {
 		&self.auth_level
@@ -380,6 +411,12 @@ impl DbCfg {
 	/// The project folder holding schema, seeds and rollouts.
 	pub fn folder(&self) -> &str {
 		&self.folder
+	}
+
+	/// Whether `--host`, `--ns` or `--db` named this connection on the command
+	/// line, rather than the environment, `.env` or the defaults.
+	pub fn named_by_flags(&self) -> bool {
+		self.named_by_flags
 	}
 }
 
@@ -427,6 +464,11 @@ pub async fn connect(cfg: &DbCfg) -> Result<Surreal<Any>> {
 	};
 
 	with_deadline(cfg.connect_timeout, "signing in", &cfg.host, async {
+		if let Some(token) = &cfg.token
+			&& auth_level != AuthLevel::None
+		{
+			return authenticate_with_token(&db, token, &cfg.ns, &cfg.db).await;
+		}
 		match auth_level {
 			AuthLevel::None => {
 				db.use_ns(&cfg.ns).use_db(&cfg.db).await.with_context(|| {
@@ -475,6 +517,28 @@ pub async fn connect(cfg: &DbCfg) -> Result<Surreal<Any>> {
 	Ok(db)
 }
 
+/// Authenticate `db` with an access token, then select `ns` and `database`.
+///
+/// Used in place of a sign-in when a token is configured. The token carries its
+/// own level (root, namespace, database or record), so there is nothing to sign
+/// in to: the server verifies it, and the session takes on its identity.
+pub(crate) async fn authenticate_with_token(
+	db: &Surreal<Any>,
+	token: &str,
+	ns: &str,
+	database: &str,
+) -> Result<()> {
+	db.authenticate(token.to_string()).await.context(
+		"token authentication failed: check that --token / SURREALDB_TOKEN holds a valid, \
+		 unexpired access token for this server",
+	)?;
+	db.use_ns(ns)
+		.use_db(database)
+		.await
+		.with_context(|| format!("use_ns/use_db failed for ns={ns} db={database}"))?;
+	Ok(())
+}
+
 #[cfg(test)]
 mod tests {
 	use std::sync::Mutex;
@@ -501,6 +565,7 @@ mod tests {
 			unset_env("SURREALDB_USER");
 			unset_env("SURREALDB_PASSWORD");
 			unset_env("SURREALDB_AUTH_LEVEL");
+			unset_env("SURREALDB_TOKEN");
 			unset_env("DATABASE_HOST");
 			unset_env("DATABASE_NAME");
 			unset_env("DATABASE_NAMESPACE");
@@ -626,6 +691,7 @@ mod tests {
 			ns: Some("myns".into()),
 			user: Some("admin".into()),
 			pass: Some("secret".into()),
+			token: None,
 			auth_level: None,
 			folder: None,
 			connect_timeout_secs: None,
@@ -908,5 +974,113 @@ mod tests {
 		// Unspecified fields inherit.
 		let partial = base.with_timeouts(None, Some(60));
 		assert_eq!(partial.connect_timeout, base.connect_timeout);
+	}
+
+	/// The token path on a real engine: a database user's token is enough to
+	/// authenticate and select its namespace and database, and a bad token fails
+	/// with the message that names the setting.
+	#[tokio::test]
+	async fn authenticate_with_token_uses_the_token_and_selects_ns_db() {
+		use surrealdb::engine::any::connect;
+		use surrealdb::opt::Config;
+
+		let root = || Root {
+			username: "root".into(),
+			password: "root".into(),
+		};
+		// A configured user turns authentication on for the embedded engine.
+		let db = connect(("mem://", Config::new().user(root()))).await.unwrap();
+		db.signin(root()).await.unwrap();
+		db.use_ns("n").use_db("d").await.unwrap();
+		db.query("DEFINE USER tok ON DATABASE PASSWORD 'p' ROLES EDITOR;")
+			.await
+			.unwrap()
+			.check()
+			.unwrap();
+		let token = db
+			.signin(Database {
+				namespace: "n".into(),
+				database: "d".into(),
+				username: "tok".into(),
+				password: "p".into(),
+			})
+			.await
+			.unwrap()
+			.access
+			.as_insecure_token()
+			.to_string();
+
+		db.invalidate().await.unwrap();
+		authenticate_with_token(&db, &token, "n", "d").await.expect("token authenticates");
+		db.query("CREATE probe:1;").await.unwrap().check().expect("an EDITOR token can write");
+
+		let err = authenticate_with_token(&db, "not.a.jwt", "n", "d").await.unwrap_err();
+		assert!(err.to_string().contains("token authentication failed"), "{err:#}");
+	}
+
+	#[test]
+	fn token_is_unset_by_default() {
+		let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+		clear_db_env();
+		let cfg = DbCfg::from_env(None, &DbOverrides::default()).expect("cfg");
+		assert_eq!(cfg.token(), None);
+	}
+
+	#[test]
+	fn token_precedence_is_cli_then_env() {
+		let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+		clear_db_env();
+		unsafe { set_env("SURREALDB_TOKEN", "env.token.jwt") };
+		let from_env = DbCfg::from_env(None, &DbOverrides::default()).expect("env cfg");
+		assert_eq!(from_env.token(), Some("env.token.jwt"));
+
+		let from_cli = DbCfg::from_env(
+			None,
+			&DbOverrides {
+				token: Some("cli.token.jwt".into()),
+				..Default::default()
+			},
+		)
+		.expect("cli cfg");
+		assert_eq!(from_cli.token(), Some("cli.token.jwt"));
+		clear_db_env();
+	}
+
+	#[test]
+	fn a_blank_token_counts_as_unset() {
+		let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+		clear_db_env();
+		unsafe { set_env("SURREALDB_TOKEN", "   ") };
+		let cfg = DbCfg::from_env(None, &DbOverrides::default()).expect("cfg");
+		assert_eq!(cfg.token(), None);
+		clear_db_env();
+	}
+
+	#[test]
+	fn debug_never_prints_the_token() {
+		let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+		clear_db_env();
+		let overrides = DbOverrides {
+			token: Some("eyJ.secret.sig".into()),
+			..Default::default()
+		};
+		let cfg = DbCfg::from_env(None, &overrides).expect("cfg");
+		for rendered in [format!("{cfg:?}"), format!("{overrides:?}")] {
+			assert!(!rendered.contains("eyJ.secret.sig"), "token leaked: {rendered}");
+			assert!(rendered.contains(REDACTED), "{rendered}");
+		}
+	}
+
+	#[test]
+	fn with_token_replaces_and_clears_the_token() {
+		let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+		clear_db_env();
+		let base = DbCfg::from_env(None, &DbOverrides::default()).expect("cfg");
+		let with = base.with_token(Some("t".into()));
+		assert_eq!(with.token(), Some("t"));
+		assert_eq!(with.with_token(None).token(), None);
+		// A target that only overrides ns/db keeps the ambient token.
+		let target = with.overridden(None, Some("ns2".into()), None, None, None, None);
+		assert_eq!(target.token(), Some("t"));
 	}
 }

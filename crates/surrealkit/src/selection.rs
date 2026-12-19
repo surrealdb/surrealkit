@@ -83,7 +83,9 @@ impl Selection {
 	) -> Result<Self> {
 		let modules = select_modules(project, schemas, all, no_deps)?;
 
-		// Targets: explicit --target, else --all, else primary, else the ambient one.
+		// Targets: explicit --target, else --all, else a connection named with
+		// --host/--ns/--db, else primary, else the only declared one, else the
+		// ambient one.
 		let resolved = if !targets.is_empty() {
 			targets
 				.iter()
@@ -107,6 +109,11 @@ impl Selection {
 				.iter()
 				.map(|(n, tc)| Target::resolve(n, tc, base))
 				.collect::<Result<Vec<_>>>()?
+		} else if base.named_by_flags() {
+			// `--db scratch` names the database to use. Sending the schema to the
+			// primary target instead, while `seed` honoured the flag, split one
+			// project across two databases.
+			vec![Target::implicit(base.clone())]
 		} else if let Some((n, tc)) = project.target.iter().find(|(_, t)| t.primary).or_else(|| {
 			// A single declared target is unambiguous without `primary`.
 			(project.target.len() == 1).then(|| project.target.iter().next()).flatten()
@@ -173,8 +180,9 @@ impl Selection {
 	/// The database `typegen` introspects.
 	///
 	/// Typegen reads one database, so it resolves a target the way the other
-	/// single-target commands do: `--target`, else the `primary` target, else the
-	/// only declared one, else the ambient connection.
+	/// single-target commands do: `--target`, else the ambient connection when
+	/// `--host`/`--ns`/`--db` is given, else the `primary` target, else the only
+	/// declared one, else the ambient connection.
 	///
 	/// An explicit `--schema` must be one the target accepts: introspecting a
 	/// database the module is never applied to would describe the wrong schema.
@@ -209,6 +217,17 @@ mod tests {
 
 	fn base() -> DbCfg {
 		DbCfg::from_env(None, &DbOverrides::default()).expect("base cfg")
+	}
+
+	fn base_with_db(db: &str) -> DbCfg {
+		DbCfg::from_env(
+			None,
+			&DbOverrides {
+				db: Some(db.to_string()),
+				..DbOverrides::default()
+			},
+		)
+		.expect("base cfg")
 	}
 
 	fn project(raw: &str) -> ProjectConfig {
@@ -311,6 +330,51 @@ mod tests {
 		let sel = resolve("[target.a]\n[target.b]\nprimary = true\n", &[], &[], false, false);
 		assert_eq!(sel.targets().len(), 1);
 		assert_eq!(sel.targets()[0].name(), "b");
+	}
+
+	#[test]
+	fn a_connection_flag_without_target_beats_the_primary_target() {
+		let raw = "[schema.core]\n[target.dev]\ndb = \"dev\"\nprimary = true\n";
+		let sel =
+			Selection::resolve(&project(raw), &base_with_db("scratch"), &[], &[], false, false)
+				.expect("resolve");
+		assert_eq!(sel.targets().len(), 1);
+		assert_eq!(sel.targets()[0].name(), "default");
+		assert_eq!(sel.targets()[0].cfg().db(), "scratch");
+		assert_eq!(sel.pairs(), 1, "the declared module still applies");
+	}
+
+	#[test]
+	fn a_connection_flag_without_target_beats_the_only_declared_target() {
+		let raw = "[target.dev]\ndb = \"dev\"\n";
+		let sel =
+			Selection::resolve(&project(raw), &base_with_db("scratch"), &[], &[], false, false)
+				.expect("resolve");
+		assert_eq!(sel.single_target().unwrap().cfg().db(), "scratch");
+	}
+
+	#[test]
+	fn an_explicit_target_still_wins_over_a_connection_flag() {
+		let raw = "[target.dev]\ndb = \"dev\"\n[target.prod]\ndb = \"prod\"\nprimary = true\n";
+		let sel = Selection::resolve(
+			&project(raw),
+			&base_with_db("scratch"),
+			&[],
+			&["dev".to_string()],
+			false,
+			false,
+		)
+		.expect("resolve");
+		assert_eq!(sel.single_target().unwrap().cfg().db(), "dev");
+	}
+
+	#[test]
+	fn all_still_fans_out_with_a_connection_flag() {
+		let raw = "[target.a]\n[target.b]\n";
+		let sel =
+			Selection::resolve(&project(raw), &base_with_db("scratch"), &[], &[], true, false)
+				.expect("resolve");
+		assert_eq!(sel.targets().len(), 2);
 	}
 
 	#[test]

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -40,6 +40,7 @@ fn toml_to_surreal(val: toml::Value) -> surrealdb_types::Value {
 	}
 }
 
+use super::jwt::{SuiteSigner, rekey_access_definition, toml_claims_to_json};
 use super::types::{ActorKind, ActorSpec};
 use crate::config::{AuthLevel, DbCfg};
 use crate::core::create_surreal_client;
@@ -79,14 +80,89 @@ pub async fn build_actor_sessions(
 	let mut out = HashMap::new();
 
 	let root = build_default_bootstrap_session(cfg, host, namespace, database).await?;
+
+	// Claims actors sign their tokens with a key of this suite's own. The access
+	// methods they name are pointed at it first, before any actor signs in, so a
+	// record actor of the same access gets a token the rekeyed method accepts.
+	let claims_accesses = claims_actor_accesses(specs)?;
+	let signer = if claims_accesses.is_empty() {
+		None
+	} else {
+		let signer = SuiteSigner::generate();
+		rekey_accesses(&root.db, &claims_accesses, &signer).await?;
+		Some(signer)
+	};
 	out.insert("root".to_string(), root);
 
 	for (name, spec) in specs {
-		let session = build_session(name, spec, cfg, host, namespace, database).await?;
+		let session =
+			build_session(name, spec, cfg, host, namespace, database, signer.as_ref()).await?;
 		out.insert(name.clone(), session);
 	}
 
 	Ok(out)
+}
+
+/// The access methods named by `kind = "token"` actors that mint from `claims`.
+///
+/// Also where a misplaced `claims` is caught, before anything signs in.
+fn claims_actor_accesses(specs: &BTreeMap<String, ActorSpec>) -> Result<BTreeSet<String>> {
+	let mut accesses = BTreeSet::new();
+	for (name, spec) in specs {
+		let Some(_) = &spec.claims else {
+			continue;
+		};
+		if spec.kind != ActorKind::Token {
+			bail!("actor '{name}' sets `claims`, which only a `kind = \"token\"` actor reads");
+		}
+		if spec.token.is_some() || spec.token_env.is_some() {
+			bail!(
+				"actor '{name}' sets both `claims` and `token`/`token_env`; a token actor either \
+				 mints its token from `claims` or uses the one it is given, not both"
+			);
+		}
+		let access = required_string(
+			spec.access.as_deref(),
+			spec.access_env.as_deref(),
+			format!(
+				"actor '{name}' access (a `claims` actor needs `access`, the access method its \
+				 token is for)"
+			),
+		)?;
+		accesses.insert(access);
+	}
+	Ok(accesses)
+}
+
+/// Redefine each of `accesses` on the suite database to verify with `signer`'s key.
+async fn rekey_accesses(
+	root: &Surreal<Any>,
+	accesses: &BTreeSet<String>,
+	signer: &SuiteSigner,
+) -> Result<()> {
+	let mut response = root
+		.query("INFO FOR DB;")
+		.await
+		.and_then(|r| r.check())
+		.context("reading the suite database's access methods")?;
+	let raw: surrealdb_types::Value = response.take(0)?;
+	let info = Value::from_value(raw).unwrap_or(Value::Null);
+	for name in accesses {
+		let Some(define) = info.get("accesses").and_then(|a| a.get(name)).and_then(Value::as_str)
+		else {
+			bail!(
+				"a `claims` actor names access '{name}', but the suite database defines no access \
+				 method by that name. It must be a DEFINE ACCESS ... ON DATABASE in the schema."
+			);
+		};
+		let rekeyed = rekey_access_definition(define, signer.key())
+			.with_context(|| format!("pointing access '{name}' at the suite's signing key"))?;
+		root.query(rekeyed)
+			.await
+			.and_then(|r| r.check())
+			.with_context(|| format!("redefining access '{name}' with the suite's signing key"))?;
+	}
+	Ok(())
 }
 
 async fn build_default_bootstrap_session(
@@ -98,40 +174,11 @@ async fn build_default_bootstrap_session(
 	let db = create_surreal_client(&host.to_string())
 		.await
 		.with_context(|| format!("connecting bootstrap actor to {host}"))?;
-	let token = match cfg.auth_level() {
-		AuthLevel::Root => {
-			let token = db
-				.signin(Root {
-					username: cfg.user().to_string(),
-					password: cfg.pass().to_string(),
-				})
-				.await
-				.context("bootstrap signin failed (auth_level=root)")?;
-			db.use_ns(namespace).use_db(database).await.with_context(|| {
-				format!("switching bootstrap actor to ns={namespace} db={database}")
-			})?;
-			token
-		}
-		AuthLevel::Namespace => {
-			let token = db
-				.signin(Namespace {
-					namespace: namespace.to_string(),
-					username: cfg.user().to_string(),
-					password: cfg.pass().to_string(),
-				})
-				.await
-				.context("bootstrap signin failed (auth_level=namespace)")?;
-			db.use_db(database)
-				.await
-				.with_context(|| format!("switching bootstrap actor to db={database}"))?;
-			token
-		}
-		AuthLevel::Database | AuthLevel::None => {
-			unreachable!(
-				"AuthLevel::Database/None are rejected by tester::run_test before reaching here"
-			)
-		}
-	};
+	let token = sign_in_as_connection(&db, cfg, namespace, "bootstrap").await?;
+	db.use_ns(namespace)
+		.use_db(database)
+		.await
+		.with_context(|| format!("switching bootstrap actor to ns={namespace} db={database}"))?;
 
 	let (auth, auth_record) = fetch_auth(&db).await?;
 	Ok(ActorSession {
@@ -139,8 +186,51 @@ async fn build_default_bootstrap_session(
 		auth_record,
 		db,
 		headers: BTreeMap::new(),
-		token: Some(token.access.as_insecure_token().to_string()),
+		token: Some(token),
 	})
+}
+
+/// Sign `db` in as the run's own connection, returning the access token.
+///
+/// With a configured token (`--token` / `SURREALDB_TOKEN`) the session
+/// authenticates with it. Otherwise it signs in with the connection's user and
+/// password at its auth level. Selecting a namespace or database is left to the
+/// caller.
+pub(super) async fn sign_in_as_connection(
+	db: &Surreal<Any>,
+	cfg: &DbCfg,
+	namespace: &str,
+	what: &str,
+) -> Result<String> {
+	if let Some(token) = cfg.token() {
+		db.authenticate(token.to_string())
+			.await
+			.with_context(|| format!("{what} token authentication failed"))?;
+		return Ok(token.to_string());
+	}
+	let token = match cfg.auth_level() {
+		AuthLevel::Root => db
+			.signin(Root {
+				username: cfg.user().to_string(),
+				password: cfg.pass().to_string(),
+			})
+			.await
+			.with_context(|| format!("{what} signin failed (auth_level=root)"))?,
+		AuthLevel::Namespace => db
+			.signin(Namespace {
+				namespace: namespace.to_string(),
+				username: cfg.user().to_string(),
+				password: cfg.pass().to_string(),
+			})
+			.await
+			.with_context(|| format!("{what} signin failed (auth_level=namespace)"))?,
+		AuthLevel::Database | AuthLevel::None => {
+			unreachable!(
+				"AuthLevel::Database/None are rejected by tester::run_test before reaching here"
+			)
+		}
+	};
+	Ok(token.access.as_insecure_token().to_string())
 }
 
 async fn build_session(
@@ -150,6 +240,7 @@ async fn build_session(
 	host: &str,
 	namespace: &str,
 	database: &str,
+	signer: Option<&SuiteSigner>,
 ) -> Result<ActorSession> {
 	let mut session_headers = spec.headers.clone();
 	let actor_ns = resolve_string(
@@ -167,6 +258,15 @@ async fn build_session(
 		.await
 		.with_context(|| format!("connecting actor '{name}' to {host}"))?;
 	let access_token = match spec.kind {
+		// A root actor that names no credentials of its own is the run's own
+		// connection, so a configured token stands in for the default user/pass.
+		ActorKind::Root if cfg.token().is_some() && !names_credentials(spec) => {
+			let token = cfg.token().unwrap_or_default().to_string();
+			db.authenticate(token.clone())
+				.await
+				.with_context(|| format!("actor '{name}' token authentication failed"))?;
+			Some(token)
+		}
 		ActorKind::Root => {
 			let username = resolve_string(
 				spec.username.as_deref(),
@@ -264,25 +364,53 @@ async fn build_session(
 			Some(token.access.as_insecure_token().to_string())
 		}
 		ActorKind::Token => {
-			let token = required_string(
-				spec.token.as_deref(),
-				spec.token_env.as_deref(),
-				format!("actor '{name}' token"),
-			)?;
+			let token = match (&spec.claims, signer) {
+				(Some(claims), Some(signer)) => {
+					let access = required_string(
+						spec.access.as_deref(),
+						spec.access_env.as_deref(),
+						format!("actor '{name}' access"),
+					)?;
+					let claims = toml_claims_to_json(claims)
+						.with_context(|| format!("actor '{name}' claims"))?;
+					signer
+						.mint(&actor_ns, &actor_db, &access, &claims)
+						.with_context(|| format!("minting actor '{name}' token"))?
+				}
+				(Some(_), None) => {
+					bail!("actor '{name}' sets `claims`, but the suite has no signing key")
+				}
+				(None, _) => required_string(
+					spec.token.as_deref(),
+					spec.token_env.as_deref(),
+					format!("actor '{name}' token"),
+				)?,
+			};
 			db.authenticate(token.clone())
 				.await
 				.with_context(|| format!("actor '{name}' token authentication failed"))?;
 			Some(token)
 		}
 		ActorKind::Headers => {
-			let token = db
-				.signin(Root {
-					username: cfg.user().to_string(),
-					password: cfg.pass().to_string(),
-				})
-				.await
-				.with_context(|| format!("actor '{name}' default root signin failed"))?;
-			Some(token.access.as_insecure_token().to_string())
+			let token = match cfg.token() {
+				Some(token) => {
+					db.authenticate(token.to_string())
+						.await
+						.with_context(|| format!("actor '{name}' token authentication failed"))?;
+					token.to_string()
+				}
+				None => db
+					.signin(Root {
+						username: cfg.user().to_string(),
+						password: cfg.pass().to_string(),
+					})
+					.await
+					.with_context(|| format!("actor '{name}' default root signin failed"))?
+					.access
+					.as_insecure_token()
+					.to_string(),
+			};
+			Some(token)
 		}
 	};
 
@@ -354,6 +482,15 @@ pub fn resolve_string(
 	bail!("required value missing")
 }
 
+/// Whether an actor names a username or password of its own, rather than
+/// inheriting the connection's.
+fn names_credentials(spec: &ActorSpec) -> bool {
+	spec.username.is_some()
+		|| spec.username_env.is_some()
+		|| spec.password.is_some()
+		|| spec.password_env.is_some()
+}
+
 fn required_string(literal: Option<&str>, env_name: Option<&str>, label: String) -> Result<String> {
 	resolve_string(literal, env_name, None).with_context(|| format!("missing {label}"))
 }
@@ -365,6 +502,89 @@ fn some_default(value: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
 	use super::toml_to_surreal;
+
+	/// The whole claims path on a real engine: an access that verifies with a
+	/// JWKS URL is rekeyed from what `INFO FOR DB` renders, and a minted token
+	/// then authenticates through its `AUTHENTICATE`, with `$auth`, `$access`
+	/// and `$token` as they would be in production.
+	#[tokio::test]
+	async fn a_minted_token_authenticates_through_the_rekeyed_access() {
+		use std::collections::BTreeSet;
+
+		use serde_json::{Map, Value, json};
+		use surrealdb::engine::any::connect;
+		use surrealdb::opt::Config;
+		use surrealdb::opt::auth::Root;
+		use surrealdb::opt::capabilities::Capabilities;
+		use surrealdb_types::SurrealValue;
+
+		use super::super::jwt::SuiteSigner;
+		use super::rekey_accesses;
+
+		let root = || Root {
+			username: "root".into(),
+			password: "root".into(),
+		};
+		// A configured user turns authentication on for the embedded engine.
+		let config = Config::new().user(root()).capabilities(Capabilities::all());
+		let db = connect(("mem://", config)).await.unwrap();
+		db.signin(root()).await.unwrap();
+		db.use_ns("t").use_db("t").await.unwrap();
+		db.query(
+			"DEFINE TABLE user SCHEMAFULL PERMISSIONS FOR select WHERE id = $auth;
+			 DEFINE FIELD sub ON user TYPE string;
+			 DEFINE FIELD org ON user TYPE string;
+			 DEFINE ACCESS app ON DATABASE TYPE RECORD
+				WITH JWT URL 'https://idp.invalid/.well-known/jwks.json'
+				AUTHENTICATE {
+					IF $token.iss != 'https://idp.invalid' { THROW 'wrong issuer' };
+					RETURN (SELECT VALUE id FROM user WHERE sub = $token.sub)[0];
+				}
+				DURATION FOR SESSION 1h;
+			 CREATE user:alice SET sub = 'alice', org = 'o1';
+			 CREATE user:bob SET sub = 'bob', org = 'o2';",
+		)
+		.await
+		.unwrap()
+		.check()
+		.unwrap();
+
+		let signer = SuiteSigner::generate();
+		rekey_accesses(&db, &BTreeSet::from(["app".to_string()]), &signer).await.unwrap();
+
+		let mut claims = Map::new();
+		claims.insert("sub".into(), json!("alice"));
+		claims.insert("iss".into(), json!("https://idp.invalid"));
+		claims.insert("https://idp.invalid/org".into(), json!("o1"));
+		let token = signer.mint("t", "t", "app", &claims).unwrap();
+		db.authenticate(token).await.expect("the rekeyed access accepts the minted token");
+
+		let mut response = db
+			.query("RETURN [<string> $auth, $access, $token['https://idp.invalid/org']]; SELECT VALUE sub FROM user;")
+			.await
+			.unwrap()
+			.check()
+			.unwrap();
+		let session: surrealdb_types::Value = response.take(0).unwrap();
+		assert_eq!(
+			Value::from_value(session).unwrap(),
+			json!(["user:alice", "app", "o1"]),
+			"AUTHENTICATE resolved the bearer and the custom claim is readable"
+		);
+		let visible: surrealdb_types::Value = response.take(1).unwrap();
+		assert_eq!(
+			Value::from_value(visible).unwrap(),
+			json!(["alice"]),
+			"permissions see the record user"
+		);
+
+		// The access's own checks still run: a token from another issuer is refused.
+		let mut wrong = Map::new();
+		wrong.insert("sub".into(), json!("alice"));
+		let wrong_issuer = signer.mint("t", "t", "app", &wrong).unwrap();
+		// The server reports a generic authentication failure, so only the refusal is checked.
+		db.authenticate(wrong_issuer).await.expect_err("AUTHENTICATE throws for the wrong issuer");
+	}
 
 	#[test]
 	fn toml_datetime_converts_to_surreal_datetime() {

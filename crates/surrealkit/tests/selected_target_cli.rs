@@ -42,13 +42,35 @@ fn project(config: &str, expected: &str) -> TempDir {
 	tmp
 }
 
+/// How the ambient connection is named. `--host`/`--ns`/`--db` select it over the
+/// primary target. The same values in `SURREALDB_*` leave the primary in charge.
+#[derive(Clone, Copy)]
+enum Ambient {
+	Flags,
+	Env,
+}
+
 fn invoke(root: &Path, selection: &[&str], command: &[&str]) -> Output {
-	Command::new(env!("CARGO_BIN_EXE_surrealkit"))
-		.current_dir(root)
+	invoke_with(Ambient::Flags, root, selection, command)
+}
+
+fn invoke_with(ambient: Ambient, root: &Path, selection: &[&str], command: &[&str]) -> Output {
+	let mut cmd = Command::new(env!("CARGO_BIN_EXE_surrealkit"));
+	cmd.current_dir(root)
 		.env_clear()
 		.env("SURREALDB_FOLDER", "env")
-		.env("TOKIO_WORKER_THREADS", "2")
-		.args(["--host", "mem://", "--ns", "local", "--db", "ambient", "--folder", "cli"])
+		.env("TOKIO_WORKER_THREADS", "2");
+	match ambient {
+		Ambient::Flags => {
+			cmd.args(["--host", "mem://", "--ns", "local", "--db", "ambient"]);
+		}
+		Ambient::Env => {
+			cmd.env("SURREALDB_HOST", "mem://")
+				.env("SURREALDB_NAMESPACE", "local")
+				.env("SURREALDB_NAME", "ambient");
+		}
+	}
+	cmd.args(["--folder", "cli"])
 		.args(selection)
 		.args(command)
 		.output()
@@ -56,9 +78,13 @@ fn invoke(root: &Path, selection: &[&str], command: &[&str]) -> Output {
 }
 
 fn check_selected(config: &str, selection: &[&str], expected: &str) {
+	check_selected_with(Ambient::Flags, config, selection, expected);
+}
+
+fn check_selected_with(ambient: Ambient, config: &str, selection: &[&str], expected: &str) {
 	let tmp = project(config, expected);
 	for command in COMMANDS {
-		let result = invoke(tmp.path(), selection, command);
+		let result = invoke_with(ambient, tmp.path(), selection, command);
 		assert!(result.status.success(), "{selection:?} {command:?} {result:?}");
 		if command[0] == "typegen" {
 			let doc: serde_json::Value =
@@ -75,9 +101,16 @@ fn explicit_target_overrides_the_primary_and_the_ambient_database() {
 
 #[test]
 fn primary_only_and_ambient_defaults_follow_selection() {
-	check_selected(PRIMARY, &[], "first");
-	check_selected("[target.only]\ndb='single'\n[typegen]\nschema_version=2", &[], "single");
-	check_selected("[typegen]\nschema_version=2", &[], "ambient");
+	check_selected_with(Ambient::Env, PRIMARY, &[], "first");
+	let only = "[target.only]\ndb='single'\n[typegen]\nschema_version=2";
+	check_selected_with(Ambient::Env, only, &[], "single");
+	check_selected_with(Ambient::Env, "[typegen]\nschema_version=2", &[], "ambient");
+}
+
+#[test]
+fn connection_flags_select_the_ambient_database_over_declared_targets() {
+	check_selected(PRIMARY, &[], "ambient");
+	check_selected("[target.only]\ndb='single'\n[typegen]\nschema_version=2", &[], "ambient");
 }
 
 #[test]
