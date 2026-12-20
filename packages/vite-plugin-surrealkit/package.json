@@ -68,5 +68,9 @@
 	},
 	"publishConfig": {
 		"access": "public"
+	},
+	"overrides": {
+		"vite-node/vite": "^7.3.8",
+		"vitest/vite": "^7.3.8"
 	}
 }
