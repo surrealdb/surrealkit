@@ -116,6 +116,9 @@
 		"typescript": "^5.9.2",
 		"vitest": "^5.1.2"
 	},
+	"overrides": {
+		"tinypool": "2.1.2"
+	},
 	"repository": {
 		"type": "git",
 		"url": "git+https://github.com/surrealdb/surrealkit.git",
