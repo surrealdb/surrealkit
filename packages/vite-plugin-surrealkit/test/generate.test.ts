@@ -163,13 +163,18 @@ describe('generate mode (dev server)', () => {
 		fixture.write('database/schema/user.surql', 'DEFINE TABLE v2;\n');
 		await waitFor(() => reloads(payloads) === 1, 'a full reload');
 
-		// Successful but unchanged output: no reload.
-		fixture.write('database/schema/user.surql', 'DEFINE TABLE v2b;\n');
+		// Edit a different watched file: chokidar can coalesce rapid changes
+		// to the same path even after the first generation has finished.
+		fixture.write(
+			'database/modules/billing/schema/plan.surql',
+			'DEFINE TABLE plan SCHEMAFULL;\n',
+		);
 		await waitFor(
 			() => (fixture?.events().length ?? 0) >= 3,
 			'the unchanged generation',
 		);
 		await sleep(200);
+		expect(fixture.events()).toEqual(['done', 'done', 'done']);
 		expect(reloads(payloads)).toBe(1);
 	});
 
