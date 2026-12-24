@@ -144,6 +144,7 @@ async fn run_typegen_writes_valid_json_file() {
 			pretty: true,
 			ts_out: None,
 			ts_format: None,
+			ts_table_constants: false,
 			..TypegenOpts::default()
 		},
 	)
@@ -200,6 +201,7 @@ async fn run_typegen_writes_typescript_file_when_configured() {
 			pretty: true,
 			ts_out: Some(ts_dir.clone()),
 			ts_format: None,
+			ts_table_constants: false,
 			..TypegenOpts::default()
 		},
 	)
@@ -229,6 +231,7 @@ async fn run_typegen_writes_to_a_named_typescript_file() {
 			pretty: true,
 			ts_out: Some(ts_file.clone()),
 			ts_format: None,
+			ts_table_constants: false,
 			..TypegenOpts::default()
 		},
 	)
@@ -260,6 +263,7 @@ async fn run_typegen_to_stdout_still_writes_configured_typescript() {
 			pretty: true,
 			ts_out: Some(ts_file.clone()),
 			ts_format: None,
+			ts_table_constants: false,
 			..TypegenOpts::default()
 		},
 	)
@@ -341,6 +345,7 @@ async fn strict_typegen_fails_on_a_broken_formatter_and_writes_nothing() {
 	let tmp = tempfile::TempDir::new().expect("temp dir");
 	let broken = TypegenOpts {
 		ts_format: Some("surrealkit-no-such-formatter-xyz --write".into()),
+		ts_table_constants: false,
 		..outputs_in(tmp.path())
 	};
 

@@ -125,6 +125,9 @@ impl Project {
 			schema_from: None,
 			exec: Vec::new(),
 			exec_root_token: false,
+			schema: Vec::new(),
+			no_deps: false,
+			config: None,
 		};
 		customize(&mut opts);
 		let result = run_test(None, opts, TemplateVars::default(), &overrides).await;
@@ -864,4 +867,270 @@ async fn the_command_line_schema_source_overrides_the_suite() {
 	assert_eq!(case(&report, "smoke", "probe exists")["passed"], true);
 	let (err, _) = project.test(&url, None).await;
 	assert!(err.unwrap().contains("rollouts"), "without the flag the suite replays rollouts");
+}
+
+const HOOK_SCHEMA: &str = "DEFINE TABLE hook_log SCHEMALESS;\nDEFINE TABLE counter SCHEMALESS;\n";
+
+/// SurrealQL that appends `event` to the log every hook writes to.
+fn log_event(event: &str) -> String {
+	format!("UPSERT hook_log:only SET events += '{event}';")
+}
+
+/// Read a suite database `--keep-db` left behind, then remove its namespace. `sql` must
+/// return an object: an array would be taken as several results.
+async fn read_kept(url: &str, report: &Value, sql: &str) -> Value {
+	let suite = &report["suites"][0];
+	let (ns, db_name) = (suite["namespace"].as_str().unwrap(), suite["database"].as_str().unwrap());
+	let db = surrealdb::engine::any::connect(url).await.unwrap();
+	db.signin(surrealdb::opt::auth::Root {
+		username: std::env::var("SURREALKIT_TEST_USER").unwrap_or_else(|_| "root".into()),
+		password: std::env::var("SURREALKIT_TEST_PASS").unwrap_or_else(|_| "secret".into()),
+	})
+	.await
+	.unwrap();
+	db.use_ns(ns).use_db(db_name).await.unwrap();
+	let mut response = db.query(sql).await.unwrap().check().unwrap();
+	let value: Option<Value> = response.take(0).unwrap();
+	db.query(format!("REMOVE NAMESPACE `{ns}`")).await.unwrap().check().unwrap();
+	value.unwrap_or(Value::Null)
+}
+
+/// Hooks from `tests/config.toml` run around a suite's own: the config's first for
+/// `before_*`, the suite's first for `after_*`. `before_each` and `after_each` run around
+/// every case, so each case starts from the state `before_each` sets.
+#[tokio::test]
+async fn hooks_run_in_order_around_every_case() {
+	let url = require_server!();
+	let project = Project::new();
+	project.write("schema/hooks.surql", HOOK_SCHEMA);
+	project.write(
+		"tests/config.toml",
+		&format!(
+			"[[before_all]]\nsql = \"{}\"\n\n[[before_each]]\nsql = \"{}\"\n\n\
+			 [[after_each]]\nsql = \"{}\"\n\n[[after_all]]\nsql = \"{}\"\n",
+			log_event("global before_all"),
+			log_event("global before_each"),
+			log_event("global after_each"),
+			log_event("global after_all"),
+		),
+	);
+	// A hook's `file` in a suite is relative to the suite file.
+	project.write("tests/suites/after_each.surql", &log_event("suite after_each"));
+	project.write(
+		"tests/suites/hooks.toml",
+		&format!(
+			r#"name = "hooks"
+
+[[before_all]]
+name = "log"
+sql = "{before_all}"
+
+[[before_each]]
+name = "reset counter"
+sql = "UPSERT counter:only SET n = 0; {before_each}"
+
+[[after_each]]
+file = "after_each.surql"
+
+[[after_all]]
+sql = "{after_all}"
+
+[[cases]]
+name = "first"
+kind = "sql_expect"
+sql = "UPSERT counter:only SET n += 1 RETURN AFTER;"
+assertions = [{{ path = "0.n", equals = 1 }}]
+
+[[cases]]
+name = "second starts from the reset counter too"
+kind = "sql_expect"
+sql = "UPSERT counter:only SET n += 1 RETURN AFTER;"
+assertions = [{{ path = "0.n", equals = 1 }}]
+"#,
+			before_all = log_event("suite before_all"),
+			before_each = log_event("suite before_each"),
+			after_all = log_event("suite after_all"),
+		),
+	);
+	let ns = unique_ns("hooks_order");
+	let (err, report) = project
+		.test_custom(&url, Some(&ns), |opts| {
+			opts.keep_db = true;
+		})
+		.await;
+	assert_eq!(err, None, "{report:#}");
+	assert_eq!(report["suites"][0]["cases_total"], 2, "hooks are not cases: {report:#}");
+
+	let state = read_kept(&url, &report, "RETURN { events: hook_log:only.events }").await;
+	let each = ["global before_each", "suite before_each", "suite after_each", "global after_each"];
+	let mut expected = vec!["global before_all", "suite before_all"];
+	expected.extend(each);
+	expected.extend(each);
+	expected.extend(["suite after_all", "global after_all"]);
+	assert_eq!(state, serde_json::json!({ "events": expected }));
+	assert_eq!(leftover_namespaces(&url, &ns).await, Vec::<String>::new());
+}
+
+/// A failed `before_each` fails its case without running it, `after_each` still runs, and a
+/// failed `after_all` is reported as one more failed case.
+#[tokio::test]
+async fn failing_hooks_fail_cases_and_cleanup_still_runs() {
+	let url = require_server!();
+	let project = Project::new();
+	project.write("schema/hooks.surql", HOOK_SCHEMA);
+	project.write(
+		"tests/suites/hooks.toml",
+		&format!(
+			r#"name = "hooks"
+
+[[before_each]]
+name = "boom"
+sql = "THROW 'before_each broke';"
+
+[[after_each]]
+sql = "{after_each}"
+
+[[after_all]]
+name = "cleanup"
+sql = "THROW 'after_all broke';"
+
+[[cases]]
+name = "never runs"
+kind = "sql_expect"
+sql = "CREATE counter:ran;"
+"#,
+			after_each = log_event("after_each"),
+		),
+	);
+	let ns = unique_ns("hooks_fail");
+	let (err, report) = project
+		.test_custom(&url, Some(&ns), |opts| {
+			opts.keep_db = true;
+		})
+		.await;
+	assert_eq!(err.as_deref(), Some("2 test cases failed"), "{report:#}");
+
+	let case_report = case(&report, "hooks", "never runs");
+	assert_eq!(case_report["passed"], false);
+	let message = case_report["message"].as_str().unwrap();
+	assert!(message.contains("before_each 'boom' failed"), "{message}");
+
+	let after_all = case(&report, "hooks", "after_all");
+	assert_eq!(after_all["passed"], false);
+	assert_eq!(after_all["kind"], "hook");
+	assert!(after_all["message"].as_str().unwrap().contains("after_all 'cleanup' failed"));
+
+	let state = read_kept(
+		&url,
+		&report,
+		"RETURN { events: hook_log:only.events, ran: record::exists(counter:ran) }",
+	)
+	.await;
+	assert_eq!(state, serde_json::json!({ "events": ["after_each"], "ran": false }));
+	assert_eq!(leftover_namespaces(&url, &ns).await, Vec::<String>::new());
+}
+
+/// A failed `before_all` fails the suite like a failed fixture, and `after_all`, with
+/// nothing to undo, does not run.
+#[tokio::test]
+async fn a_failing_before_all_fails_the_suite() {
+	let url = require_server!();
+	let project = Project::new();
+	project.write("schema/hooks.surql", HOOK_SCHEMA);
+	project.write(
+		"tests/suites/hooks.toml",
+		r#"name = "hooks"
+
+[[before_all]]
+name = "setup"
+sql = "THROW 'before_all broke';"
+
+[[cases]]
+name = "never runs"
+kind = "sql_expect"
+sql = "RETURN 1;"
+"#,
+	);
+	let ns = unique_ns("hooks_before_all");
+	let (err, _) = project.test_with(&url, None, Vec::new(), Some(&ns)).await;
+	let err = err.expect("a failed before_all fails the run");
+	assert!(err.contains("before_all 'setup' failed"), "{err}");
+	assert_eq!(leftover_namespaces(&url, &ns).await, Vec::<String>::new());
+}
+
+const MODULES_SUITE: &str = r#"name = "modules"
+
+[[cases]]
+name = "every module's tables exist"
+kind = "schema_metadata"
+actor = "root"
+sql = "INFO FOR DB;"
+contains = ["account", "invoice"]
+"#;
+
+/// A project with no default-module schema and two declared modules, `billing`
+/// depending on `core`, with its `surrealkit.toml` beside the database folder.
+fn modules_project() -> (Project, PathBuf) {
+	let project = Project::new();
+	project.write("modules/core/schema/account.surql", "DEFINE TABLE account SCHEMAFULL;\n");
+	project.write(
+		"modules/billing/schema/invoice.surql",
+		"DEFINE TABLE invoice SCHEMAFULL;\nDEFINE FIELD total ON invoice TYPE int;\n",
+	);
+	project.write("tests/suites/modules.toml", MODULES_SUITE);
+	let config = project.root.parent().unwrap().join("surrealkit.toml");
+	fs::write(&config, "[schema.core]\n[schema.billing]\ndepends_on = [\"core\"]\n").unwrap();
+	(project, config)
+}
+
+#[tokio::test]
+async fn suites_are_synced_with_every_declared_module() {
+	let url = require_server!();
+	let (project, config) = modules_project();
+	let (err, report) = project
+		.test_custom(&url, None, |opts| {
+			opts.config = Some(config);
+		})
+		.await;
+	assert_eq!(err, None, "{report:#}");
+	assert_eq!(case(&report, "modules", "every module's tables exist")["passed"], true);
+}
+
+#[tokio::test]
+async fn a_selected_module_brings_its_dependencies_into_the_suite() {
+	let url = require_server!();
+	let (project, config) = modules_project();
+	let (err, report) = project
+		.test_custom(&url, None, |opts| {
+			opts.config = Some(config.clone());
+			opts.schema = vec!["billing".to_string()];
+		})
+		.await;
+	assert_eq!(err, None, "core comes in with billing: {report:#}");
+
+	// Without its dependency, billing alone does not define `account`.
+	let (err, report) = project
+		.test_custom(&url, None, |opts| {
+			opts.config = Some(config);
+			opts.schema = vec!["billing".to_string()];
+			opts.no_deps = true;
+		})
+		.await;
+	assert!(err.is_some(), "billing alone has no account table: {report:#}");
+	assert_eq!(case(&report, "modules", "every module's tables exist")["passed"], false);
+}
+
+#[tokio::test]
+async fn an_unknown_module_fails_before_any_suite_runs() {
+	// Resolved before any suite database is created.
+	let url = require_server!();
+	let (project, config) = modules_project();
+	let (err, _) = project
+		.test_custom(&url, None, |opts| {
+			opts.config = Some(config);
+			opts.schema = vec!["ghost".to_string()];
+		})
+		.await;
+	let err = err.unwrap();
+	assert!(err.contains("unknown schema module \"ghost\""), "{err}");
 }

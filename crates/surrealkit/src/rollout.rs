@@ -1111,6 +1111,13 @@ pub struct ManagedEntityRecord {
 
 #[doc(hidden)]
 pub async fn run_baseline(db: &Surreal<Any>, folder: &str, module: &Module) -> Result<()> {
+	if !module.is_default() {
+		bail!(
+			"rollouts operate on the default schema folder ({folder}/schema), not named \
+			 schema module {:?}; use `surrealkit sync` for named modules",
+			module.name()
+		);
+	}
 	run_setup(db, folder).await?;
 	ensure_local_state_dirs(folder)?;
 	if rollout_rows_exist(db).await? {

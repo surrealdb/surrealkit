@@ -12,7 +12,7 @@ The library is useful when you want schema management to happen inside your proc
 
 ```toml
 [dependencies]
-surrealkit = "1.0.0-rc.2"
+surrealkit = "1.0.0"
 ```
 
 ---
@@ -27,7 +27,7 @@ only it needs — `clap`, `inquire`, `rustls` (and its `aws-lc-rs` backend) and
 
 ```toml
 [dependencies]
-surrealkit = { version = "1.0.0-rc.2", default-features = false, features = ["kv-mem"] }
+surrealkit = { version = "1.0.0", default-features = false, features = ["kv-mem"] }
 ```
 
 Storage engines: `kv-mem` (default), `kv-surrealkv`, and `embedded` for both. Remote connections over HTTP need no feature.
@@ -39,7 +39,7 @@ rustls into your tree:
 
 ```toml
 [dependencies]
-surrealkit = { version = "1.0.0-rc.2", default-features = false, features = ["mcp"] }
+surrealkit = { version = "1.0.0", default-features = false, features = ["mcp"] }
 ```
 
 ```rust,ignore
@@ -56,7 +56,7 @@ serve_stdio(SurrealKitMcp::new(config)).await?;
 
 SurrealKit builds against SurrealDB 4.0, so the embedded engines are 4.0. It
 needs a SurrealDB 4.0 or later server, and refuses an older one; use
-1.0.0-beta.8 with 3.x. It needs Rust 1.95.
+1.0.0-beta.8 with 3.x. It needs Rust 1.100.
 
 > You do not need these features to target an embedded engine from a library:
 > cargo unifies features across the dependency graph, so enabling e.g.
@@ -133,7 +133,7 @@ SurrealKit works against an in-process SurrealDB such as `mem://` or `surrealkv:
 
 ```toml
 [dependencies]
-surrealkit = "1.0.0-rc.2"
+surrealkit = "1.0.0"
 surrealdb = { version = "4", features = ["kv-surrealkv"] }
 ```
 
@@ -351,7 +351,7 @@ Rollout::abandon(db, "20260604__add_account").await?;
 
 Seeding is **idempotent**: each file is tracked in the `__seed` table by a content hash, so it runs only on first boot or when its `sql` changes. This makes it safe to call on every startup, so re-running a seed of fixed-id records no longer errors.
 
-[`seed()`](fn@seed) runs `.surql` files from a `seed/` directory (lexicographic order), applying template variables:
+[`seed()`](fn@seed) runs every `.surql` file under a `seed/` directory, subdirectories included, in path order (`seed/a/x.surql` before `seed/b.surql`), applying template variables:
 
 ```rust,no_run
 # use surrealkit::{seed, TemplateVars, Surreal};

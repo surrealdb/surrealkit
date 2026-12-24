@@ -19,6 +19,15 @@ pub struct TestOpts {
 	pub keep_db: bool,
 	/// How each suite's database gets its schema, overriding the config files.
 	pub schema_from: Option<SchemaSource>,
+	/// Schema modules `sync` applies to each suite database, with their dependencies
+	/// unless [`TestOpts::no_deps`]. Empty: every module `surrealkit.toml` declares, else
+	/// the default module, as `surrealkit sync` selects them.
+	pub schema: Vec<String>,
+	/// Apply only the [`TestOpts::schema`] modules, not the modules they depend on.
+	pub no_deps: bool,
+	/// The `surrealkit.toml` declaring the schema modules. `None` looks for one in the
+	/// working directory and its parents.
+	pub config: Option<PathBuf>,
 	/// A command (program and arguments) run against each suite's prepared database, after
 	/// its cases and before the database is removed; empty for none. Besides the parent's
 	/// environment it receives:
@@ -97,6 +106,18 @@ pub struct GlobalTestConfig {
 	pub actors: BTreeMap<String, ActorSpec>,
 	#[serde(default)]
 	pub fixtures: Vec<FixtureSpec>,
+	/// Run once, after the fixtures, before the first case. See [`HookPoint`].
+	#[serde(default)]
+	pub before_all: Vec<FixtureSpec>,
+	/// Run before every case.
+	#[serde(default)]
+	pub before_each: Vec<FixtureSpec>,
+	/// Run after every case, whether it passed or not.
+	#[serde(default)]
+	pub after_each: Vec<FixtureSpec>,
+	/// Run once, after the last case and the `--exec` command.
+	#[serde(default)]
+	pub after_all: Vec<FixtureSpec>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -130,10 +151,27 @@ pub struct SuiteSpec {
 	pub actors: BTreeMap<String, ActorSpec>,
 	#[serde(default)]
 	pub fixtures: Vec<FixtureSpec>,
+	/// Run once, after the fixtures, before the first case. See [`HookPoint`].
+	#[serde(default)]
+	pub before_all: Vec<FixtureSpec>,
+	/// Run before every case.
+	#[serde(default)]
+	pub before_each: Vec<FixtureSpec>,
+	/// Run after every case, whether it passed or not.
+	#[serde(default)]
+	pub after_each: Vec<FixtureSpec>,
+	/// Run once, after the last case and the `--exec` command.
+	#[serde(default)]
+	pub after_all: Vec<FixtureSpec>,
 	#[serde(default)]
 	pub cases: Vec<CaseSpec>,
 }
 
+/// SurrealQL run against a suite's database: a fixture, or a hook.
+///
+/// Exactly one of `sql` and `file` is set. `file` is relative to `tests/` in
+/// `tests/config.toml`, and to the suite file's directory in a suite. `actor`
+/// defaults to `root`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FixtureSpec {
@@ -162,6 +200,12 @@ pub struct ActorSpec {
 	pub params: Option<toml::Value>,
 	pub token: Option<String>,
 	pub token_env: Option<String>,
+	/// For `kind = "token"`: claims to mint a token with, in place of `token`.
+	///
+	/// The token is signed with a key generated for the suite, and `access` names
+	/// the access method it is for, which the suite redefines to verify with that
+	/// key. See [`super::jwt`].
+	pub claims: Option<toml::Value>,
 	#[serde(default)]
 	pub headers: BTreeMap<String, String>,
 }
@@ -527,5 +571,31 @@ action = "select"
 		assert!(toml::from_str::<SuiteSpec>("schema_from = \"migrations\"\n").is_err());
 		assert!(toml::from_str::<GlobalTestConfig>("[rollouts]\nparty = true\n").is_err());
 		assert_eq!(SchemaSource::Both.sources(), &[SchemaSource::Sync, SchemaSource::Rollouts]);
+	}
+}
+
+/// When a hook runs, for reports and error messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookPoint {
+	/// Once per suite, after the fixtures and once every actor is signed in,
+	/// before the first case.
+	BeforeAll,
+	/// Before every case. A failure fails that case, which then does not run.
+	BeforeEach,
+	/// After every case, whether it passed or not. A failure fails that case.
+	AfterEach,
+	/// Once per suite, after the last case and the `--exec` command, whenever
+	/// `before_all` succeeded. A failure is reported as one more failed case.
+	AfterAll,
+}
+
+impl HookPoint {
+	pub fn label(self) -> &'static str {
+		match self {
+			Self::BeforeAll => "before_all",
+			Self::BeforeEach => "before_each",
+			Self::AfterEach => "after_each",
+			Self::AfterAll => "after_all",
+		}
 	}
 }

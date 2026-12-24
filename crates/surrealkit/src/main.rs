@@ -108,7 +108,14 @@ pub struct Cli {
 	#[arg(long, global = true, help_heading = CONNECTION)]
 	pass: Option<String>,
 
-	/// Authentication level: root (default), namespace/ns, or database/db
+	/// Access token (JWT) to authenticate with instead of --user/--pass.
+	///
+	/// Also read from SURREALDB_TOKEN. --auth-level still says what the token is
+	/// for (root by default), which decides how `surrealkit test` isolates suites.
+	#[arg(long, global = true, help_heading = CONNECTION)]
+	token: Option<String>,
+
+	/// Authentication level: root (default), namespace/ns, database/db, or none
 	#[arg(long, global = true, help_heading = CONNECTION)]
 	auth_level: Option<String>,
 
@@ -223,6 +230,10 @@ enum Commands {
 	///
 	/// Each file runs only on first boot or when its content changes (tracked
 	/// in the `__seed` table). Use `--force` to re-run all.
+	///
+	/// Writes to the database `sync` writes to: `--target`, else the ambient
+	/// connection when `--host`/`--ns`/`--db` is given, else the `primary`
+	/// target, else the only declared target, else the ambient connection.
 	Seed {
 		/// Re-run every seed file, ignoring the `__seed` tracking table.
 		#[arg(long)]
@@ -308,7 +319,8 @@ enum Commands {
 	Mcp,
 	/// Introspect the database and generate a typed schema document (JSON).
 	///
-	/// Reads one database: `--target`, else the `primary` target, else the only
+	/// Reads one database: `--target`, else the ambient connection when
+	/// `--host`/`--ns`/`--db` is given, else the `primary` target, else the only
 	/// declared target, else the ambient connection.
 	Typegen {
 		/// Output path (default: `[typegen] json`, else
@@ -508,6 +520,7 @@ fn warn_unused_connection_flags(command: &str, args: &Cli) {
 		|| args.db.is_some()
 		|| args.user.is_some()
 		|| args.pass.is_some()
+		|| args.token.is_some()
 		|| args.auth_level.is_some()
 		|| args.connect_timeout_secs.is_some()
 		|| args.query_timeout_secs.is_some();
@@ -523,6 +536,8 @@ fn warn_unused_connection_flags(command: &str, args: &Cli) {
 /// anything reads connection settings, so no `SURREALDB_*` variable or `.env` file can
 /// reach them. Returns `false` for every other command.
 async fn run_offline(args: &Cli) -> Result<bool> {
+	let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+	let config_path = ProjectConfig::discover(&cwd);
 	let folder =
 		args.folder.clone().unwrap_or_else(|| surrealkit::constants::DEFAULT_ROOT_DIR.to_string());
 	match &args.command {
@@ -535,13 +550,14 @@ async fn run_offline(args: &Cli) -> Result<bool> {
 			allow_experimental,
 		} => {
 			warn_unused_connection_flags("compile", args);
-			let project = ProjectConfig::load(None)?;
+			let project = ProjectConfig::load(config_path.as_deref())?;
 			let modules = select_modules(&project, &args.schema, args.all, args.no_deps)?;
-			let typegen_cfg = surrealkit::variables::load_typegen_config(None)?;
+			let typegen_cfg = &project.typegen;
 			// `sync` and `typegen` write the configured JSON in the configured version; compile
 			// writing v2 there would make the commands overwrite one another.
 			if out.is_none()
-				&& !*stdout && typegen_cfg.json_path()?.is_some()
+				&& !*stdout
+				&& typegen_cfg.json_path()?.is_some()
 				&& typegen_cfg.schema_version()? != surrealkit::typegen::SchemaVersion::V2
 			{
 				anyhow::bail!(
@@ -563,7 +579,7 @@ async fn run_offline(args: &Cli) -> Result<bool> {
 					experimental,
 					// Files and flags only: no SURREALKIT_VAR_* from the environment.
 					vars: TemplateVars {
-						vars: build_project_vars(&raw_vars, None)?,
+						vars: build_project_vars(&raw_vars, config_path.as_deref())?,
 					},
 					expected_engine: typegen_cfg.engine.clone(),
 				},
@@ -573,6 +589,7 @@ async fn run_offline(args: &Cli) -> Result<bool> {
 					pretty: !compact,
 					ts_out: typegen_cfg.typescript_path()?,
 					ts_format: typegen_cfg.format.clone(),
+					ts_table_constants: typegen_cfg.table_constants,
 					strict: !lenient,
 					check: *check,
 					omit_generated_at: true,
@@ -597,7 +614,7 @@ async fn run_offline(args: &Cli) -> Result<bool> {
 			from: Some(from),
 		} => {
 			warn_unused_connection_flags("typegen --from", args);
-			let mut typegen_cfg = surrealkit::variables::load_typegen_config(None)?;
+			let mut typegen_cfg = ProjectConfig::load(config_path.as_deref())?.typegen;
 			if let Some(typescript) = typescript {
 				if surrealkit::variables::is_typescript_file(typescript) {
 					typegen_cfg.filename = None;
@@ -613,6 +630,7 @@ async fn run_offline(args: &Cli) -> Result<bool> {
 					pretty: !compact,
 					ts_out: typegen_cfg.typescript_path()?,
 					ts_format: typegen_cfg.format.clone(),
+					ts_table_constants: typegen_cfg.table_constants,
 					strict: *strict || typegen_cfg.strict,
 					check: *check,
 					omit_generated_at: *no_generated_at || !typegen_cfg.stamps_generated_at(),
@@ -754,6 +772,7 @@ async fn run_mcp(args: &Cli) -> Result<()> {
 		db: args.db.clone(),
 		user: args.user.clone(),
 		pass: args.pass.clone(),
+		token: args.token.clone(),
 		auth_level: args.auth_level.clone(),
 		folder: args.folder.clone(),
 		connect_timeout_secs: args.connect_timeout_secs,
@@ -912,6 +931,8 @@ async fn run(args: Cli) -> Result<i32> {
 	if run_offline(&args).await? {
 		return Ok(0);
 	}
+	let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+	let config_path = ProjectConfig::discover(&cwd);
 	let env = load_env();
 	let overrides = DbOverrides {
 		host: args.host,
@@ -919,6 +940,7 @@ async fn run(args: Cli) -> Result<i32> {
 		db: args.db,
 		user: args.user,
 		pass: args.pass,
+		token: args.token,
 		auth_level: args.auth_level,
 		folder: args.folder,
 		connect_timeout_secs: args.connect_timeout_secs,
@@ -928,18 +950,22 @@ async fn run(args: Cli) -> Result<i32> {
 	let raw_vars: Vec<(String, String)> =
 		args.var.iter().map(|s| parse_var_flag(s)).collect::<anyhow::Result<_>>()?;
 	let template_vars = TemplateVars {
-		vars: build_vars(&raw_vars, env.as_ref().map(DotEnv::all_vars), None)?,
+		vars: build_vars(&raw_vars, env.as_ref().map(DotEnv::all_vars), config_path.as_deref())?,
 	};
 
 	let cfg = DbCfg::from_env(env.as_ref(), &overrides)?;
 	let folder = cfg.folder().to_owned();
-	let project = ProjectConfig::load(None)?;
-	let selection =
-		Selection::resolve(&project, &cfg, &args.schema, &args.target, args.all, args.no_deps)?;
+	let project = ProjectConfig::load(config_path.as_deref())?;
+	let schemas = args.schema;
+	let targets = args.target;
+	let all = args.all;
+	let no_deps = args.no_deps;
+	let keep_going = args.keep_going;
+	let resolve_selection = || Selection::resolve(&project, &cfg, &schemas, &targets, all, no_deps);
 	// Read before `args.command` is moved. Offline commands use it to refuse a
 	// target selection rather than accept one and silently ignore it.
-	let target_selection_used = !args.target.is_empty() || args.all;
-	let schema_selection_used = !args.schema.is_empty();
+	let target_selection_used = !targets.is_empty() || all;
+	let schema_selection_used = !schemas.is_empty();
 
 	match args.command {
 		Commands::Init {
@@ -949,19 +975,23 @@ async fn run(args: Cli) -> Result<i32> {
 			minimal,
 			yes,
 			force,
-		} => templates::run_init(
-			&folder,
-			InitOpts {
-				template,
-				from,
-				feature,
-				minimal,
-				yes,
-				force,
-			},
-		)?,
+		} => {
+			warn_unused_target_selection("init", target_selection_used);
+			templates::run_init(
+				&folder,
+				InitOpts {
+					template,
+					from,
+					feature,
+					minimal,
+					yes,
+					force,
+				},
+			)?;
+		}
 		Commands::Setup => {
-			let db = connect(&cfg).await?;
+			let selection = resolve_selection()?;
+			let db = connect(selection.single_target()?.cfg()).await?;
 			force_setup(&db, &folder).await?;
 		}
 		Commands::Sync {
@@ -974,7 +1004,8 @@ async fn run(args: Cli) -> Result<i32> {
 			allow_empty_prune,
 			allow_all_statements,
 		} => {
-			let typegen_cfg = surrealkit::variables::load_typegen_config(None)?;
+			let selection = resolve_selection()?;
+			let typegen_cfg = &project.typegen;
 			let typegen_ts_out = typegen_cfg.typescript_path()?;
 			let typegen_json_out = typegen_cfg.json_path()?;
 			let typegen_schema_version = typegen_cfg.schema_version()?;
@@ -1048,6 +1079,7 @@ async fn run(args: Cli) -> Result<i32> {
 						module: module.clone(),
 						typegen_ts_out: typegen_ts_out.clone(),
 						typegen_ts_format: typegen_cfg.format.clone(),
+						typegen_ts_table_constants: typegen_cfg.table_constants,
 						typegen_json_out: typegen_json_out.clone(),
 						typegen_strict: typegen_cfg.strict,
 						typegen_omit_generated_at: !typegen_cfg.stamps_generated_at(),
@@ -1069,7 +1101,7 @@ async fn run(args: Cli) -> Result<i32> {
 					// Modules within a target are ordered by dependency, so applying
 					// the rest after one fails would build on a broken base.
 					if failed {
-						if args.keep_going {
+						if keep_going {
 							continue 'targets;
 						}
 						break 'targets;
@@ -1097,151 +1129,178 @@ async fn run(args: Cli) -> Result<i32> {
 		}
 		Commands::Rollout {
 			command,
-		} => match command {
-			RolloutCommands::Baseline => {
-				let db = connect(selection.single_target()?.cfg()).await?;
-				rollout::run_baseline(&db, &folder, selection.single_module()?).await?;
+		} => {
+			if schemas.iter().any(|s| s != surrealkit::module::Module::DEFAULT_NAME) {
+				bail!(
+					"rollouts operate on the default schema folder ({folder}/schema), not named \
+					 schema modules; use `surrealkit sync --schema <NAME>` for named modules"
+				);
 			}
-			RolloutCommands::Plan {
-				name,
-				dry_run,
-				allow_modified,
-			} => {
-				warn_unused_target_selection("rollout plan", target_selection_used);
-				rollout::run_plan(
-					&folder,
-					RolloutPlanOpts {
-						name,
-						dry_run,
-						allow_modified,
-					},
-				)
-				.await?;
-			}
-			RolloutCommands::Start {
-				rollout,
-			} => {
-				let target = selection.single_target()?;
-				let db = connect(target.cfg()).await?;
-				rollout::run_start(
-					&db,
-					&folder,
-					RolloutExecutionOpts {
-						selector: Some(rollout),
-						query_timeout: target.cfg().query_timeout,
-					},
-					&template_vars,
-				)
-				.await?;
-			}
-			RolloutCommands::Complete {
-				rollout,
-			} => {
-				let target = selection.single_target()?;
-				let db = connect(target.cfg()).await?;
-				rollout::run_complete(
-					&db,
-					&folder,
-					RolloutExecutionOpts {
-						selector: Some(rollout),
-						query_timeout: target.cfg().query_timeout,
-					},
-					&template_vars,
-				)
-				.await?;
-			}
-			RolloutCommands::Rollback {
-				rollout,
-			} => {
-				let target = selection.single_target()?;
-				let db = connect(target.cfg()).await?;
-				rollout::run_rollback(
-					&db,
-					&folder,
-					RolloutExecutionOpts {
-						selector: Some(rollout),
-						query_timeout: target.cfg().query_timeout,
-					},
-					&template_vars,
-				)
-				.await?;
-			}
-			RolloutCommands::Status {
-				rollout,
-			} => {
-				// Status makes no rollout changes, so it is the one rollout command
-				// that may fan out across every selected target. It is not free of
-				// writes: like every other command it runs `setup` first, which
-				// scaffolds `<folder>/setup.surql` and applies the metadata DDL.
-				let fan_out = selection.targets().len() > 1;
-				for target in selection.targets() {
-					if fan_out {
-						log::info!("=== target {} ===", target.name());
+			match command {
+				RolloutCommands::Baseline => {
+					let selection = resolve_selection()?;
+					let module = selection.single_module()?;
+					if !module.is_default() {
+						bail!(
+							"rollouts operate on the default schema folder ({folder}/schema), \
+							 not named schema module {:?}; use `surrealkit sync` for named \
+							 modules",
+							module.name()
+						);
 					}
+					let db = connect(selection.single_target()?.cfg()).await?;
+					rollout::run_baseline(&db, &folder, module).await?;
+				}
+				RolloutCommands::Plan {
+					name,
+					dry_run,
+					allow_modified,
+				} => {
+					warn_unused_target_selection("rollout plan", target_selection_used);
+					rollout::run_plan(
+						&folder,
+						RolloutPlanOpts {
+							name,
+							dry_run,
+							allow_modified,
+						},
+					)
+					.await?;
+				}
+				RolloutCommands::Start {
+					rollout,
+				} => {
+					let selection = resolve_selection()?;
+					let target = selection.single_target()?;
 					let db = connect(target.cfg()).await?;
-					rollout::run_status(&db, &folder, rollout.clone()).await?;
+					rollout::run_start(
+						&db,
+						&folder,
+						RolloutExecutionOpts {
+							selector: Some(rollout),
+							query_timeout: target.cfg().query_timeout,
+						},
+						&template_vars,
+					)
+					.await?;
+				}
+				RolloutCommands::Complete {
+					rollout,
+				} => {
+					let selection = resolve_selection()?;
+					let target = selection.single_target()?;
+					let db = connect(target.cfg()).await?;
+					rollout::run_complete(
+						&db,
+						&folder,
+						RolloutExecutionOpts {
+							selector: Some(rollout),
+							query_timeout: target.cfg().query_timeout,
+						},
+						&template_vars,
+					)
+					.await?;
+				}
+				RolloutCommands::Rollback {
+					rollout,
+				} => {
+					let selection = resolve_selection()?;
+					let target = selection.single_target()?;
+					let db = connect(target.cfg()).await?;
+					rollout::run_rollback(
+						&db,
+						&folder,
+						RolloutExecutionOpts {
+							selector: Some(rollout),
+							query_timeout: target.cfg().query_timeout,
+						},
+						&template_vars,
+					)
+					.await?;
+				}
+				RolloutCommands::Status {
+					rollout,
+				} => {
+					let selection = resolve_selection()?;
+					// Status makes no rollout changes, so it is the one rollout command
+					// that may fan out across every selected target. It is not free of
+					// writes: like every other command it runs `setup` first, which
+					// scaffolds `<folder>/setup.surql` and applies the metadata DDL.
+					let fan_out = selection.targets().len() > 1;
+					for target in selection.targets() {
+						if fan_out {
+							log::info!("=== target {} ===", target.name());
+						}
+						let db = connect(target.cfg()).await?;
+						rollout::run_status(&db, &folder, rollout.clone()).await?;
+					}
+				}
+				RolloutCommands::Lint {
+					rollout,
+				} => {
+					warn_unused_target_selection("rollout lint", target_selection_used);
+					rollout::run_lint(&folder, RolloutExecutionOpts::new(rollout)).await?;
+				}
+				RolloutCommands::Up {
+					complete,
+					from,
+					dry_run,
+				} => {
+					let selection = resolve_selection()?;
+					let target = selection.single_target()?;
+					let db = connect(target.cfg()).await?;
+					rollout::run_up(
+						&db,
+						&folder,
+						RolloutUpOpts {
+							complete_newest: complete,
+							from,
+							dry_run,
+							query_timeout: target.cfg().query_timeout,
+							quiet: false,
+						},
+						&template_vars,
+					)
+					.await?;
+				}
+				RolloutCommands::Discard {
+					rollout,
+					keep_snapshots,
+				} => {
+					warn_unused_target_selection("rollout discard", target_selection_used);
+					rollout::run_discard(&folder, &rollout, keep_snapshots)?;
+				}
+				RolloutCommands::Freeze {
+					rollout,
+				} => {
+					warn_unused_target_selection("rollout freeze", target_selection_used);
+					rollout::run_freeze(&folder, &rollout)?;
+				}
+				RolloutCommands::Repair {
+					rollout,
+				} => {
+					let selection = resolve_selection()?;
+					let target = selection.single_target()?;
+					let db = connect(target.cfg()).await?;
+					rollout::run_repair(
+						&db,
+						&folder,
+						RolloutExecutionOpts {
+							selector: Some(rollout),
+							query_timeout: target.cfg().query_timeout,
+						},
+					)
+					.await?;
 				}
 			}
-			RolloutCommands::Lint {
-				rollout,
-			} => {
-				warn_unused_target_selection("rollout lint", target_selection_used);
-				rollout::run_lint(&folder, RolloutExecutionOpts::new(rollout)).await?;
-			}
-			RolloutCommands::Up {
-				complete,
-				from,
-				dry_run,
-			} => {
-				let target = selection.single_target()?;
-				let db = connect(target.cfg()).await?;
-				rollout::run_up(
-					&db,
-					&folder,
-					RolloutUpOpts {
-						complete_newest: complete,
-						from,
-						dry_run,
-						query_timeout: target.cfg().query_timeout,
-						quiet: false,
-					},
-					&template_vars,
-				)
-				.await?;
-			}
-			RolloutCommands::Discard {
-				rollout,
-				keep_snapshots,
-			} => {
-				warn_unused_target_selection("rollout discard", target_selection_used);
-				rollout::run_discard(&folder, &rollout, keep_snapshots)?;
-			}
-			RolloutCommands::Freeze {
-				rollout,
-			} => {
-				warn_unused_target_selection("rollout freeze", target_selection_used);
-				rollout::run_freeze(&folder, &rollout)?;
-			}
-			RolloutCommands::Repair {
-				rollout,
-			} => {
-				let target = selection.single_target()?;
-				let db = connect(target.cfg()).await?;
-				rollout::run_repair(
-					&db,
-					&folder,
-					RolloutExecutionOpts {
-						selector: Some(rollout),
-						query_timeout: target.cfg().query_timeout,
-					},
-				)
-				.await?;
-			}
-		},
+		}
 		Commands::Seed {
 			force,
 		} => {
-			let db = connect(&cfg).await?;
+			// The same database `sync` writes the schema to, so a project's schema
+			// and its seed data never land in two different places.
+			let selection = resolve_selection()?;
+			let db = connect(selection.single_target()?.cfg()).await?;
 			surrealkit::Seed::from_dir(folder.clone())
 				.vars(template_vars)
 				.force(force)
@@ -1249,12 +1308,14 @@ async fn run(args: Cli) -> Result<i32> {
 				.await?;
 		}
 		Commands::Status => {
-			let db = connect(&cfg).await?;
+			let selection = resolve_selection()?;
+			let db = connect(selection.single_target()?.cfg()).await?;
 			rollout::run_status(&db, &folder, None).await?;
 		}
 		Commands::Compat {
 			command,
 		} => {
+			let selection = resolve_selection()?;
 			let db = connect(selection.single_target()?.cfg()).await?;
 			match command {
 				CompatCommands::Status => surrealkit::compat::run_compat_status(&db).await?,
@@ -1279,7 +1340,8 @@ async fn run(args: Cli) -> Result<i32> {
 		Commands::Apply {
 			path,
 		} => {
-			let db = connect(&cfg).await?;
+			let selection = resolve_selection()?;
+			let db = connect(selection.single_target()?.cfg()).await?;
 			let sql = std::fs::read_to_string(&path)?;
 			let sql = template_vars.apply(&sql)?;
 			exec_surql(&db, &sql).await?;
@@ -1301,6 +1363,7 @@ async fn run(args: Cli) -> Result<i32> {
 			exec,
 			exec_root_token,
 		} => {
+			warn_unused_target_selection("test", target_selection_used);
 			let exec: Vec<String> = match exec {
 				Some(cmd) => {
 					let argv: Vec<String> = cmd.split_whitespace().map(str::to_string).collect();
@@ -1336,6 +1399,9 @@ async fn run(args: Cli) -> Result<i32> {
 					schema_from,
 					exec,
 					exec_root_token,
+					schema: schemas,
+					no_deps,
+					config: config_path,
 				},
 				template_vars,
 				&overrides,
@@ -1356,7 +1422,7 @@ async fn run(args: Cli) -> Result<i32> {
 			no_generated_at,
 			from: _,
 		} => {
-			let mut typegen_cfg = surrealkit::variables::load_typegen_config(None)?;
+			let mut typegen_cfg = project.typegen.clone();
 			if let Some(typescript) = typescript {
 				// A file on the command line wins outright; a directory still takes
 				// the configured file name.
@@ -1367,15 +1433,23 @@ async fn run(args: Cli) -> Result<i32> {
 			}
 			let ts_out = typegen_cfg.typescript_path()?;
 			let json_out = typegen_cfg.json_path()?;
+			let schema_version = typegen_cfg.schema_version()?;
+			let emitters = typegen_cfg.emitters()?;
+			let acknowledge = typegen_cfg.acknowledgements()?;
+			let strict = strict || typegen_cfg.strict;
+			let omit_generated_at = no_generated_at || !typegen_cfg.stamps_generated_at();
+			let selection = resolve_selection()?;
 			let target = selection.typegen_target(schema_selection_used)?;
 			let db = connect(target.cfg()).await?;
-			if json {
+			if json && !check {
 				// The schema document is this command's data, so under --json it
 				// is what stdout carries, as with --stdout, and no file is written.
 				// It is the configured version, as `typegen` would have written.
-				let rendered = match typegen_cfg.schema_version()? {
+				let rendered = match schema_version {
 					surrealkit::typegen::SchemaVersion::V2 => {
-						let doc = surrealkit::typegen::generate_v2(&db).await?;
+						let doc =
+							surrealkit::typegen::generate_v2_checked(&db, strict, &acknowledge)
+								.await?;
 						if compact {
 							serde_json::to_string(&doc)?
 						} else {
@@ -1383,7 +1457,13 @@ async fn run(args: Cli) -> Result<i32> {
 						}
 					}
 					surrealkit::typegen::SchemaVersion::V1 => {
-						let doc = surrealkit::generate(&db).await?;
+						let doc = surrealkit::typegen::generate_v1_checked(
+							&db,
+							strict,
+							&acknowledge,
+							omit_generated_at,
+						)
+						.await?;
 						if compact {
 							serde_json::to_string(&doc)?
 						} else {
@@ -1403,12 +1483,13 @@ async fn run(args: Cli) -> Result<i32> {
 					pretty: !compact,
 					ts_out,
 					ts_format: typegen_cfg.format.clone(),
-					strict: strict || typegen_cfg.strict,
+					ts_table_constants: typegen_cfg.table_constants,
+					strict,
 					check,
-					omit_generated_at: no_generated_at || !typegen_cfg.stamps_generated_at(),
-					schema_version: typegen_cfg.schema_version()?,
-					emitters: typegen_cfg.emitters()?,
-					acknowledge: typegen_cfg.acknowledgements()?,
+					omit_generated_at,
+					schema_version,
+					emitters,
+					acknowledge,
 					emitter_failures_fatal: false,
 				},
 			)

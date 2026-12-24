@@ -25,7 +25,7 @@ use std::sync::Mutex;
 
 use surrealdb::engine::any::connect as surreal_connect;
 use surrealdb::opt::Config;
-use surrealdb::opt::auth::Root;
+use surrealdb::opt::auth::{Database, Root};
 use surrealdb::opt::capabilities::Capabilities;
 use surrealkit::config::{AuthLevel, DbCfg, DbOverrides};
 use surrealkit::connect;
@@ -85,6 +85,17 @@ async fn root_conn(url: &str, scope: &str) -> surrealdb::Surreal<surrealdb::engi
 }
 
 fn make_cfg(url: &str, scope: &str, auth_level: AuthLevel, user: &str, pass: &str) -> DbCfg {
+	make_cfg_with_token(url, scope, auth_level, user, pass, None)
+}
+
+fn make_cfg_with_token(
+	url: &str,
+	scope: &str,
+	auth_level: AuthLevel,
+	user: &str,
+	pass: &str,
+	token: Option<String>,
+) -> DbCfg {
 	DbCfg::from_env(
 		None,
 		&DbOverrides {
@@ -93,6 +104,7 @@ fn make_cfg(url: &str, scope: &str, auth_level: AuthLevel, user: &str, pass: &st
 			db: Some(scope.into()),
 			user: Some(user.into()),
 			pass: Some(pass.into()),
+			token,
 			auth_level: Some(
 				match auth_level {
 					AuthLevel::Root => "root",
@@ -247,6 +259,71 @@ async fn connect_database_auth() {
 }
 
 #[tokio::test]
+async fn connect_with_a_database_token() {
+	let Some(url) = server_url() else {
+		eprintln!("SKIP: set SURREALKIT_AUTH_TEST_URL to run connect() auth tests");
+		return;
+	};
+
+	let scope = scope("connect_with_a_database_token");
+	let scope = scope.as_str();
+	let _server = SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+	// Mint a database token the way a deployment would: sign in once, keep the JWT.
+	let root = root_conn(&url, scope).await;
+	root.query("DEFINE USER OVERWRITE tok_user ON DATABASE PASSWORD 'tok_pass' ROLES EDITOR;")
+		.await
+		.expect("define db user")
+		.check()
+		.expect("check");
+	let minting = surreal_connect((url.as_str(), Config::new())).await.expect("connect");
+	let token = minting
+		.signin(Database {
+			namespace: scope.into(),
+			database: scope.into(),
+			username: "tok_user".into(),
+			password: "tok_pass".into(),
+		})
+		.await
+		.expect("db signin")
+		.access
+		.as_insecure_token()
+		.to_string();
+
+	// The username and password are wrong on purpose: the token must be what signs in.
+	let cfg = make_cfg_with_token(&url, scope, AuthLevel::Database, "nobody", "wrong", Some(token));
+	let db = connect(&cfg).await.expect("token connect");
+	db.query("CREATE tok_probe:1; SELECT * FROM tok_probe;")
+		.await
+		.expect("query")
+		.check()
+		.expect("an EDITOR token can write");
+}
+
+#[tokio::test]
+async fn connect_with_an_invalid_token_fails() {
+	let Some(url) = server_url() else {
+		eprintln!("SKIP: set SURREALKIT_AUTH_TEST_URL to run connect() auth tests");
+		return;
+	};
+	let scope = scope("connect_with_an_invalid_token_fails");
+	let _server = SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+	let (root_user, root_pass) = root_credentials();
+	// Valid root credentials alongside a bad token: the token is used, so this fails.
+	let cfg = make_cfg_with_token(
+		&url,
+		&scope,
+		AuthLevel::Root,
+		&root_user,
+		&root_pass,
+		Some("not.a.jwt".into()),
+	);
+	let err = connect(&cfg).await.expect_err("a bad token must not fall back to user/pass");
+	assert!(err.to_string().contains("token authentication failed"), "unexpected error: {err:#}");
+}
+
+#[tokio::test]
 async fn connect_namespace_auth_wrong_password_fails() {
 	let Some(url) = server_url() else {
 		eprintln!("SKIP: set SURREALKIT_AUTH_TEST_URL to run connect() auth tests");
@@ -325,6 +402,9 @@ async fn test_runner_rejects_database_auth_level() {
 		schema_from: None,
 		exec: Vec::new(),
 		exec_root_token: false,
+		schema: Vec::new(),
+		no_deps: false,
+		config: None,
 	};
 	let err = run_test(None, opts, TemplateVars::default(), &overrides)
 		.await

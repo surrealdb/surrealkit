@@ -51,38 +51,50 @@ pub fn safe_join(base: &Path, relative: &str) -> Result<PathBuf> {
 	let base = base
 		.canonicalize()
 		.map_err(|e| anyhow::anyhow!("resolving base directory {}: {e}", base.display()))?;
-	let joined = base.join(rel);
+	let clean: PathBuf = rel.components().filter(|c| !matches!(c, Component::CurDir)).collect();
+	let joined = base.join(&clean);
 
-	// Canonicalise as much of the path as exists, so a not-yet-created file is
-	// still checked against its real parent directory.
-	let (probe, tail) = match joined.canonicalize() {
-		Ok(resolved) => (resolved, None),
-		Err(_) => {
-			let parent = joined
-				.parent()
-				.ok_or_else(|| anyhow::anyhow!("path {relative:?} has no parent"))?;
-			let resolved = parent
-				.canonicalize()
-				.map_err(|e| anyhow::anyhow!("resolving {}: {e}", parent.display()))?;
-			let name = joined
-				.file_name()
-				.ok_or_else(|| anyhow::anyhow!("path {relative:?} has no final component"))?;
-			(resolved, Some(name.to_owned()))
+	// Canonicalise the deepest existing prefix so a not-yet-created file or
+	// subdirectory is still checked against its real ancestor on disk.
+	let mut existing = joined.as_path();
+	let mut tail: Vec<std::ffi::OsString> = Vec::new();
+	let resolved_prefix = loop {
+		match existing.canonicalize() {
+			Ok(resolved) => break resolved,
+			Err(err) if existing == base => {
+				return Err(anyhow::anyhow!("resolving {}: {err}", existing.display()));
+			}
+			Err(_) => {
+				if std::fs::symlink_metadata(existing).is_ok() {
+					bail!(
+						"path {relative:?} points through an unresolved symlink {}",
+						existing.display()
+					);
+				}
+				let name = existing
+					.file_name()
+					.ok_or_else(|| anyhow::anyhow!("path {relative:?} has no final component"))?;
+				tail.push(name.to_owned());
+				existing = existing
+					.parent()
+					.ok_or_else(|| anyhow::anyhow!("path {relative:?} has no parent"))?;
+			}
 		}
 	};
 
-	if !probe.starts_with(&base) {
+	if !resolved_prefix.starts_with(&base) {
 		bail!(
 			"path {relative:?} resolves to {}, which is outside {}",
-			probe.display(),
+			resolved_prefix.display(),
 			base.display()
 		);
 	}
 
-	Ok(match tail {
-		Some(name) => probe.join(name),
-		None => probe,
-	})
+	let mut out = resolved_prefix;
+	for segment in tail.into_iter().rev() {
+		out.push(segment);
+	}
+	Ok(out)
 }
 
 #[cfg(test)]
@@ -158,5 +170,12 @@ mod tests {
 	fn a_leading_current_dir_is_fine() {
 		let dir = base();
 		assert!(safe_join(dir.path(), "./rollouts/ok.toml").is_ok());
+	}
+
+	#[test]
+	fn nested_nonexistent_subdirectories_resolve() {
+		let dir = base();
+		let got = safe_join(dir.path(), "nested/sub/new.toml").expect("should resolve");
+		assert!(got.ends_with("nested/sub/new.toml"), "got {}", got.display());
 	}
 }

@@ -5417,11 +5417,13 @@ dependencies = [
 
 [[package]]
 name = "surrealkit"
-version = "1.0.0-rc.2"
+version = "1.0.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
  "hex",
+ "hmac 0.12.1",
  "indoc",
  "inquire",
  "insta",
@@ -5449,7 +5451,7 @@ dependencies = [
 
 [[package]]
 name = "surrealkit-macros"
-version = "1.0.0-rc.2"
+version = "1.0.0"
 dependencies = [
  "proc-macro2",
  "quote",
