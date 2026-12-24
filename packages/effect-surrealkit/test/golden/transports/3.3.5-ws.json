@@ -1,7 +1,7 @@
 {
-	"sdk": "2.2.2",
-	"engine": "4.0.1",
-	"transport": "embedded",
+	"sdk": "3.0.0-alpha.14",
+	"engine": "3.3.5",
+	"transport": "ws",
 	"signedZero": {
 		"checkedBinding": "refused before dispatch",
 		"unsafeBinding": "returned -0",

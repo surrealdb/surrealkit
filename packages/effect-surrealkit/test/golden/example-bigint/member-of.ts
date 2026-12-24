@@ -36,8 +36,8 @@ export type MemberOfVisibleEncoded = typeof MemberOfVisible.Encoded;
 
 /** Input for `CREATE member_of CONTENT` / `INSERT`. The record id is an operation argument. */
 export const MemberOfCreate = Schema.Struct({
-	role: Schema.optionalKey(MemberOfFields.role),
-	since: Schema.optionalKey(MemberOfFields.since),
+	role: SurrealSchema.createKey(MemberOfFields.role),
+	since: SurrealSchema.createKey(MemberOfFields.since),
 });
 export type MemberOfCreate = typeof MemberOfCreate.Type;
 export type MemberOfCreateEncoded = typeof MemberOfCreate.Encoded;

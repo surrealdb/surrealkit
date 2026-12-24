@@ -5,8 +5,6 @@ import {
 	readFileSync,
 	writeFileSync,
 } from 'node:fs';
-import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
 import { inspect } from 'node:util';
 
 import { Cause, Effect, Exit, Result, Schema, Stream } from 'effect';
@@ -16,8 +14,6 @@ import {
 	Duration,
 	GeometryPoint,
 	RecordId,
-	UnavailableFeatureError,
-	UnsupportedFeatureError,
 	Uuid,
 } from 'surrealdb';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -32,6 +28,7 @@ import {
 	StatementUnsupported,
 	timed,
 } from '../src/client/index.js';
+import { isUnsupported } from '../src/client/internal/classify.js';
 import {
 	type SlotAnswer,
 	sdkTransport,
@@ -48,6 +45,7 @@ import {
 	liveQueries,
 	startEngine,
 } from './engine.js';
+import { sdkVersion } from './sdk-version.js';
 
 const read = make({
 	name: 'matrix read',
@@ -124,18 +122,6 @@ const readJson = (file: URL): unknown => JSON.parse(readFileSync(file, 'utf8'));
 const readMatrix = Schema.decodeUnknownSync(matrix, {
 	onExcessProperty: 'error',
 });
-const sdkVersion = () => {
-	const entry = pathToFileURL(
-		createRequire(import.meta.url).resolve('surrealdb'),
-	);
-	return Schema.decodeUnknownSync(
-		Schema.Struct({
-			name: Schema.Literal('surrealdb'),
-			version: Schema.String,
-		}),
-	)(readJson(new URL('../package.json', entry))).version;
-};
-
 const observe = (engine: Engine) => {
 	const sdk = sdkTransport(engine.db);
 	const counts = { requests: 0, attempts: 0, serverTiming: false };
@@ -190,11 +176,7 @@ const observe = (engine: Engine) => {
 							};
 						} catch (cause) {
 							// The SDK detects missing interactive support locally, before sending begin.
-							if (
-								cause instanceof UnsupportedFeatureError ||
-								cause instanceof UnavailableFeatureError
-							)
-								counts.requests--;
+							if (isUnsupported(cause)) counts.requests--;
 							throw cause;
 						}
 					},
@@ -513,7 +495,11 @@ it('README transport table matches every committed golden', () => {
 	);
 	expect(files).toEqual(
 		expect.arrayContaining([
-			'4.0.1-embedded.json',
+			'4.0.2-embedded.json',
+			'4.0.2-ws.json',
+			'4.0.2-http.json',
+			'3.3.5-ws.json',
+			'3.3.5-http.json',
 			'3.3.4-ws.json',
 			'3.3.4-http.json',
 		]),
@@ -521,6 +507,7 @@ it('README transport table matches every committed golden', () => {
 	const goldens = files.map((file) => {
 		const golden = readMatrix(readJson(new URL(file, directory)));
 		expect(file).toBe(`${golden.engine}-${golden.transport}.json`);
+		expect(golden.sdk).toBe(sdkVersion());
 		return golden;
 	});
 	const order = { embedded: 0, ws: 1, http: 2 } as const;

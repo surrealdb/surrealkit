@@ -1,6 +1,6 @@
 import { setImmediate } from 'node:timers/promises';
 import { Effect, Fiber, Option, Schema, Stream } from 'effect';
-import { NotAllowedError, RecordId } from 'surrealdb';
+import { RecordId, SurrealNotAllowedError } from 'surrealdb';
 import { expect, it } from 'vitest';
 
 import { makeWith } from '../src/client/client.js';
@@ -124,10 +124,7 @@ it.each([
 				expect(readValues).toEqual(blockedRead === 1 ? [0] : [0, 1]);
 				expect(concurrentReads).toBe(1);
 				finishRefresh.release();
-				const fresh = yield* Effect.repeat(next, {
-					until: (state) =>
-						state._tag === 'Current' && state.value[0]?.n === 2,
-				});
+				const fresh = yield* next;
 				expect(fresh).toEqual(current(2));
 				expect(
 					yield* next.pipe(Effect.timeoutOption('50 millis')),
@@ -215,9 +212,10 @@ it('clears a previously visible snapshot on a structured server session-expiry r
 		},
 		collect: async () => {
 			if (read) {
-				throw new NotAllowedError({
-					kind: 'NotAllowed',
+				throw new SurrealNotAllowedError({
+					code: -32000,
 					message: 'fixture session expired',
+					statement: undefined,
 					details: {
 						kind: 'Auth',
 						details: { kind: 'SessionExpired' },

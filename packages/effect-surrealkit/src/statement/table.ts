@@ -40,6 +40,12 @@ export interface PureTable {
 	readonly name: string;
 	readonly schemafull?: boolean;
 	readonly id: Codec;
+	/** The names of the parts of the record id, in order, when it names them. */
+	readonly idParts?: ReadonlyArray<string>;
+	/** Read-only mirrors by field name. Absent when none is proven. */
+	readonly idAliases?: Readonly<
+		Record<string, import('../table.js').IdAlias>
+	>;
 	readonly select: RowCodecIn;
 	/** The row as a session reads it when field permissions may hide fields. */
 	readonly visible?: RowCodecIn;
@@ -261,7 +267,7 @@ export function readAs(
  *
  * @internal
  */
-export const tableName = (table: PureTable): string =>
+export const tableName = (table: Pick<PureTable, 'name'>): string =>
 	/[⟩\\]/u.test(table.name)
 		? `\`${table.name.replace(/[\\`]/gu, (char) => `\\${char}`)}\``
 		: `⟨${table.name}⟩`;

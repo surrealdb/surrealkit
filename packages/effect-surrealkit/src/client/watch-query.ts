@@ -9,8 +9,8 @@ import type {
 } from '../statement/statement.js';
 import type { Client, InputOf } from './client.js';
 import {
+	LiveQueryClosed,
 	type StatementError,
-	StatementRequestError,
 	StatementScopeError,
 	StatementUnsupported,
 	WatchQueryClosed,
@@ -19,7 +19,7 @@ import {
 	causedBy,
 	isAuthenticationFailure,
 	isClosedSession,
-	requestErrorText,
+	makeRequestError,
 } from './internal/classify.js';
 import type {
 	Signal,
@@ -89,6 +89,7 @@ const closed = (statement: string, reason: WatchQueryClosed['reason']) =>
 			authentication:
 				'the observer session authentication failed or was invalidated',
 			'source-overflow': 'a live source reported notification overflow',
+			'source-gap': 'a live source reported a notification gap',
 		}[reason],
 	});
 
@@ -102,13 +103,28 @@ const intervalOf = (input: Duration.Input) => {
 const watchFailure = <E>(name: string, error: E): E | WatchQueryClosed => {
 	if (isAuthenticationFailure(error)) return closed(name, 'authentication');
 	if (isClosedSession(error)) return closed(name, 'session-closed');
-	if (causedBy(error, (cause) => cause.name === 'LiveQueryOverflowError'))
+	if (error instanceof LiveQueryClosed && error.reason === 'gap')
+		return closed(name, 'source-gap');
+	if (
+		(error instanceof LiveQueryClosed && error.reason === 'overflow') ||
+		causedBy(error, (cause) => cause.name === 'LiveQueryOverflowError')
+	)
 		return closed(name, 'source-overflow');
 	return error;
 };
 
-const sessionIsValid = (transport: Transport) =>
-	transport.isWatchSessionValid?.() !== false;
+/** How long a source lost with its connection waits for the connection's own event. */
+const lossGrace = Duration.seconds(5);
+
+/** A source whose connection dropped: the connection's events say whether it comes back. */
+const lostWithConnection = (error: unknown) =>
+	error instanceof LiveQueryClosed && error.reason === 'disconnected';
+
+const sessionIsValid = (transport: Transport): Effect.Effect<boolean> => {
+	const check = transport.isWatchSessionValid;
+	if (check === undefined) return Effect.succeed(true);
+	return Effect.promise(() => Promise.resolve(check()).catch(() => true));
+};
 
 const notificationFailure = (name: string, cause: unknown) => {
 	const error = watchFailure(name, cause);
@@ -131,6 +147,8 @@ const newConnectionController = () =>
 	).AbortController();
 
 interface Generation {
+	/** An event invalidates both a read in flight and any snapshot waiting for a reader. */
+	revision: number;
 	/** Stop refreshes and retire registrations, even if the next connection is already ready. */
 	readonly ended: Deferred.Deferred<void>;
 	/** Only abort a pending registration when its owning connection has gone. */
@@ -143,6 +161,7 @@ type QueuedState<A> =
 			readonly _tag: 'Current';
 			readonly value: A;
 			readonly generation: Generation;
+			readonly revision: number;
 	  };
 
 const maintain = <A, E>(
@@ -165,14 +184,18 @@ const maintain = <A, E>(
 				LiveError | WatchQueryClosed
 			>();
 			const markDirty = () => Queue.offerUnsafe(dirty, undefined);
-			const invalidate = Effect.sync(markDirty);
+			const invalidate = Effect.sync(() => {
+				generation.revision++;
+				markDirty();
+			});
 			yield* Effect.forkScoped(
 				Effect.forever(
 					Effect.sleep(interval).pipe(
-						Effect.andThen(
+						Effect.andThen(sessionIsValid(transport)),
+						Effect.andThen((valid) =>
 							Effect.sync(() => {
 								// A child can close without emitting an SDK event, even while a read is blocked.
-								if (sessionIsValid(transport)) markDirty();
+								if (valid) markDirty();
 								else onFailure(closed(name, 'session-closed'));
 							}),
 						),
@@ -187,12 +210,7 @@ const maintain = <A, E>(
 					if (verify !== undefined) {
 						const verified = yield* Effect.tryPromise({
 							try: verify,
-							catch: (cause) =>
-								new StatementRequestError({
-									statement: name,
-									message: requestErrorText(cause),
-									cause,
-								}),
+							catch: (cause) => makeRequestError(name, cause),
 						});
 						if (!verified)
 							return yield* Effect.fail(
@@ -228,16 +246,22 @@ const maintain = <A, E>(
 					// Notifications from acquisition are covered by the first read.
 					yield* Queue.poll(dirty);
 					yield* Effect.forever(
-						Effect.suspend<A, E | WatchQueryClosed, never>(() =>
-							sessionIsValid(transport)
-								? read
-								: Effect.fail(closed(name, 'session-closed')),
-						).pipe(
-							Effect.tap((value) =>
-								Effect.sync(() => publish(value)),
-							),
-							Effect.andThen(Queue.take(dirty)),
-						),
+						Effect.gen(function* () {
+							if (!(yield* sessionIsValid(transport)))
+								return yield* Effect.fail(
+									closed(name, 'session-closed'),
+								);
+							const revision = generation.revision;
+							const value = yield* read;
+							if (!(yield* sessionIsValid(transport)))
+								return yield* Effect.fail(
+									closed(name, 'session-closed'),
+								);
+							// Timer wakeups request another read but do not invalidate a slow one.
+							if (revision === generation.revision)
+								publish(value);
+							yield* Queue.take(dirty);
+						}),
 					);
 				}),
 			).pipe(
@@ -297,6 +321,7 @@ const observer = <A, E>(
 			status = event;
 			if (event === 'connected') {
 				generation = {
+					revision: 0,
 					ended: Deferred.makeUnsafe(),
 					connection: newConnectionController(),
 				};
@@ -329,6 +354,7 @@ const observer = <A, E>(
 					if (active === undefined)
 						return yield* Queue.take(lifecycle);
 					supervised = active;
+					let lost = false;
 					yield* Effect.raceFirst(
 						Deferred.await(active.ended),
 						maintain(
@@ -340,16 +366,13 @@ const observer = <A, E>(
 							active,
 							(value) => {
 								if (generation !== active || finished) return;
-								if (!sessionIsValid(transport)) {
-									notify('session-closed');
-									return;
-								}
 								currentPublished = true;
 								stale = false;
 								Queue.offerUnsafe(output, {
 									_tag: 'Current',
 									value,
 									generation: active,
+									revision: active.revision,
 								});
 							},
 							(error) => {
@@ -359,6 +382,7 @@ const observer = <A, E>(
 									error.reason === 'session-closed'
 								)
 									notify('session-closed');
+								else if (lostWithConnection(error)) lost = true;
 								else fail(Cause.fail(error));
 							},
 						),
@@ -369,9 +393,32 @@ const observer = <A, E>(
 							}),
 						),
 						Effect.catchCause((cause) =>
-							generation === active
-								? Effect.failCause(cause)
-								: Effect.void,
+							generation !== active
+								? Effect.void
+								: !lost
+									? Effect.failCause(cause)
+									: // A source can end before the connection reports its drop. A
+										// drop ends the generation (Stale, then a fresh one); without
+										// one in time, the loss is final.
+										Effect.raceFirst(
+											Deferred.await(active.ended),
+											Effect.sleep(
+												Duration.min(
+													interval,
+													lossGrace,
+												),
+											),
+										).pipe(
+											Effect.andThen(
+												Effect.suspend(() =>
+													generation === active
+														? Effect.failCause(
+																cause,
+															)
+														: Effect.void,
+												),
+											),
+										),
 						),
 					);
 				}),
@@ -388,15 +435,22 @@ const observer = <A, E>(
 		> =>
 			Effect.suspend(() => {
 				if (state._tag === 'Stale') return Effect.succeed(state);
-				if (state.generation === generation && !finished) {
-					if (sessionIsValid(transport))
-						return Effect.succeed({
+				const next = Queue.take(output).pipe(Effect.flatMap(emit));
+				const current = () =>
+					state.generation === generation &&
+					state.revision === generation.revision &&
+					!finished;
+				if (!current()) return next;
+				// A snapshot read before its session closed is not delivered.
+				return Effect.flatMap(sessionIsValid(transport), (valid) => {
+					if (!valid) notify('session-closed');
+					else if (current())
+						return Effect.succeed<WatchQueryState<A>>({
 							_tag: 'Current',
 							value: state.value,
 						});
-					notify('session-closed');
-				}
-				return Queue.take(output).pipe(Effect.flatMap(emit));
+					return next;
+				});
 			});
 		const states = Stream.fromEffectRepeat(
 			Queue.take(output).pipe(Effect.flatMap(emit)),

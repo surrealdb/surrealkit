@@ -168,6 +168,7 @@ const someOf = (codec: Codec): Codec => noneMember(codec) ?? codec;
 const rowWrappers: ReadonlySet<string> = new Set([
 	'effect-surrealkit/NoneAsAbsent',
 	'effect-surrealkit/ProjectedRow',
+	'effect-surrealkit/ExactInput',
 ]);
 
 const representationOf = (ast: SchemaAST.AST): string | undefined => {

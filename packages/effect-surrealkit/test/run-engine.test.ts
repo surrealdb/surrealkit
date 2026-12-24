@@ -22,26 +22,9 @@ describe.skipIf(!engineConfigured)(
 	'run compatibility on a disposable engine',
 	() => {
 		let engine: Engine;
-		let retryChecks = 0;
 
 		beforeAll(async () => {
-			engine = await startEngine({
-				retry: {
-					attempts: 2,
-					retryDelay: 1,
-					retryDelayJitter: 0,
-					retryable: (error) => {
-						if (
-							!(error instanceof Error) ||
-							error.message !== 'An error occurred: retry probe'
-						) {
-							return false;
-						}
-						retryChecks++;
-						return true;
-					},
-				},
-			});
+			engine = await startEngine();
 			console.log(
 				`[effect-surrealkit] run: ${engine.mode} engine ${engine.version}`,
 			);
@@ -137,7 +120,7 @@ describe.skipIf(!engineConfigured)(
 			});
 			expect(slots[2]).toMatchObject({
 				error: {
-					kind: 'Thrown',
+					_tag: 'SurrealThrownError',
 					message: 'An error occurred: real failure',
 				},
 			});
@@ -160,7 +143,7 @@ describe.skipIf(!engineConfigured)(
 			).toEqual([0]);
 		});
 
-		it('honors the SDK connection retry policy without a client retry option', async () => {
+		it('sends a failed request once: the 3.0 SDK has no retry policy of its own', async () => {
 			await engine.db.query('CREATE ONLY request_test:retry SET n = 0;');
 			const statement = make({
 				name: 'connection retry',
@@ -179,12 +162,11 @@ describe.skipIf(!engineConfigured)(
 				statement: statement.name,
 				reason: 'retry probe',
 			});
-			expect(retryChecks).toBe(3);
 			expect(
 				await engine.db.query(
 					'SELECT VALUE n FROM ONLY request_test:retry;',
 				),
-			).toEqual([3]);
+			).toEqual([1]);
 		});
 	},
 );

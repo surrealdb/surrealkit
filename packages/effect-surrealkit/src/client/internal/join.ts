@@ -9,6 +9,7 @@ import {
 	assertBindingName,
 } from '../../statement/statement.js';
 import { StatementScopeError } from '../errors.js';
+import { earlyReturn } from './early-return.js';
 import type { Request, RequestPart } from './transport.js';
 
 interface Entry<B> {
@@ -144,6 +145,24 @@ export const joinWith = <E>(
 					new StatementScopeError({
 						statement: own.name,
 						message: `\`${own.name}\` writes its own BEGIN, COMMIT or CANCEL, so it cannot run inside a transaction; run it on its own`,
+					}),
+				);
+		}
+		const wrapped = options.wrap !== undefined;
+		if (wrapped || options.mode === 'atomic') {
+			const unsafe = statements.find(({ statement }, index) =>
+				earlyReturn(
+					statement.sql,
+					wrapped,
+					!wrapped && index + 1 < statements.length,
+				),
+			);
+			if (unsafe !== undefined)
+				return yield* Effect.fail(
+					new StatementScopeError({
+						statement: unsafe.statement.name,
+						message:
+							'Cannot establish that RETURN leaves all later statements reachable in this transaction. Use a bare branch value instead.',
 					}),
 				);
 		}

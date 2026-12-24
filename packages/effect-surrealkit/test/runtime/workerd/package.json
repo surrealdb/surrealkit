@@ -1,0 +1,7 @@
+{
+	"name": "effect-surrealkit-workerd-tests",
+	"private": true,
+	"devDependencies": {
+		"@cloudflare/workerd-linux-64": "1.20261128.1"
+	}
+}

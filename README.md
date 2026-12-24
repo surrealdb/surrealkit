@@ -28,6 +28,31 @@ Prebuilt binaries are published for:
 - **macOS**: `aarch64-apple-darwin` (Apple Silicon), `x86_64-apple-darwin` (Intel)
 - **Windows**: `x86_64-pc-windows-msvc`
 
+### Installing 1.0.0-rc.13
+
+The commands above install the upstream release. Build this fork's CLI
+from its source tag with the locked dependencies. See the
+[streaming and generation changes](MIGRATING.md#30-streaming-and-generated-peers-100-rc11).
+
+```sh
+cargo install --git https://github.com/benpsnyder/surrealkit --tag surrealkit-1.0.0-rc.13 --locked surrealkit
+surrealkit --version
+```
+
+- It needs **Rust 1.95 or later** (`rust-version` in `Cargo.toml`). `cargo
+  install --git` does not read the repository's `rust-toolchain.toml`, so the
+  toolchain that is active where you run it decides, and an older one is
+  refused (`it requires rustc 1.95 or newer`). With rustup, `cargo +1.95.0
+  install …` selects the version the repository pins and is tested with.
+- `--locked` builds with the committed `Cargo.lock`, so the binary embeds the
+  SurrealDB engine this release is tested on. Without it Cargo resolves the
+  dependencies again and may build another engine.
+- The features are the crate's defaults, as with `cargo install surrealkit`:
+  the CLI with the in-memory engine. Add `--features mcp` for
+  `surrealkit mcp`, which the prebuilt binaries include, and
+  `--features kv-surrealkv` (or `embedded`) for a CLI that opens on-disk
+  engines, as under [Embedded databases](#embedded-databases).
+
 ### Through the `surreal` CLI
 
 SurrealKit is also the `kit` component of the [`surreal` CLI](https://github.com/surrealdb/cli),
@@ -326,6 +351,13 @@ surrealkit sync --all                        # the full matrix
 surrealkit sync --all --keep-going           # don't stop at the first failure
 ```
 
+In rc.10, `setup`, `seed`, `status`, `apply` and online `typegen` use one
+database. Check the [target selection change](MIGRATING.md#27-verify-the-database-selected-by-each-command-100-rc10)
+before upgrading. An explicit target wins, followed by the primary target, a
+sole target, then the ambient connection. A selection of several databases
+is refused. `test` uses its own per-suite databases and does not accept
+`--target` or `--all`.
+
 ### Why modules matter
 
 Each module owns its own metadata, so **a module only ever prunes its own
@@ -344,6 +376,12 @@ directory or `--folder` value from becoming setup or prune activity. Use
 `--allow-empty-prune` only when an empty source set is intentional; a selection
 where no module applies to any target remains an error rather than a successful
 no-op.
+
+When `[definitions] strict_duplicates = true` is set in `surrealkit.toml` (or
+`--strict-duplicates` is passed to `sync`, `compile`, or `typegen`),
+definitions of `table`, `field`, `index`, `event`, `function`, or `analyzer`
+that span multiple schema files are refused before connecting or emitting outputs.
+Duplicates within a single file and other definition kinds remain warnings.
 
 ### Dependencies
 
@@ -439,6 +477,17 @@ connection when `--host`/`--ns`/`--db` is given, else the target marked
 With `--schema`, that target must accept the module (its `schemas` list).
 Unknown keys in `[typegen]` are an error, so a misspelt key cannot silently turn
 an output off.
+
+When you run `typegen`, `sync` or `compile` from a subdirectory, the CLI uses
+the nearest `surrealkit.toml` above it. Configured JSON and TypeScript destinations
+are relative to that file. Explicit `--out` and `--typescript` paths stay relative
+to your working directory. Source folders still use the usual `--folder` setting.
+
+Run the CLI from the project root when generation would use a parent project's
+formatter or external emitter. This includes `typegen --from`, `--check` and
+`--stdout`, which can still render configured outputs. A database read with
+`typegen --json` returns only the document. It and `sync --dry-run` can read
+the parent settings from a subdirectory without running those commands.
 
 Configure the outputs in `surrealkit.toml`:
 
@@ -600,7 +649,7 @@ capability. `files` and `gql` are still accepted, change nothing and are recorde
 
 The compiled document equals what `surrealkit typegen` reads from a database
 synced from the same files on the same engine minor: SurrealKit's test suite
-checks it against a live SurrealDB 4.0.0 server. The embedded engine is
+checks it against a live SurrealDB 4.0.2 server. The embedded engine is
 always SurrealKit's own `surrealdb` version (4.0), so a project deploying to 3.3
 gets a document shaped by 4.0, and a nested field whose parent is not declared is
 refused, as 4.0 refuses it. Name the minor you deploy to and compile
@@ -613,7 +662,10 @@ engine = "3.3"
 
 A module that defines the same entity twice gets the warning
 `definition-duplicate`, since raw SurrealQL and SurrealKit's `OVERWRITE` would
-deploy it differently. A `DEFINE PARAM` whose `VALUE` changes every time it is
+deploy it differently. Set `[definitions] strict_duplicates = true` in
+`surrealkit.toml` (or pass `--strict-duplicates`) to promote cross-file
+duplicates of `table`, `field`, `index`, `event`, `function`, or `analyzer` to
+errors in `compile`, `sync`, and `typegen`. A `DEFINE PARAM` whose `VALUE` changes every time it is
 evaluated (`time::now()`, `rand::uuid()`) gets the error
 `param-value-nondeterministic`: its stored value would make every compile
 different.
@@ -666,14 +718,14 @@ acknowledge = { "param-value-nondeterministic" = "$started is informational only
 
 [`effect-surrealkit`](packages/effect-surrealkit) is the reference emitter: it
 turns schema document v2 into [Effect](https://effect.website) v4 schemas whose
-`Type` and `Encoded` match what the JavaScript SDK (`surrealdb` 2.x) returns
+`Type` and `Encoded` match what the JavaScript SDK (`surrealdb` 3.0) returns
 and accepts, plus runtime codecs for every SurrealDB value.
 
 `effect-surrealkit` is not published to npm yet. Build it from this repository
 (`packages/effect-surrealkit`: `npm install && npm run build`) and depend on that
 directory, or on the package from a Git checkout (its `prepare` script builds it),
-with `effect` 4 (4.1.5 or later) and `surrealdb` 2 (2.2.2 or later) as peers,
-on Node 22.21.1 or later.
+with `effect` 4 (4.1.7 or later) and `surrealdb` 3.0 (3.0.0-alpha.3 or later) as
+peers, on Node 22.21.1 or later.
 
 ```toml
 # surrealkit.toml
@@ -705,7 +757,7 @@ effect-surrealkit's own round-trip properties run that way.
 
 ## MCP Server
 
-`surrealkit mcp` serves every SurrealKit capability to an AI coding agent over the
+`surrealkit mcp` exposes SurrealKit project tools to an AI coding agent over the
 [Model Context Protocol](https://modelcontextprotocol.io), on stdio. Instead of
 shelling out and parsing human output, an agent gets typed tools, structured
 results, and the project's own files as MCP resources.
@@ -733,8 +785,8 @@ and the Docker image ship with the server enabled; from source, build with
 
 Connection details come from the server's own environment and flags: the same
 `SURREALDB_*` variables, `.env` file and `--host`/`--ns`/`--db` flags the CLI uses.
-Flags passed to the server become its defaults, and each tool call acts on exactly
-one database, named by `target` when a project declares more than one:
+Flags passed to the server become its defaults. A tool that connects to a
+database selects one target. For example, start the server with these defaults.
 
 ```bash
 surrealkit --ns my_ns --db my_db mcp
@@ -742,7 +794,7 @@ surrealkit --ns my_ns --db my_db mcp
 
 ### What it exposes
 
-21 tools, one per capability: `project_info`, `setup`, `sync`, `seed`, `apply`,
+The 22 tools include `project_info`, `setup`, `sync`, `seed`, `apply`, `compile`,
 `typegen`, `test`, `init`, `compat_status`, `compat_raise`, and the rollout family
 (`rollout_baseline`, `rollout_plan`, `rollout_lint`, `rollout_start`,
 `rollout_complete`, `rollout_rollback`, `rollout_repair`, `rollout_status`,
@@ -755,6 +807,60 @@ guessing at paths.
 
 Prompts cover the workflows that need judgement rather than an API call:
 `author_rollout`, `diagnose_rollout`, `review_sync` and `write_test_suite`.
+
+### Inspect a schema offline
+
+Call `compile` with empty arguments to read the local schema in dependency
+order. The tool returns a v2 document with its semantic digest, source
+provenance and diagnostics. To select a module, use a tool request like this
+when the project declares a `billing` schema.
+
+```json
+{ "name": "compile", "arguments": { "schema": ["billing"] } }
+```
+
+The inputs are `schema`, `all`, `no_deps`, `folder` and `vars`. A call's
+variables override startup `--var` values, which override project variables.
+Offline compilation ignores ambient template variables and dotenv values.
+It uses an isolated in-memory engine with networking disabled. It requires
+`kv-mem` and returns an error when that engine is unavailable. A strict
+diagnostic failure returns a tool error.
+
+This tool never invokes formatters or emitters and never writes generated
+files, even on a server that allows configured commands. It rejects target
+and output arguments. Use `typegen` without `write` to inspect a live
+database separately. Compiling files alone cannot establish live schema
+agreement.
+
+The engine can use system temporary storage. SurrealDB 4.0.2 creates a
+temporary lock while compiling even small inputs. The compiler waits for
+engine shutdown before replying. Use a system temporary directory outside
+the project. Hosts requiring zero filesystem activity should leave this
+tool unused.
+
+### Configured commands
+
+Project formatters and external emitters are disabled by default over MCP.
+For a project where you have reviewed those tools, start the server with
+`surrealkit mcp --allow-configured-commands`. Confirm the specific operation
+in the host and pass `confirm_commands: true` on that call. For example,
+to generate files after reviewing the configured commands, use
+
+```json
+{ "name": "typegen", "arguments": { "write": true, "confirm_commands": true } }
+```
+
+| Call | Command approval |
+| --- | --- |
+| `compile`, read-only `typegen` or `sync` with `dry_run: true` | No commands run. |
+| Writing `typegen` or applying `sync` with no configured emitter or applicable formatter | No command approval needed. |
+| Writing `typegen` or applying `sync` with a configured emitter or a formatter for TypeScript output | Both startup opt-in and per-call confirmation are required before connecting or writing. |
+
+For `sync` the check runs before the server knows which outputs need a
+refresh. The pruning flag `confirm` remains separate. Setting `no_prune`
+only disables pruning. Neither approval permits the caller to choose a
+command. Keep `test --exec` in the CLI. A confirmation field is supplied
+by the caller, so review each request in the MCP host.
 
 ### Safety
 
@@ -832,6 +938,8 @@ Requires Vite 8. See the
 SurrealKit now separates schema authoring, dev sync, and shared/prod rollouts:
 
 ### Sync vs Rollouts
+
+Try [a first rollout on a populated database](examples/first-rollout/README.md) for a complete index addition, rollback and readback.
 
 - `surrealkit sync` is the fast desired-state reconciler for local, preview, and other disposable databases.
 - `surrealkit sync` applies changed schema files and automatically removes SurrealKit-managed objects that were deleted from `database/schema`.
@@ -1364,7 +1472,7 @@ error: template variable 'SCHEMA_PREFIX' is not defined
 
 ## Testing Framework
 
-[Testing Example](https://github.com/surrealdb/surrealkit/blob/main/examples/testing/README.md)
+[Test cases, fixtures, required fields and failure reports](examples/testing/README.md)
 
 ```sh
 surrealkit test

@@ -37,26 +37,9 @@ const readList = make({
 
 describe.skipIf(!engineConfigured)('timing on a disposable engine', () => {
 	let engine: Engine;
-	let retryChecks = 0;
 
 	beforeAll(async () => {
-		engine = await startEngine({
-			retry: {
-				attempts: 2,
-				retryDelay: 1,
-				retryDelayJitter: 0,
-				retryable: (error) => {
-					if (
-						!(error instanceof Error) ||
-						error.message !==
-							'An error occurred: timing retry probe'
-					)
-						return false;
-					retryChecks++;
-					return true;
-				},
-			},
-		});
+		engine = await startEngine();
 		console.log(
 			`[effect-surrealkit] timing: ${engine.mode} engine ${engine.version}`,
 		);
@@ -156,7 +139,7 @@ describe.skipIf(!engineConfigured)('timing on a disposable engine', () => {
 		}
 	});
 
-	it('counts one transport attempt when the SDK retries internally', async () => {
+	it('counts one transport attempt: the 3.0 SDK sends a failed request once', async () => {
 		await engine.db.query('CREATE ONLY timing_probe:counter SET n = 0;');
 		const statement = make({
 			name: 'sdk retry probe',
@@ -176,11 +159,10 @@ describe.skipIf(!engineConfigured)('timing on a disposable engine', () => {
 			{ kind: 'run', name: statement.name, sends: 1 },
 		]);
 		expect(timings[0]).not.toHaveProperty('server');
-		expect(retryChecks).toBe(3);
 		expect(
 			await engine.db.query(
 				'SELECT VALUE n FROM ONLY timing_probe:counter;',
 			),
-		).toEqual([3]);
+		).toEqual([1]);
 	});
 });

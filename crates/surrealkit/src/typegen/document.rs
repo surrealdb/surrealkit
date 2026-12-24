@@ -294,6 +294,12 @@ pub struct Table {
 	pub permissions: TablePermissions,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub id_key: Option<Kind>,
+	/// The names of the parts of the record id, in position order, when `DEFINE FIELD id`
+	/// names them (`TYPE [city: string, at: datetime]`, SurrealDB 4.0). `id_key` is then a
+	/// tuple with one item for each name, and every name is a derived, read-only field of
+	/// the table's rows whose kind is that item. Absent when the id names no part.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub id_key_names: Option<Vec<String>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub comment: Option<String>,
 	pub fields: Vec<Field>,

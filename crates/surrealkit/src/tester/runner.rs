@@ -519,6 +519,7 @@ impl RunnerContext {
 						typegen_schema_version: crate::typegen::SchemaVersion::V1,
 						typegen_emitters: Vec::new(),
 						typegen_acknowledge: Default::default(),
+						strict_duplicates: false,
 					};
 					sync::run_sync_with_filesystem_sources(db, opts, layout, &files)
 						.await

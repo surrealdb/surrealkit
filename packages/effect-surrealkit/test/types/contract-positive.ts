@@ -6,6 +6,11 @@ import {
 	type Scope,
 	Stream,
 } from 'effect';
+import type { Capability, Surreal } from 'surrealdb';
+import type {
+	SurrealClient as PromiseClient,
+	PromiseSessionHandle,
+} from 'surrealdb/promise';
 import type { makeBulk } from '../../src/client/bulk.js';
 import {
 	type BulkOptions,
@@ -14,6 +19,7 @@ import {
 	type BulkWriteError,
 	bind,
 	type Client,
+	type fromSurreal,
 	type ListBindingsOf,
 	type LiveError,
 	type LiveEvent,
@@ -104,7 +110,7 @@ type PipelineFailure =
 
 export const clientContract = (session: Queryable, client: Client): void => {
 	same<ReturnType<typeof makeClient>, Client>(true);
-	makeClient({ query: session.query, transaction: session.transaction });
+	makeClient({ runEffect: session.runEffect });
 	const bounds = [
 		bind(count),
 		bind(names, { names: ['Ada'], include: true }),
@@ -357,4 +363,20 @@ export const statementContract = (client: Client): void => {
 		| StatementUnsupported
 		| LiveQueryClosed
 	>(true);
+};
+
+/**
+ * A Promise client of `surrealdb/promise`, over WebSocket or HTTP, and a
+ * session of one, are what `make` takes; the Effect API's `Surreal` service is
+ * what `fromSurreal` needs.
+ */
+export const sdkContract = (
+	ws: PromiseClient<Capability.All>,
+	http: PromiseClient<Capability.Endpoints | Capability.Transfer>,
+	session: PromiseSessionHandle<Capability.All>,
+): void => {
+	makeClient(ws);
+	makeClient(http);
+	makeClient(session);
+	same<typeof fromSurreal, Effect.Effect<Client, never, Surreal>>(true);
 };

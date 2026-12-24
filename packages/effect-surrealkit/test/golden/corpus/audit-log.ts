@@ -34,8 +34,8 @@ export type AuditLogVisibleEncoded = typeof AuditLogVisible.Encoded;
 
 /** Input for `CREATE audit_log CONTENT` / `INSERT`. The record id is an operation argument. */
 export const AuditLogCreate = Schema.Struct({
-	doc: Schema.optionalKey(AuditLogFields.doc),
-	note: Schema.optionalKey(AuditLogFields.note),
+	doc: SurrealSchema.createKey(AuditLogFields.doc),
+	note: SurrealSchema.createKey(AuditLogFields.note),
 });
 export type AuditLogCreate = typeof AuditLogCreate.Type;
 export type AuditLogCreateEncoded = typeof AuditLogCreate.Encoded;

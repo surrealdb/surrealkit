@@ -4,6 +4,7 @@ import { DateTime as EffectDateTime, Exit, Schema } from 'effect';
 import { DateTime, RecordId } from 'surrealdb';
 import { describe, expect, it } from 'vitest';
 
+import { PEER_VERSIONS } from '../src/emitter/version.js';
 import * as SurrealSchema from '../src/index.js';
 import {
 	AnythingFromJson,
@@ -398,7 +399,7 @@ describe('relations, record unions and functions', () => {
 				'sha256:9bb3a0a15eb772d737b5dd170653655b97e4833995b53d272207288b37ee0f37',
 			emitter: { name: 'effect-surrealkit' },
 			profile: { int: 'safe-number', datetime: 'sdk' },
-			peers: { effect: '4.1.5', surrealdb: '2.2.2' },
+			peers: PEER_VERSIONS,
 			source: {
 				kind: 'compile',
 				engine: '3.3.0',

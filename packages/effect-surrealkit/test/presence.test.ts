@@ -13,12 +13,13 @@
  *   thrown away without an error.
  */
 import { Exit, Schema } from 'effect';
-import { DateTime, RecordId, type Surreal } from 'surrealdb';
+import { DateTime, RecordId } from 'surrealdb';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import * as SurrealSchema from '../src/index.js';
 import { presenceDocument } from './documents.js';
 import {
+	type Db,
 	type Engine,
 	engineConfigured,
 	engineSkipReason,
@@ -72,7 +73,7 @@ describe.skipIf(!engineConfigured)(
 	'field-presence matrix against a disposable engine',
 	() => {
 		let engine: Engine;
-		let db: Surreal;
+		let db: Db;
 		const one = async <T = Record<string, unknown>>(
 			sql: string,
 			vars?: Record<string, unknown>,
@@ -153,6 +154,35 @@ describe.skipIf(!engineConfigured)(
 		});
 
 		describe('create', () => {
+			it('omits explicit undefined on optional create fields only', async () => {
+				const base = { req: 'x', nul: null, vin: 'A', vfall: 'Q' };
+				const candidate: MCreate = {
+					...base,
+					opt: undefined,
+					dflt: undefined,
+					obj: { a: undefined },
+				};
+				const content = accepted(MCreate, candidate);
+				expect(content).toStrictEqual({ ...base, obj: {} });
+				expect(
+					Schema.decodeUnknownSync(MCreate)(candidate, strict),
+				).toStrictEqual({ ...base, obj: {} });
+				const id = new RecordId('m', 801);
+				await one('CREATE $id CONTENT $content', { id, content });
+				expect(await selectRow(id)).toMatchObject({
+					dflt: 'd',
+					nul: null,
+				});
+				rejected(MCreate, { ...candidate, req: undefined });
+				rejected(MCreate, { ...candidate, nul: undefined });
+				rejected(MCreate, { ...candidate, comp: undefined });
+				rejected(MContent, { ...base, dflt: undefined });
+				rejected(MMerge, { dflt: undefined });
+				expect(
+					accepted(MMerge, { opt: undefined, obj: { a: undefined } }),
+				).toStrictEqual({ opt: undefined, obj: { a: undefined } });
+			});
+
 			it('TYPE T, T | null and VALUE reading $value are required; the rest is supplied by the engine', async () => {
 				const content = accepted(MCreate, {
 					req: 'x',

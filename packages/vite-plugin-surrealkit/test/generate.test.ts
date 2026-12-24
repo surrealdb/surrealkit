@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { build, createServer, type Plugin, type ViteDevServer } from 'vite';
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -173,6 +175,112 @@ describe('generate mode (dev server)', () => {
 		expect(reloads(payloads)).toBe(1);
 	});
 
+	it('ignores an off-graph file during an unchanged generation', async () => {
+		fixture = createFixture();
+		fixture.publish('export const v = 1;\n');
+		const dev = await startServer({ generatedDirs: ['src/generated'] });
+		const payloads = recordPayloads(dev);
+		await settleWatcher();
+
+		fixture.sleepFor(0.5);
+		fixture.write('database/schema/user.surql', 'DEFINE TABLE same;\n');
+		await waitFor(
+			() => fixture?.invocations().length === 2,
+			'a slow generation',
+		);
+		fixture.write('notes.txt', 'not an application module');
+		await waitFor(
+			() => fixture?.events().length === 2,
+			'the unchanged generation',
+		);
+		await sleep(200);
+		expect(reloads(payloads)).toBe(0);
+	});
+
+	it('reloads a repaired partial publication only on success', async () => {
+		fixture = createFixture();
+		fixture.publish('export const v = 1;\n');
+		const dev = await startServer({ generatedDirs: ['src/generated'] });
+		const payloads = recordPayloads(dev);
+		await settleWatcher();
+
+		fixture.sleepFor(0.5);
+		fixture.failWith(1);
+		fixture.write('database/schema/user.surql', 'DEFINE TABLE broken;\n');
+		await waitFor(
+			() => fixture?.invocations().length === 2,
+			'the failing generation',
+		);
+		// Simulate a first emitter writing before a later emitter fails.
+		fixture.write(fixture.generatedFile, 'export const v = 2;\n');
+		await waitFor(
+			() => fixture?.events().includes('failed') ?? false,
+			'the failure',
+		);
+		await sleep(200);
+		expect(reloads(payloads)).toBe(0);
+
+		fixture.succeed();
+		fixture.sleepFor(0);
+		fixture.publish('export const v = 2;\n');
+		fixture.write('database/schema/user.surql', 'DEFINE TABLE fixed;\n');
+		await waitFor(() => fixture?.events().length === 3, 'the recovery');
+		await sleep(200);
+		expect(reloads(payloads)).toBe(1);
+	});
+
+	it('does not reload if an emitter rewrites identical bytes', async () => {
+		fixture = createFixture();
+		const contents = 'export const v = 1;\n';
+		fixture.publish(contents);
+		const dev = await startServer({ generatedDirs: ['src/generated'] });
+		const payloads = recordPayloads(dev);
+		await settleWatcher();
+
+		fixture.sleepFor(0.5);
+		fixture.write('database/schema/user.surql', 'DEFINE TABLE same;\n');
+		await waitFor(
+			() => fixture?.invocations().length === 2,
+			'the generation',
+		);
+		fixture.write(fixture.generatedFile, contents);
+		await waitFor(() => fixture?.events().length === 2, 'the publication');
+		await sleep(200);
+		expect(reloads(payloads)).toBe(0);
+	});
+
+	it('compiles the last edit if the watcher coalesces a second change to the same file', async () => {
+		fixture = createFixture();
+		const dev = await startServer({
+			debounceMs: 1,
+			generatedDirs: ['src/generated'],
+		});
+		await settleWatcher();
+		const schema = 'database/schema/user.surql';
+		const file = path.join(fixture.root, schema);
+		// Deliver only the first watcher event, as when Vite throttles a rapid save.
+		await dev.watcher.unwatch(file);
+		fixture.publish('export const v = 1;\n');
+		const output = path.join(fixture.root, fixture.generatedFile);
+		const send = dev.hot.send.bind(dev.hot);
+		let reloads = 0;
+		dev.hot.send = ((...args: unknown[]) => {
+			if (
+				(args[0] as { type?: string })?.type === 'full-reload' &&
+				++reloads === 1
+			) {
+				fixture?.publish('export const v = 22;\n');
+				fixture?.write(schema, 'DEFINE TABLE second;\n');
+			}
+			return (send as (...values: unknown[]) => unknown)(...args);
+		}) as typeof dev.hot.send;
+		fixture.write(schema, 'DEFINE TABLE first;\n');
+		dev.watcher.emit('change', file);
+		await waitFor(() => reloads === 2, 'the final schema edit');
+		expect(readFileSync(output, 'utf8')).toBe('export const v = 22;\n');
+		expect(fixture.events()).toEqual(['done', 'done', 'done']);
+	});
+
 	it('never reloads after a failed generation', async () => {
 		fixture = createFixture();
 		const devServer = await startServer({
@@ -246,9 +354,12 @@ describe('generate mode (dev server)', () => {
 			typeof plugin.hotUpdate === 'function'
 				? plugin.hotUpdate
 				: plugin.hotUpdate?.handler
-		) as (options: { file: string }) => unknown;
+		) as (options: { file: string; modules: object[] }) => unknown;
 		return (relative: string) =>
-			hook.call({}, { file: `${fixture?.root}/${relative}` });
+			hook.call(
+				{},
+				{ file: `${fixture?.root}/${relative}`, modules: [{}] },
+			);
 	};
 
 	it('holds back every per-file update while a generation runs, then reloads once', async () => {

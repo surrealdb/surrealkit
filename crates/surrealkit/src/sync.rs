@@ -75,6 +75,9 @@ pub struct SyncOpts {
 	pub typegen_emitters: Vec<crate::typegen::Emitter>,
 	/// `[typegen] acknowledge`: diagnostic codes whose errors do not fail a strict typegen.
 	pub typegen_acknowledge: std::collections::BTreeMap<String, String>,
+	/// `[definitions] strict_duplicates` / `--strict-duplicates`: fail when table,
+	/// field, index, event, function, or analyzer definitions span multiple files.
+	pub strict_duplicates: bool,
 }
 
 /// A schema file embedded into the binary at compile time (via [`embed_schema!`](crate::embed_schema))
@@ -199,6 +202,7 @@ pub struct Sync<'a> {
 	allow_all_statements: bool,
 	dry_run: bool,
 	vars: TemplateVars,
+	strict_duplicates: bool,
 }
 
 impl<'a> Sync<'a> {
@@ -215,6 +219,7 @@ impl<'a> Sync<'a> {
 			allow_all_statements: false,
 			dry_run: false,
 			vars: TemplateVars::default(),
+			strict_duplicates: false,
 		}
 	}
 
@@ -280,6 +285,13 @@ impl<'a> Sync<'a> {
 		self
 	}
 
+	/// Fail when `table`, `field`, `index`, `event`, `function`, or `analyzer`
+	/// definitions span multiple schema files (default: `false`).
+	pub fn strict_duplicates(mut self, strict: bool) -> Self {
+		self.strict_duplicates = strict;
+		self
+	}
+
 	/// Apply the schema to `db`. Idempotent: re-running with unchanged content is a
 	/// no-op.
 	pub async fn run(self, db: &Surreal<Any>) -> Result<()> {
@@ -305,6 +317,7 @@ impl<'a> Sync<'a> {
 			typegen_schema_version: crate::typegen::SchemaVersion::V1,
 			typegen_emitters: Vec::new(),
 			typegen_acknowledge: Default::default(),
+			strict_duplicates: self.strict_duplicates,
 		};
 		sync_embedded(db, self.files, &opts).await
 	}
@@ -376,6 +389,10 @@ async fn run_sync_with_files(
 				.with_context(|| format!("applying template variables in {source}")),
 		}
 	};
+	if opts.strict_duplicates {
+		let file_refs: Vec<&SchemaFile> = files.iter().collect();
+		crate::compile::reject_strict_duplicates(&file_refs, opts.allow_all_statements)?;
+	}
 	let desired_catalog = build_catalog_snapshot(files, opts.allow_all_statements)?;
 	let tracked = migrate_legacy_sync_keys(db, layout, files, opts.dry_run).await?;
 	let mut managed = load_managed_entities(db, layout.module(), Some(layout.folder())).await?;
@@ -1041,6 +1058,106 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn an_unrelated_field_edit_reuses_a_healthy_index() {
+		// #100. On 4.0 the initial scan count distinguishes a reused index from a
+		// fresh build over the rows added after it. INFO does not expose the index id.
+		async fn assert_ready(db: &Surreal<Any>, initial: u64) {
+			let info = crate::rollout::info_json(db, "INFO FOR INDEX by_email ON person;", None)
+				.await
+				.unwrap();
+			assert_eq!(info["building"]["status"], "ready", "{info}");
+			assert_eq!(info["building"]["initial"], initial, "{info}");
+		}
+		async fn definition(db: &Surreal<Any>) -> String {
+			let info = crate::rollout::info_json(db, "INFO FOR TABLE person;", None).await.unwrap();
+			info["indexes"]["by_email"].as_str().unwrap().to_string()
+		}
+
+		let db = mem().await;
+		let original = "DEFINE TABLE person SCHEMALESS;
+			DEFINE SEQUENCE order_no BATCH 1 START 1;
+			DEFINE FIELD ticket ON person TYPE int DEFAULT sequence::nextval('order_no');
+			DEFINE INDEX by_email ON person FIELDS email UNIQUE COMMENT 'managed';";
+		let project = Project::new(original);
+		project.sync(&db).await.unwrap();
+		assert_ready(&db, 0).await;
+		exec_surql(
+			&db,
+			"CREATE person:one SET email = 'a', handle = 'first';
+			DEFINE INDEX OVERWRITE by_email ON person FIELDS email UNIQUE COMMENT 'external';",
+		)
+		.await
+		.unwrap();
+
+		// An unchanged file issues no index DDL. A field edit replays the index
+		// and restores its comment without scanning person:one again.
+		project.sync(&db).await.unwrap();
+		assert!(definition(&db).await.contains("external"));
+		let edited = format!("{original} DEFINE FIELD note ON person TYPE option<string>;");
+		project.write(&edited);
+		project.sync(&db).await.unwrap();
+		assert!(definition(&db).await.contains("managed"));
+		assert_ready(&db, 0).await;
+		exec_surql(&db, "CREATE person:two SET email = 'b', handle = 'second';").await.unwrap();
+		// Replay an exactly matching live definition with both rows now present.
+		project.write(&format!("{edited} DEFINE FIELD added ON person TYPE option<int>;"));
+		project.sync(&db).await.unwrap();
+		assert_ready(&db, 0).await;
+		let mut result = db
+			.query("SELECT VALUE ticket FROM person WITH INDEX by_email WHERE email = 'b'")
+			.await
+			.unwrap()
+			.check()
+			.unwrap();
+		assert_eq!(result.take::<Vec<i64>>(0).unwrap(), vec![2]);
+
+		// A changed key must actually build over both rows and enforce the new constraint.
+		project.write(&edited.replace("FIELDS email", "FIELDS handle"));
+		project.sync(&db).await.unwrap();
+		assert!(definition(&db).await.contains("FIELDS handle UNIQUE"));
+		assert_ready(&db, 2).await;
+		exec_surql(&db, "CREATE person:three SET email = 'a', handle = 'third';").await.unwrap();
+		let duplicate = exec_surql(&db, "CREATE person:four SET email = 'd', handle = 'first';")
+			.await
+			.expect_err("the new unique key must reject an existing handle");
+		assert!(duplicate.to_string().contains("by_email"), "{duplicate:#}");
+	}
+
+	#[tokio::test]
+	async fn sync_repairs_a_missing_or_drifted_index_and_applies_real_edits() {
+		async fn indexes(db: &Surreal<Any>) -> serde_json::Value {
+			crate::rollout::info_json(db, "INFO FOR TABLE $table;", Some("person")).await.unwrap()["indexes"].clone()
+		}
+		let db = mem().await;
+		let original = "DEFINE TABLE person SCHEMALESS; DEFINE INDEX IF NOT EXISTS by_name ON person FIELDS name;";
+		let mut project = Project::new(original);
+		project.sync(&db).await.unwrap();
+		let initial = indexes(&db).await;
+		assert_eq!(initial.as_object().unwrap().len(), 1);
+		exec_surql(&db, "REMOVE INDEX by_name ON person;").await.unwrap();
+		project.write(&format!("{original} DEFINE FIELD n ON person TYPE int;"));
+		project.sync(&db).await.unwrap();
+		assert_eq!(indexes(&db).await, initial);
+		exec_surql(&db, "DEFINE INDEX OVERWRITE by_name ON person FIELDS other;").await.unwrap();
+		assert_ne!(indexes(&db).await, initial);
+		project.write(original);
+		project.sync(&db).await.unwrap();
+		assert_eq!(indexes(&db).await, initial);
+
+		project.write(&original.replace("FIELDS name", "FIELDS name UNIQUE"));
+		project.sync(&db).await.unwrap();
+		assert!(indexes(&db).await["by_name"].as_str().unwrap().contains("UNIQUE"));
+		let template = original.replace("FIELDS name", "FIELDS ${FIELD}");
+		project.opts.vars.vars.insert("FIELD".to_string(), "name".to_string());
+		project.write(&template);
+		project.sync(&db).await.unwrap();
+		project.opts.vars.vars.insert("FIELD".to_string(), "other".to_string());
+		project.write(&format!("{template} DEFINE FIELD added ON person TYPE string;"));
+		project.sync(&db).await.unwrap();
+		assert!(indexes(&db).await["by_name"].as_str().unwrap().contains("FIELDS other"));
+	}
+
+	#[tokio::test]
 	async fn a_resync_does_not_rewind_a_sequence() {
 		// #93. Before, the re-sync sent `DEFINE SEQUENCE OVERWRITE order_no ...`,
 		// which SurrealDB 3.3 answers by putting the counter back to START.
@@ -1276,5 +1393,38 @@ mod tests {
 		fs::remove_file(&ts_file).unwrap();
 		project.sync(&db).await.expect("idle sync");
 		assert!(ts_file.exists());
+	}
+
+	#[tokio::test]
+	async fn strict_duplicates_rejects_cross_file_before_applying_in_sync() {
+		let db = mem().await;
+		let mut project = Project::new("DEFINE TABLE sample SCHEMAFULL;\n");
+		let second = project.layout.schema_dir().join("second.surql");
+		fs::write(&second, "DEFINE TABLE sample SCHEMAFULL;\n").expect("second file");
+		project.opts.strict_duplicates = true;
+
+		let err = project.sync(&db).await.expect_err("cross-file duplicate must fail");
+		let msg = format!("{err:#}");
+		assert!(msg.contains("table sample"), "{msg}");
+
+		// No user entity applied before failing.
+		let mut response = db.query("INFO FOR DB;").await.expect("db info");
+		let info: Option<serde_json::Value> = response.take(0).expect("take");
+		let tables = info.as_ref().and_then(|v| v.get("tables")).and_then(|v| v.as_object());
+		assert!(
+			tables.and_then(|m| m.get("sample")).is_none(),
+			"sync must fail before applying: {tables:?}"
+		);
+
+		// Same-file duplicate alone stays allowed even with strict_duplicates.
+		fs::remove_file(&second).expect("remove second");
+		project.write("DEFINE TABLE sample SCHEMAFULL;\nDEFINE TABLE sample SCHEMAFULL;\n");
+		project.sync(&db).await.expect("same-file duplicate remains warning-only");
+
+		// Cross-file duplicate succeeds when strict_duplicates is false.
+		fs::write(&second, "DEFINE TABLE sample SCHEMAFULL;\n").expect("second file");
+		project.write("DEFINE TABLE sample SCHEMAFULL;\n");
+		project.opts.strict_duplicates = false;
+		project.sync(&db).await.expect("default sync allows duplicate definitions");
 	}
 }

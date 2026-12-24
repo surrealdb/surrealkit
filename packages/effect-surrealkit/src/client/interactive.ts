@@ -1,11 +1,20 @@
 import { Context, Duration, Effect, Exit, type Schedule, Stream } from 'effect';
+
 import {
-	ConnectionUnavailableError,
-	InvalidSessionError,
-	MissingNamespaceDatabaseError,
-	ServerError,
-	UnavailableFeatureError,
-	UnsupportedFeatureError,
+	type Bindings,
+	Capability,
+	type Classifier,
+	type Execute,
+	inTransactionScope,
+	isTransactionHandle,
+	type Statement as ProtocolStatement,
+	type TransactionHandle as SdkTransaction,
+	type TransactionOptions as SdkTransactionOptions,
+	Surreal,
+	type Transaction,
+	type TransactionBody,
+	type TransactionFailure,
+	type Work,
 } from 'surrealdb';
 
 import type { ElementOf } from '../statement/expr.js';
@@ -37,7 +46,7 @@ import {
 	type BulkWriteError,
 	StatementConflict,
 	type StatementError,
-	StatementRequestError,
+	type StatementRequestError,
 	StatementScopeError,
 	StatementUnsupported,
 	TransactionOutcomeUnknown,
@@ -45,13 +54,15 @@ import {
 import {
 	classify,
 	firstFailure,
-	requestErrorText,
+	isDefiniteRejection,
+	isUnsupported,
+	makeRequestError,
 } from './internal/classify.js';
 import { countOf, decode } from './internal/decode.js';
 import { checkValues, encode } from './internal/encode.js';
 import { joinWith } from './internal/join.js';
 import { withClientSpan } from './internal/span.js';
-import { recording } from './internal/trace.js';
+import { recordExecution, recording } from './internal/trace.js';
 import type {
 	RequestPart,
 	SlotAnswer,
@@ -60,7 +71,7 @@ import type {
 } from './internal/transport.js';
 
 export interface TransactionOptions {
-	/** Retry the whole transaction body on a statement or commit conflict. */
+	/** Retry the whole body only for a conflict reported by this attempt’s statements or commit. */
 	readonly retry?: Schedule.Schedule<unknown, StatementConflict>;
 }
 
@@ -99,7 +110,7 @@ export interface TransactionClient {
 		input: BulkInput<P, K, E, C>,
 		options: Omit<
 			BulkOptions<K, ElementOf<P[K]['Type']>, E, C>,
-			'retry' | 'atomic'
+			'retry' | 'atomic' | 'onOutcome'
 		>,
 	) => Effect.Effect<
 		BulkSummary<R['Type']>,
@@ -137,11 +148,7 @@ const unsupported = (cause?: unknown): StatementUnsupported =>
 	});
 
 const requestError = (cause: unknown): StatementRequestError =>
-	new StatementRequestError({
-		statement: name,
-		message: requestErrorText(cause),
-		cause,
-	});
+	makeRequestError(name, cause);
 
 const commitUnknown = (cause: unknown): TransactionOutcomeUnknown =>
 	new TransactionOutcomeUnknown({
@@ -154,15 +161,7 @@ const commitError = (cause: unknown): TransactionError => {
 	const classified = classify(name, [], cause);
 	if (classified instanceof StatementConflict) return classified;
 	// The server answered, or the SDK refused to send the request.
-	if (
-		cause instanceof ServerError ||
-		cause instanceof ConnectionUnavailableError ||
-		cause instanceof InvalidSessionError ||
-		cause instanceof MissingNamespaceDatabaseError ||
-		cause instanceof UnsupportedFeatureError ||
-		cause instanceof UnavailableFeatureError
-	)
-		return requestError(cause);
+	if (isDefiniteRejection(cause)) return requestError(cause);
 	return commitUnknown(cause);
 };
 
@@ -235,6 +234,7 @@ const serverTime = (
 
 const execute = (
 	send: TransactionHandle['send'],
+	conflicts: WeakSet<StatementConflict> | undefined,
 	requestName: string,
 	statements: ReadonlyArray<Bound>,
 	options?: TransactionRunOptions,
@@ -263,14 +263,16 @@ const execute = (
 					return request;
 				}),
 			);
-			const failureOf = (cause: unknown) =>
-				cause instanceof StatementScopeError
-					? cause
-					: classify(
-							requestName,
-							statements.map(({ statement }) => statement),
-							cause,
-						);
+			const failureOf = (cause: unknown) => {
+				if (cause instanceof StatementScopeError) return cause;
+				const error = classify(
+					requestName,
+					statements.map(({ statement }) => statement),
+					cause,
+				);
+				if (error instanceof StatementConflict) conflicts?.add(error);
+				return error;
+			};
 			const answers = yield* recorder.wait(
 				Effect.tryPromise({
 					try: (signal) => send(request, signal),
@@ -325,6 +327,7 @@ const execute = (
 
 const transactionClient = (
 	send: TransactionHandle['send'],
+	conflicts: WeakSet<StatementConflict> | undefined,
 ): TransactionClient => ({
 	run: <
 		P extends Params,
@@ -338,7 +341,7 @@ const transactionClient = (
 	) => {
 		const input = (args[0] ?? {}) as Readonly<Record<string, unknown>>;
 		const bound = { statement, input } as unknown as Bound;
-		return execute(send, statement.name, [bound], args[1]).pipe(
+		return execute(send, conflicts, statement.name, [bound], args[1]).pipe(
 			Effect.map(([value]) => value),
 		) as Effect.Effect<R['Type'], StatementError<T, U>>;
 	},
@@ -352,6 +355,7 @@ const transactionClient = (
 			.join(', ');
 		return execute(
 			send,
+			conflicts,
 			`transaction(${labels})`,
 			statements,
 			options,
@@ -360,7 +364,7 @@ const transactionClient = (
 			StatementError<ThrownByAny<S>, UniqueIndexesOfAny<S>>
 		>;
 	},
-	bulk: makeBulk({ transaction: { send } }),
+	bulk: makeBulk({ transaction: { send }, conflicts }),
 });
 
 const beginTransaction = (begin: NonNullable<Transport['begin']>) =>
@@ -369,16 +373,14 @@ const beginTransaction = (begin: NonNullable<Transport['begin']>) =>
 		Effect.tryPromise({
 			try: (signal) => begin(signal),
 			catch: (cause) =>
-				cause instanceof UnsupportedFeatureError ||
-				cause instanceof UnavailableFeatureError
-					? unsupported(cause)
-					: requestError(cause),
+				isUnsupported(cause) ? unsupported(cause) : requestError(cause),
 		}),
 	);
 
 const attempt = <A, E, R>(
 	begin: NonNullable<Transport['begin']>,
 	body: (tx: TransactionClient) => Effect.Effect<A, E, R>,
+	conflicts?: WeakSet<StatementConflict>,
 ): Effect.Effect<A, E | TransactionError, R> =>
 	Effect.uninterruptibleMask((restore) =>
 		Effect.gen(function* () {
@@ -396,7 +398,7 @@ const attempt = <A, E, R>(
 									'the interactive transaction has already ended',
 							}),
 						);
-			const tx = transactionClient(send);
+			const tx = transactionClient(send, conflicts);
 			const result = yield* Effect.exit(
 				restore(
 					Effect.suspend(() => body(tx)).pipe(
@@ -410,11 +412,13 @@ const attempt = <A, E, R>(
 				return yield* Effect.failCause(result.cause);
 			}
 			yield* commit(handle).pipe(
-				Effect.tapError((error) =>
-					error instanceof TransactionOutcomeUnknown
+				Effect.tapError((error) => {
+					if (error instanceof StatementConflict)
+						conflicts?.add(error);
+					return error instanceof TransactionOutcomeUnknown
 						? Effect.void
-						: cancel(handle),
-				),
+						: cancel(handle);
+				}),
 			);
 			return result.value;
 		}),
@@ -427,19 +431,26 @@ export const makeWithTransaction =
 		options?: TransactionOptions,
 	): Effect.Effect<A, E | TransactionError, R> =>
 		Effect.gen(function* () {
-			if (yield* activeTransaction)
+			if ((yield* activeTransaction) || (yield* inTransactionScope))
 				return yield* Effect.fail(scopeError(name));
-			if (transport.begin === undefined)
-				return yield* Effect.fail(unsupported());
-			const run = attempt(transport.begin, body);
+			const begin = transport.begin;
+			if (begin === undefined) return yield* Effect.fail(unsupported());
 			const retry = options?.retry;
-			if (retry === undefined) return yield* run;
+			if (retry === undefined) return yield* attempt(begin, body);
+			// Only the exact error reported on this handle can authorize a replay.
+			// A user can construct a conflict or retain one from an earlier attempt.
+			let conflicts: WeakSet<StatementConflict>;
+			const run = Effect.suspend(() => {
+				conflicts = new WeakSet();
+				return attempt(begin, body, conflicts);
+			});
 			return yield* Effect.retry(run, {
 				schedule: retry as Schedule.Schedule<
 					unknown,
 					E | TransactionError
 				>,
-				while: (error) => error instanceof StatementConflict,
+				while: (error) =>
+					error instanceof StatementConflict && conflicts.has(error),
 			});
 		}).pipe(
 			withClientSpan(name, {
@@ -451,8 +462,9 @@ export const makeWithTransaction =
 const contextClient = (tx: TransactionClient): Client => ({
 	run: tx.run,
 	transaction: tx.transaction,
-	bulk: (statement, input, { atomic: _atomic, retry: _retry, ...options }) =>
-		tx.bulk(statement, input, options),
+	// The scoped sender always uses the existing transaction and its retry
+	// policy. Preserve the caller's hook methods and their receiver.
+	bulk: tx.bulk,
 	pipeline: () => Effect.fail(scopeError('pipeline')),
 	withTransaction: () => Effect.fail(scopeError(name)),
 	stream: () => Stream.fail(scopeError('stream')),
@@ -469,4 +481,84 @@ export const withTransactionContext = <A, E, R>(
 	client.withTransaction(
 		(tx) => Effect.provideService(effect, SurrealClient, contextClient(tx)),
 		options,
+	);
+
+// Use the SDK's own region bound. Only the opener can discharge this requirement.
+type RegionBound =
+	TransactionBody<never, never, never> extends (
+		handle: SdkTransaction<infer R>,
+	) => unknown
+		? R
+		: never;
+
+export interface ScopedExecute<in out Region>
+	extends Execute<Transaction<Region>> {}
+
+/** The protocol-v1 executor of one transaction. No session or finalization authority. */
+export interface ScopedTransaction<in out Region> {
+	readonly execute: ScopedExecute<Region>;
+}
+
+/** Execute a typed statement on the caller's SDK transaction, preserving its exact channels.
+ * Cancellation, deadlines and conflict scheduling belong to the opener. */
+export const runOnTransaction = <
+	Region,
+	Args extends ReadonlyArray<unknown>,
+	B extends Work<Bindings>,
+	O extends Work<unknown>,
+	F extends Classifier,
+>(
+	tx: SdkTransaction<Region>,
+	statement: ProtocolStatement<Args, B, O, F>,
+	...args: NoInfer<Args>
+) =>
+	Effect.gen(function* () {
+		if (!isTransactionHandle(tx))
+			return yield* Effect.fail(
+				new StatementScopeError({
+					statement: 'transaction.execute',
+					message:
+						'runOnTransaction requires the Effect transaction handle issued by the SDK.',
+				}),
+			);
+		return yield* recordExecution(tx.execute(statement, ...args));
+	});
+
+const scopedExecutor =
+	<Region>(tx: SdkTransaction<Region>): ScopedExecute<Region> =>
+	(statement, ...args) =>
+		recordExecution(tx.execute(statement, ...args));
+
+/** Open an SDK transaction in this Effect context and lend only its executor.
+ * Foreign producers retain their argument list, errors and required services. */
+export const withScopedTransaction = <A, E, R>(
+	body: <Region extends RegionBound>(
+		tx: ScopedTransaction<Region>,
+	) => Effect.Effect<A, E, R | Transaction<Region>>,
+	options?: SdkTransactionOptions,
+): Effect.Effect<
+	A,
+	E | StatementScopeError | StatementUnsupported | TransactionFailure,
+	Exclude<R, Transaction<RegionBound>> | Surreal | Capability.Transactions
+> =>
+	Effect.gen(function* () {
+		if ((yield* activeTransaction) || (yield* inTransactionScope))
+			return yield* Effect.fail(scopeError('withScopedTransaction'));
+		// Dynamic consumers can run an Effect with an HTTP-only layer even
+		// though a typed caller must provide the transaction capability.
+		if (
+			(yield* Effect.serviceOption(Capability.Transactions))._tag ===
+			'None'
+		)
+			return yield* Effect.fail(unsupported());
+		const db = yield* Surreal;
+		return yield* db.withTransaction<A, E, R>(
+			(tx) => body(Object.freeze({ execute: scopedExecutor(tx) })),
+			options,
+		);
+	}).pipe(
+		withClientSpan('withScopedTransaction', {
+			kind: 'client',
+			attributes: { 'db.system.name': 'surrealdb' },
+		}),
 	);

@@ -27,10 +27,14 @@ use surrealdb::engine::any::Any;
 use super::context::{CallContext, WorkRequest};
 use super::result::run_captured;
 use super::{SurrealKitMcp, error};
+use crate::compile::{CompileOpts, compile_project};
 use crate::config::connect;
+use crate::constants::DEFAULT_ROOT_DIR;
 use crate::paths::safe_join;
-use crate::project::Target;
-use crate::selection::Selection;
+use crate::project::{CONFIG_FILE_NAME, ProjectConfig, Target};
+use crate::selection::{Selection, select_modules};
+use crate::typegen::{LoadedDocument, SchemaDocument, TypegenOpts};
+use crate::variables::{TemplateVars, build_project_vars};
 
 /// Connect to the one target this call operates on.
 ///
@@ -104,8 +108,8 @@ pub struct SyncInput {
 	/// Stop at the first apply error instead of continuing. Default: true.
 	#[serde(default = "default_true")]
 	pub fail_fast: bool,
-	/// Apply changed files but leave stale entities in place. Never needs
-	/// confirmation, because nothing is removed.
+	/// Apply changed files but leave stale entities in place. Skips the
+	/// pruning confirmation only.
 	#[serde(default)]
 	pub no_prune: bool,
 	/// Permit pruning even when the database looks shared with another project.
@@ -123,6 +127,10 @@ pub struct SyncInput {
 	/// objects that are no longer in the schema files.
 	#[serde(default)]
 	pub confirm: bool,
+	/// Confirm running project-configured formatters and emitters for this call.
+	/// Requires the server's --allow-configured-commands flag.
+	#[serde(default)]
+	pub confirm_commands: bool,
 }
 
 fn default_true() -> bool {
@@ -176,6 +184,22 @@ pub struct ApplyInput {
 	pub confirm: bool,
 }
 
+/// Compile has no target, connection or output options.
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct CompileInput {
+	/// Modules to compile. Omit for all declared modules or the default schema.
+	pub schema: Vec<String>,
+	/// Select every declared module.
+	pub all: bool,
+	/// Omit dependencies of the selected modules.
+	pub no_deps: bool,
+	/// Project folder relative to the server root. Defaults to --folder or ./database.
+	pub folder: Option<String>,
+	/// Template variables overriding the project's variables and server flags.
+	pub vars: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TypegenInput {
 	#[serde(flatten)]
@@ -186,6 +210,10 @@ pub struct TypegenInput {
 	/// way.
 	#[serde(default)]
 	pub write: bool,
+	/// Confirm running project-configured formatters and emitters for this call.
+	/// Requires the server's --allow-configured-commands flag.
+	#[serde(default)]
+	pub confirm_commands: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -551,7 +579,9 @@ impl SurrealKitMcp {
 		               that are no longer defined there. Idempotent -- re-running with \
 		               unchanged files is a no-op. Because pruning DROPS objects and the \
 		               data they hold, this refuses to run without confirm: true unless \
-		               you pass dry_run or no_prune. Call it with dry_run first to see the \
+		               you pass dry_run or no_prune. Configured formatters and emitters require \
+		               startup opt-in and confirm_commands: true except in a dry run. \
+		               Call it with dry_run first to see the \
 		               plan. Watch mode is not available over MCP (a watch loop never \
 		               returns); run `surrealkit sync --watch` in a terminal instead.",
 		annotations(
@@ -597,6 +627,9 @@ impl SurrealKitMcp {
 			},
 			|| async move {
 				let ctx = server.context(&input.work)?;
+				if !input.dry_run {
+					server.check_configured_commands(&ctx.typegen, input.confirm_commands)?;
+				}
 				let selection = ctx.selection(&input.work)?;
 				if selection.pairs() == 0 {
 					bail!(
@@ -623,6 +656,14 @@ impl SurrealKitMcp {
 
 				let typegen_ts_out = ctx.typegen.typescript_path()?;
 				let typegen_json_out = ctx.typegen.json_path()?;
+				if ctx.project.definitions.strict_duplicates {
+					let all_files: Vec<&crate::schema_state::SchemaFile> =
+						sources.iter().flat_map(|(_, _, files)| files.iter()).collect();
+					crate::compile::reject_strict_duplicates(
+						&all_files,
+						input.allow_all_statements,
+					)?;
+				}
 				let (db, target) = connect_single(&selection).await?;
 				let mut modules = Vec::new();
 				// Modules arrive in dependency order, so a failure stops the rest:
@@ -649,6 +690,7 @@ impl SurrealKitMcp {
 						typegen_schema_version: ctx.typegen.schema_version()?,
 						typegen_emitters: ctx.typegen.emitters()?,
 						typegen_acknowledge: ctx.typegen.acknowledgements()?,
+						strict_duplicates: ctx.project.definitions.strict_duplicates,
 					};
 					crate::sync::run_sync_with_filesystem_sources(&db, opts, layout, files)
 						.await
@@ -870,15 +912,78 @@ impl SurrealKitMcp {
 		.await
 	}
 
+	/// Compile project files with the same offline engine as the CLI.
+	#[tool(
+		name = "compile",
+		description = "Compile local schema files in dependency order and return schema document v2. \
+		               Uses the embedded in-memory engine without network access. Does not write project files \
+		               or run configured commands. Requires kv-mem. The engine uses system temporary storage.",
+		annotations(
+			title = "Compile schema offline",
+			read_only_hint = true,
+			destructive_hint = false,
+			idempotent_hint = true,
+			open_world_hint = false
+		)
+	)]
+	pub async fn compile(&self, Parameters(input): Parameters<CompileInput>) -> CallToolResult {
+		run_captured(
+			|doc: &SchemaDocument| {
+				format!("Compiled {} table(s), {}", doc.tables.len(), doc.semantic_digest)
+			},
+			|| async move {
+				// Do not resolve a connection or merge ambient variables. Pass an explicit
+				// path even without a config so neither loader falls back to the process cwd.
+				let server = self.config();
+				let path = ProjectConfig::discover(&server.root)
+					.unwrap_or_else(|| server.root.join(CONFIG_FILE_NAME));
+				let project = if path.exists() {
+					ProjectConfig::load(Some(&path))?
+				} else {
+					ProjectConfig::default()
+				};
+				let folder = match input.folder {
+					Some(relative) => safe_join(&server.root, &relative)?,
+					None => server
+						.root
+						.join(server.overrides.folder.as_deref().unwrap_or(DEFAULT_ROOT_DIR)),
+				};
+				let modules = select_modules(&project, &input.schema, input.all, input.no_deps)?;
+				let mut flags = server.vars.clone();
+				flags.extend(input.vars);
+				let opts = CompileOpts {
+					vars: TemplateVars {
+						vars: build_project_vars(&flags, Some(&path))?,
+					},
+					experimental: project.typegen.experimental.clone(),
+					expected_engine: project.typegen.engine.clone(),
+					strict_duplicates: project.definitions.strict_duplicates,
+				};
+				let document =
+					compile_project(&project, &folder.to_string_lossy(), &modules, &opts)
+						.await?
+						.document;
+				crate::typegen::report_diagnostics(
+					&document.diagnostics,
+					true,
+					&project.typegen.acknowledgements()?,
+				)?;
+				Ok(document)
+			},
+		)
+		.await
+	}
+
 	/// Introspect the live schema into a typed document.
 	#[tool(
 		name = "typegen",
-		description = "Introspect the target database and return a typed schema document: \
-		               tables with their fields, events and indexes, plus functions, params, \
-		               analyzers, accesses and more. Read-only unless write: true, which \
-		               also saves it to [typegen] json in surrealkit.toml, or to \
+		description = "Introspect the target database and return the schema document selected by \
+		               [typegen] schema_version (default 1). Only version 1 can include generatedAt, \
+		               controlled by [typegen] generated_at. Read-only unless write: true, which \
+		               saves the same document to [typegen] json in surrealkit.toml, or to \
 		               <folder>/types/schema.json when that is unset, and regenerates \
-		               TypeScript when [typegen] typescript is configured.",
+		               TypeScript when [typegen] typescript is configured. Running configured \
+		               formatters or emitters requires startup opt-in and confirm_commands: true.",
 		annotations(
 			title = "Generate types",
 			read_only_hint = false,
@@ -890,59 +995,62 @@ impl SurrealKitMcp {
 	pub async fn typegen(&self, Parameters(input): Parameters<TypegenInput>) -> CallToolResult {
 		let server = self.clone();
 		run_captured(
-			|doc: &crate::typegen::SchemaTypes| {
-				format!(
-					"{} table(s), {} function(s), {} param(s)",
-					doc.tables.len(),
-					doc.functions.len(),
-					doc.params.len()
-				)
+			|doc: &LoadedDocument| {
+				let (tables, functions, params) = match doc {
+					LoadedDocument::V1(v1) => {
+						(v1.tables.len(), v1.functions.len(), v1.params.len())
+					}
+					LoadedDocument::V2(v2) => {
+						(v2.tables.len(), v2.functions.len(), v2.params.len())
+					}
+				};
+				format!("{tables} table(s), {functions} function(s), {params} param(s)")
 			},
 			|| async move {
 				let ctx = server.context(&input.work)?;
-				let json_out = ctx.typegen.json_path()?;
-				let ts_out = ctx.typegen.typescript_path()?;
-				let schema_version = ctx.typegen.schema_version()?;
-				let emitters = ctx.typegen.emitters()?;
-				let acknowledge = ctx.typegen.acknowledgements()?;
-				let omit_generated_at = !ctx.typegen.stamps_generated_at();
+				if input.write {
+					server.check_configured_commands(&ctx.typegen, input.confirm_commands)?;
+				}
 				let selection = ctx.selection(&input.work)?;
 				let target = selection.typegen_target(!input.work.schema.is_empty())?;
+				if ctx.project.definitions.strict_duplicates {
+					let mut all_files = Vec::new();
+					for module in selection.modules_for(target) {
+						let layout = ctx.layout(&module);
+						let schema_dir = layout.schema_dir();
+						if schema_dir.exists() {
+							all_files.extend(crate::schema_state::collect_schema_files_at(
+								layout.folder(),
+								&schema_dir,
+							)?);
+						}
+					}
+					let file_refs: Vec<&crate::schema_state::SchemaFile> =
+						all_files.iter().collect();
+					crate::compile::reject_strict_duplicates(&file_refs, false)?;
+				}
 				let db = connect(target.cfg())
 					.await
 					.with_context(|| format!("connecting to target {:?}", target.name()))?;
-				let doc = crate::typegen::generate_v1_checked(
-					&db,
-					ctx.typegen.strict,
-					&acknowledge,
-					omit_generated_at,
-				)
-				.await?;
-				if input.write {
-					let _guard = server.lock_folder(&ctx.folder).await;
-					crate::typegen::run_typegen(
-						&db,
-						&ctx.folder,
-						crate::typegen::TypegenOpts {
-							out: json_out,
-							// Never true: on stdio, stdout is the JSON-RPC channel.
-							stdout: false,
-							pretty: true,
-							ts_out,
-							ts_format: ctx.typegen.format.clone(),
-							ts_table_constants: ctx.typegen.table_constants,
-							strict: ctx.typegen.strict,
-							check: false,
-							omit_generated_at,
-							schema_version,
-							emitters,
-							acknowledge,
-							emitter_failures_fatal: false,
-						},
-					)
-					.await?;
+				let mut opts = TypegenOpts {
+					pretty: true,
+					strict: ctx.typegen.strict,
+					omit_generated_at: !ctx.typegen.stamps_generated_at(),
+					schema_version: ctx.typegen.schema_version()?,
+					acknowledge: ctx.typegen.acknowledgements()?,
+					// stdout remains the JSON-RPC channel. A read never resolves output commands.
+					..TypegenOpts::default()
+				};
+				if !input.write {
+					return crate::typegen::typegen_document(&db, None, opts).await;
 				}
-				Ok(doc)
+				let _guard = server.lock_folder(&ctx.folder).await;
+				opts.out = ctx.typegen.json_path()?;
+				opts.ts_out = ctx.typegen.typescript_path()?;
+				opts.ts_format.clone_from(&ctx.typegen.format);
+				opts.ts_table_constants = ctx.typegen.table_constants;
+				opts.emitters = ctx.typegen.emitters()?;
+				crate::typegen::typegen_document(&db, Some(&ctx.folder), opts).await
 			},
 		)
 		.await

@@ -9,16 +9,26 @@
  */
 import { Data, Effect } from 'effect';
 
-import { semanticDigest } from './canonical.js';
-import { compare, IdRegistry, ModuleScope, profileFor } from './context.js';
+import { storePin } from '../internal/store-pin.js';
+import { canonicalJson, semanticDigest } from './canonical.js';
+import {
+	compare,
+	IdRegistry,
+	idProfile,
+	ModuleScope,
+	profileFor,
+} from './context.js';
 import {
 	type DocumentError,
 	decodeDocument,
+	keyAlias,
+	keyParts,
+	keyPartsProblem,
 	type SchemaDocument,
 	type SurrealFunction,
 	type Table,
 } from './document.js';
-import { printKind } from './kinds.js';
+import { printKind, unarySchema } from './kinds.js';
 import { functionIdentifier, propertyKey } from './names.js';
 import {
 	decodeOptions,
@@ -177,9 +187,82 @@ const checkNames = (
 	return exports;
 };
 
+/**
+ * The diagnostic code of an entry of the `fields` option that names nothing
+ * in the schema document: an error, unless the options acknowledge it.
+ */
+const FIELD_UNKNOWN = 'option-field-unknown';
+
+/**
+ * Checks the keys of the `fields` option against the document. An entry is
+ * keyed `<table>.<path>` for a declared field or one of its parents,
+ * `<table>.id` for a record id, or a function's name. One that names
+ * nothing changes nothing, which is how a misspelt key goes unnoticed, so
+ * it fails generation; acknowledged (`option-field-unknown`), it is a
+ * warning. A named part of a record id takes no settings at all: it is the
+ * id's part, with the id's schema.
+ */
+const checkFieldOptions = (
+	document: SchemaDocument,
+	options: EmitterOptions,
+	warnings: string[],
+): void => {
+	const keys = Object.keys(options.fields ?? {});
+	if (keys.length === 0) return;
+	const known = new Set<string>(document.functions.map((fn) => fn.name));
+	const parts = new Map<string, string>();
+	for (const table of document.tables) {
+		known.add(`${table.name}.id`);
+		for (const field of table.fields) {
+			if (
+				keyAlias(table, field) &&
+				options.fields?.[`${table.name}.${field.path[0]}`]
+			)
+				fail(
+					`a record-key alias takes no field overrides: ${table.name}.${field.path[0]}`,
+				);
+			for (let depth = 1; depth <= field.path.length; depth++) {
+				known.add(
+					`${table.name}.${field.path.slice(0, depth).join('.')}`,
+				);
+			}
+		}
+		for (const part of keyParts(table) ?? []) {
+			parts.set(`${table.name}.${part.name}`, table.name);
+		}
+	}
+	const derived = keys.filter((key) => parts.has(key)).sort(compare);
+	if (derived.length > 0) {
+		fail(
+			`the emitter options (fields) hold settings for a named part of a record id. A part takes none: it is the id's part in every row, with the id's schema, and no write takes it. Its integer profile is the one set for the id, and its datetimes are SDK values, as in every key:\n${derived
+				.map(
+					(key) =>
+						`  ${json(key)} (a part of ${json(`${parts.get(key)}.id`)})`,
+				)
+				.join('\n')}`,
+		);
+	}
+	const unknown = keys.filter((key) => !known.has(key)).sort(compare);
+	if (unknown.length === 0) return;
+	const listed = unknown.map((key) => `  ${json(key)}`).join('\n');
+	const reason = options.acknowledge?.[FIELD_UNKNOWN];
+	if (reason === undefined) {
+		fail(
+			`the emitter options (fields) hold ${unknown.length === 1 ? 'an entry that names' : 'entries that name'} nothing in the schema document, so ${unknown.length === 1 ? 'its' : 'their'} settings apply to nothing; an entry is keyed \`<table>.<path>\` for a declared field, \`<table>.id\` for a record id, or a function's name. Correct or remove ${unknown.length === 1 ? 'it' : 'them'}, or acknowledge \`${FIELD_UNKNOWN}\` with a reason in the emitter options (acknowledge):\n${listed}`,
+		);
+	}
+	for (const key of unknown) {
+		warnings.push(
+			`options: ${FIELD_UNKNOWN} (${key}): the entry names nothing in the schema document and applies to nothing (acknowledged: ${reason})`,
+		);
+	}
+};
+
 interface IdExpression {
 	readonly code: string;
 	readonly dependencies: ReadonlySet<string>;
+	/** The names of the key's parts, when the id names them. */
+	readonly parts?: ReadonlyArray<string>;
 }
 
 /** Print keys first so references used only in keys participate in name checks. */
@@ -190,20 +273,20 @@ const printIdKeys = (
 	warnings: string[],
 ): ReadonlyMap<string, IdExpression> => {
 	const keys = new Map<string, IdExpression>();
-	for (const { name, idKey } of tables) {
+	for (const table of tables) {
+		const { name, idKey } = table;
 		if (idKey === undefined) continue;
 		const scope = new ModuleScope(registry, warnings);
 		const location = `${name}.id`;
-		// A key is checked against the SDK value it decodes from (`sameKey`), so
-		// datetimes in it stay SDK values whatever the datetime profile: the
-		// lossy Effect DateTime would differ from every valid key.
-		const profile = {
-			...profileFor(options, location),
-			datetime: 'sdk' as const,
-		};
+		const parts = keyParts(table)?.map((part) => part.name);
 		keys.set(name, {
-			code: printKind(idKey, { scope, profile, location }),
+			code: printKind(idKey, {
+				scope,
+				profile: idProfile(options, name),
+				location,
+			}),
 			dependencies: scope.ids,
+			...(parts !== undefined && { parts }),
 		});
 	}
 	return keys;
@@ -273,9 +356,16 @@ const printIds = (
 	for (const [table, name] of registry.tables) {
 		const idKey = keys.get(table);
 		const brand = `Schema.brand(${json(`${options.store}/${table}`)})`;
-		const key = idKey === undefined ? '' : `, { key: ${idKey.code} }`;
+		const key =
+			idKey === undefined
+				? ''
+				: idKey.parts === undefined
+					? `, { key: ${idKey.code} }`
+					: `, { key: ${idKey.code}, parts: ${jsonList(idKey.parts)} }`;
 		const note = registry.isDefined(table)
-			? ''
+			? idKey?.parts === undefined
+				? ''
+				: `, whose key names its parts: ${idKey.parts.map((part) => `\`${part}\``).join(', ')}`
 			: ' (referenced, not defined in this schema)';
 		declarations.set(name, {
 			code: [
@@ -323,9 +413,11 @@ const printFunction = (
 	const args = fn.args.map((arg) => {
 		const code = printKind(arg.kind, ctx(`${fn.name}($${arg.name})`));
 		if (!arg.optional) return code;
-		return arg.omittable
-			? `Schema.optional(${code})`
-			: `Schema.UndefinedOr(${code})`;
+		return unarySchema(
+			arg.omittable ? 'Schema.optional' : 'Schema.UndefinedOr',
+			code,
+			profileFor(options, fn.name).pipeable,
+		);
 	});
 	const returns =
 		fn.returns === undefined
@@ -345,11 +437,75 @@ const printFunction = (
 	].join('\n');
 };
 
-const printManifest = (
+function contractOf(
 	document: SchemaDocument,
 	options: EmitterOptions,
+	sha256: ((text: string) => string) | undefined,
+) {
+	// Field-specific codecs and presence rules can differ even when the
+	// database schema and the package-wide profile agree.
+	const fields = options.fields;
+	const fieldsDigest =
+		options.layer && sha256 && fields && Object.keys(fields).length
+			? `sha256:${sha256(canonicalJson(fields))}`
+			: undefined;
+	return {
+		store: options.store,
+		semanticDigest: document.semanticDigest,
+		source: {
+			engine: document.provenance.engine.version,
+			adapter: document.provenance.adapter,
+		},
+		peers: PEER_VERSIONS,
+		emitter: { name: 'effect-surrealkit', version: EMITTER_VERSION },
+		profile: {
+			int: options.int ?? 'safe-number',
+			datetime: options.datetime ?? 'sdk',
+			...(fieldsDigest === undefined ? {} : { fieldsDigest }),
+		},
+	};
+}
+
+/** The guard is opt-in. Its only schema input is the same verified document
+ * that produced the descriptors and manifest. */
+function printLayer(
+	document: SchemaDocument,
+	contract: ReturnType<typeof contractOf>,
+	ext: string,
+	sha256: (s: string) => string,
+): string {
+	const pin = `sha256:${sha256(storePin(contract, document))}`;
+	return assemble(
+		[
+			'import { Context, type Effect, Layer } from "effect";',
+			'import { checkStore, layerSurreal } from "effect-surrealkit/client";',
+			'import type {} from "surrealdb";',
+			`import { store, type Store } from "./_store${ext}";`,
+			`import { manifest } from "./manifest${ext}";`,
+		].join('\n'),
+		[
+			'/** A store checked against this session and an independent introspection document. */',
+			`export class StoreService extends Context.Service<StoreService, Store>()(${json(`effect-surrealkit/store/${contract.store}/${pin}`)}) {}`,
+			'',
+			'/** Supply a fresh SurrealKit typegen document for this namespace and database. */',
+			'export const check = <E, R>(observed: Effect.Effect<unknown, E, R>) =>',
+			`\tcheckStore(store, manifest, ${json(pin)}, observed);`,
+			'',
+			'/** The checked descriptors and Kit client reuse the Surreal service supplied by the caller. */',
+			'export const layer = <E, R>(observed: Effect.Effect<unknown, E, R>) =>',
+			'\tLayer.merge(layerSurreal, Layer.effect(StoreService, check(observed)));',
+		].join('\n'),
+	);
+}
+
+const printManifest = (
+	document: SchemaDocument,
+	contract: ReturnType<typeof contractOf>,
 ): string => {
-	const { generator, engine, adapter, source } = document.provenance;
+	const { generator, source } = document.provenance;
+	const fields = contract.profile.fieldsDigest;
+	const suffix =
+		fields === undefined ? '' : `, fieldsDigest: ${json(fields)}`;
 	const sourceLines =
 		source.kind === 'compile'
 			? [
@@ -360,19 +516,19 @@ const printManifest = (
 	return [
 		'/** What these modules were generated from, and how. */',
 		'export const manifest = {',
-		`\tstore: ${json(options.store)},`,
-		`\tsemanticDigest: ${json(document.semanticDigest)},`,
-		`\temitter: { name: "effect-surrealkit", version: ${json(EMITTER_VERSION)} },`,
-		`\tprofile: { int: ${json(options.int ?? 'safe-number')}, datetime: ${json(options.datetime ?? 'sdk')} },`,
-		`\tpeers: { effect: ${json(PEER_VERSIONS.effect)}, surrealdb: ${json(PEER_VERSIONS.surrealdb)} },`,
+		`\tstore: ${json(contract.store)},`,
+		`\tsemanticDigest: ${json(contract.semanticDigest)},`,
+		`\temitter: { name: "effect-surrealkit", version: ${json(contract.emitter.version)} },`,
+		`\tprofile: { int: ${json(contract.profile.int)}, datetime: ${json(contract.profile.datetime)}${suffix} },`,
+		`\tpeers: { effect: ${json(contract.peers.effect)}, surrealdb: ${json(contract.peers.surrealdb)} },`,
 		'\tsource: {',
 		...sourceLines,
 		`\t\tsurrealkit: ${json(generator.version)},`,
 		...(generator.commit === undefined
 			? []
 			: [`\t\tcommit: ${json(generator.commit)},`]),
-		`\t\tengine: ${json(engine.version)},`,
-		`\t\tadapter: ${json(adapter)},`,
+		`\t\tengine: ${json(contract.source.engine)},`,
+		`\t\tadapter: ${json(contract.source.adapter)},`,
 		'\t},',
 		`\ttables: ${jsonList(document.tables.map((table) => table.name))},`,
 		`\tfunctions: ${jsonList(document.functions.map((fn) => fn.name))},`,
@@ -479,6 +635,14 @@ export const emit = (
 	hooks: GenerateHooks = {},
 ): GenerateResult => {
 	gateDiagnostics(document, options);
+	for (const table of document.tables) {
+		const problem = keyPartsProblem(table);
+		if (problem !== undefined) {
+			fail(
+				`the schema document is not consistent: table \`${table.name}\` ${problem}`,
+			);
+		}
+	}
 	if (hooks.sha256 !== undefined) {
 		const actual = semanticDigest(
 			document as unknown as Record<string, unknown>,
@@ -502,17 +666,21 @@ export const emit = (
 			return `document: ${d.code}${where === '' ? '' : ` (${where})`}: ${d.reason}`;
 		});
 	const tables = [...document.tables].sort((a, b) => compare(a.name, b.name));
+	checkFieldOptions(document, options, warnings);
 
-	const relationsOf = (name: string) => {
-		const ins: string[] = [];
-		const outs: string[] = [];
-		for (const table of tables) {
-			if (table.type.kind !== 'relation') continue;
-			if (table.type.in.includes(name)) ins.push(table.name);
-			if (table.type.out.includes(name)) outs.push(table.name);
+	// Visit each endpoint once in sorted relation order. Repeating a table
+	// in an endpoint list must not duplicate the relation in its descriptor.
+	const relations = new Map<string, { in: string[]; out: string[] }>();
+	for (const { name, type } of tables) {
+		if (type.kind !== 'relation') continue;
+		for (const side of ['in', 'out'] as const) {
+			for (const endpoint of new Set(type[side])) {
+				const entry = relations.get(endpoint) ?? { in: [], out: [] };
+				entry[side].push(name);
+				relations.set(endpoint, entry);
+			}
 		}
-		return { in: ins, out: outs };
-	};
+	}
 
 	const files: GeneratedFile[] = [];
 	for (const table of tables) {
@@ -521,7 +689,7 @@ export const emit = (
 			table,
 			scope,
 			options,
-			relations: relationsOf(table.name),
+			relations: relations.get(table.name) ?? { in: [], out: [] },
 		});
 		const ownId = registry.table(table.name);
 		const reexport = `export { ${ownId} } from "./ids${ext}";`;
@@ -589,7 +757,8 @@ export const emit = (
 		content: assemble(imports(idsBody, new Set(), false, ext), idsBody),
 	});
 
-	const manifestBody = printManifest(document, options);
+	const contract = contractOf(document, options, hooks.sha256);
+	const manifestBody = printManifest(document, contract);
 	files.push({
 		path: 'manifest.ts',
 		content: assemble('', manifestBody),
@@ -599,7 +768,23 @@ export const emit = (
 		content: printStore(tables, functions, registry, options, ext),
 	});
 
+	if (options.layer) {
+		if (files.some((f) => f.path === '_layer.ts'))
+			fail('the store Layer reserves _layer.ts');
+		const digest =
+			hooks.sha256 ??
+			fail(
+				'the store Layer requires a SHA-256 hook to verify the document',
+			);
+		files.push({
+			path: '_layer.ts',
+			content: printLayer(document, contract, ext, digest),
+		});
+	}
 	const barrel = [
+		...(options.layer
+			? [`export * as storeLayer from "./_layer${ext}";`]
+			: []),
 		`export * from "./ids${ext}";`,
 		...tables.map(
 			(table) => `export * from "./${registry.file(table.name)}${ext}";`,

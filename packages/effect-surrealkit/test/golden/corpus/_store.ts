@@ -8,6 +8,7 @@ import { AttachmentTable } from "./attachment.js";
 import { AuditLogTable } from "./audit-log.js";
 import { BagTable } from "./bag.js";
 import { DocTable } from "./doc.js";
+import { DrawnFromEdge, DrawnFromTable } from "./drawn-from.js";
 import { FollowsEdge, FollowsTable } from "./follows.js";
 import { fn_doc_related, fn_double, fn_greet, fn_now, fn_optional_first, fn_prep } from "./functions.js";
 import { IdArrayTable } from "./id-array.js";
@@ -26,6 +27,8 @@ import { OrgTable } from "./org.js";
 import { PersonTable } from "./person.js";
 import { PurchaseTable } from "./purchase.js";
 import { RatesEdge, RatesTable } from "./rates.js";
+import { ReadingTable } from "./reading.js";
+import { SampleTable } from "./sample.js";
 import { SinkTable } from "./sink.js";
 import { TeamSizeTable } from "./team-size.js";
 import { TeamTable } from "./team.js";
@@ -39,6 +42,7 @@ export interface Store {
 		readonly audit_log: typeof AuditLogTable;
 		readonly bag: typeof BagTable;
 		readonly doc: typeof DocTable;
+		readonly drawn_from: typeof DrawnFromTable;
 		readonly follows: typeof FollowsTable;
 		readonly id_array: typeof IdArrayTable;
 		readonly id_implicit: typeof IdImplicitTable;
@@ -56,6 +60,8 @@ export interface Store {
 		readonly person: typeof PersonTable;
 		readonly purchase: typeof PurchaseTable;
 		readonly rates: typeof RatesTable;
+		readonly reading: typeof ReadingTable;
+		readonly sample: typeof SampleTable;
 		readonly sink: typeof SinkTable;
 		readonly team: typeof TeamTable;
 	};
@@ -64,6 +70,7 @@ export interface Store {
 		readonly team_size: typeof TeamSizeTable;
 	};
 	readonly edges: {
+		readonly drawn_from: typeof DrawnFromEdge;
 		readonly follows: typeof FollowsEdge;
 		readonly knows: typeof KnowsEdge;
 		readonly likes: typeof LikesEdge;
@@ -89,6 +96,7 @@ export const store: Store = SurrealSchema.store({
 		audit_log: AuditLogTable,
 		bag: BagTable,
 		doc: DocTable,
+		drawn_from: DrawnFromTable,
 		follows: FollowsTable,
 		id_array: IdArrayTable,
 		id_implicit: IdImplicitTable,
@@ -106,6 +114,8 @@ export const store: Store = SurrealSchema.store({
 		person: PersonTable,
 		purchase: PurchaseTable,
 		rates: RatesTable,
+		reading: ReadingTable,
+		sample: SampleTable,
 		sink: SinkTable,
 		team: TeamTable,
 	},
@@ -114,6 +124,7 @@ export const store: Store = SurrealSchema.store({
 		team_size: TeamSizeTable,
 	},
 	edges: {
+		drawn_from: DrawnFromEdge,
 		follows: FollowsEdge,
 		knows: KnowsEdge,
 		likes: LikesEdge,

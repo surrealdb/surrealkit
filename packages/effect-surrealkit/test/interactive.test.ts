@@ -11,11 +11,11 @@ import {
 } from 'effect';
 import { TestClock } from 'effect/testing';
 import {
-	CallTerminatedError,
-	Features,
-	QueryError,
 	Surreal,
-	UnsupportedFeatureError,
+	SurrealCallTerminatedError,
+	SurrealQueryError,
+	SurrealTimeoutError,
+	SurrealTransactionOutcomeUnknownError,
 } from 'surrealdb';
 import { describe, expect, it } from 'vitest';
 
@@ -34,6 +34,7 @@ import {
 	timed,
 	withTransaction,
 } from '../src/client/index.js';
+import { UnsupportedCapability } from '../src/client/internal/classify.js';
 import type { TransactionHandle } from '../src/client/internal/transport.js';
 import { LiveStatementTypeId, make } from '../src/statement/index.js';
 import { scriptedTransport } from '../src/testing/fake.js';
@@ -345,6 +346,63 @@ describe('interactive transactions', () => {
 		]);
 	});
 
+	it('does not retry a conflict made by the body, even with a reported cause', async () => {
+		const client = fake({ change: conflict() });
+		let made: StatementConflict | undefined;
+		const error = await fail(
+			client.withTransaction(
+				(tx) =>
+					Effect.gen(function* () {
+						const reported = yield* Effect.flip(tx.run(change));
+						if (!(reported instanceof StatementConflict))
+							return yield* Effect.fail(reported);
+						made = new StatementConflict({
+							statement: reported.statement,
+							message: reported.message,
+							cause: reported.cause,
+						});
+						return yield* Effect.fail(made);
+					}),
+				{ retry: Schedule.recurs(2) },
+			),
+		);
+		expect(error).toBe(made);
+		expect(client.calls.map(({ statement }) => statement)).toEqual([
+			'begin',
+			'change',
+			'cancel',
+		]);
+	});
+
+	it('retries a reported conflict once, but the same object from an earlier attempt cannot replay', async () => {
+		const client = fake({ change: conflict() });
+		let previous: StatementConflict | undefined;
+		const error = await fail(
+			client.withTransaction(
+				(tx) =>
+					Effect.gen(function* () {
+						if (previous !== undefined)
+							return yield* Effect.fail(previous);
+						const reported = yield* Effect.flip(
+							tx.transaction([bind(change)]),
+						);
+						if (reported instanceof StatementConflict)
+							previous = reported;
+						return yield* Effect.fail(reported);
+					}),
+				{ retry: Schedule.recurs(3) },
+			),
+		);
+		expect(error).toBe(previous);
+		expect(client.calls.map(({ statement }) => statement)).toEqual([
+			'begin',
+			'change',
+			'cancel',
+			'begin',
+			'cancel',
+		]);
+	});
+
 	it('reports scoped decoding while writes are still provisional', async () => {
 		const client = fake({ change: 'wrong codec' });
 		const error = await fail(
@@ -432,9 +490,11 @@ describe('interactive transactions', () => {
 	it('maps responding server rejections separately from a lost commit reply', async () => {
 		let cancels = 0;
 		let attempts = 0;
-		const rejection = new QueryError({
-			kind: 'Query',
+		const rejection = new SurrealQueryError({
+			code: -32000,
 			message: 'commit refused',
+			statement: undefined,
+			details: undefined,
 		});
 		const rejected = usingHandle({
 			send: async () => [],
@@ -454,7 +514,10 @@ describe('interactive transactions', () => {
 		expect(error).toMatchObject({ cause: rejection });
 		expect(cancels).toBe(1);
 
-		const lost = new CallTerminatedError();
+		const lost = new SurrealCallTerminatedError({
+			method: 'query',
+			reason: 'disconnected',
+		});
 		const ambiguous = usingHandle({
 			send: async () => [],
 			commit: async () => {
@@ -474,6 +537,83 @@ describe('interactive transactions', () => {
 		expect(unknown).toMatchObject({ cause: lost });
 		expect(attempts).toBe(1);
 		expect(cancels).toBe(1);
+	});
+
+	it.each([
+		false,
+		true,
+	])('preserves commit timeout delivery when sent is %s', async (sent) => {
+		const timeout = new SurrealTimeoutError({ sent });
+		let attempts = 0;
+		const client = usingHandle({
+			send: async () => [],
+			commit: async () => {
+				attempts++;
+				throw timeout;
+			},
+			cancel: async () => {},
+		});
+		const error = await fail(
+			client.withTransaction(() => Effect.void, {
+				retry: Schedule.recurs(2),
+			}),
+		);
+		expect(error).toMatchObject(
+			sent
+				? { _tag: 'TransactionOutcomeUnknown', cause: timeout }
+				: {
+						_tag: 'StatementRequestError',
+						delivery: 'never-sent',
+						cause: timeout,
+					},
+		);
+		expect(attempts).toBe(1);
+	});
+
+	it('keeps the SDK commit cause and never borrows it for another transaction', async () => {
+		const conflict = new SurrealQueryError({
+			code: -32000,
+			message: 'conflict',
+			statement: undefined,
+			details: { kind: 'TransactionConflict' },
+		});
+		const unknown = new SurrealTransactionOutcomeUnknownError({
+			cause: new SurrealCallTerminatedError({
+				method: 'commit',
+				reason: 'disconnected',
+			}),
+		});
+		const replies = [conflict, unknown];
+		let commits = 0;
+		let cancels = 0;
+		const client = usingHandle({
+			send: async () => [],
+			commit: async () => {
+				throw replies[commits++];
+			},
+			cancel: async () => {
+				cancels++;
+			},
+		});
+		const reported = await fail(client.withTransaction(() => Effect.void));
+		expect(reported).toBeInstanceOf(StatementConflict);
+		if (!(reported instanceof StatementConflict)) return;
+		expect(reported.cause).toBe(conflict);
+		const retry = Schedule.recurs(2);
+		expect(
+			await fail(
+				client.withTransaction(() => Effect.fail(reported), { retry }),
+			),
+		).toBe(reported);
+		expect(cancels).toBe(2);
+		const lost = await fail(
+			client.withTransaction(() => Effect.void, { retry }),
+		);
+		expect(lost).toBeInstanceOf(TransactionOutcomeUnknown);
+		if (lost instanceof TransactionOutcomeUnknown)
+			expect(lost.cause).toBe(unknown);
+		expect(commits).toBe(2);
+		expect(cancels).toBe(2);
 	});
 
 	it('waits exactly 30 seconds for a missing commit acknowledgement before failing once', async () => {
@@ -542,10 +682,12 @@ describe('interactive transactions', () => {
 	});
 
 	it('rejects an unavailable interactive transaction before starting the body', async () => {
-		const sdk = new Surreal();
+		// A connection whose layer provides no interactive transactions.
 		const missing = makeClient({
-			query: sdk.query.bind(sdk),
-			transaction: sdk.transaction.bind(sdk),
+			runEffect: (program) =>
+				Effect.runPromise(
+					Effect.provideService(program, Surreal, {} as never),
+				),
 		});
 		const unavailable = fake({
 			begin: unsupported('interactive transaction'),
@@ -558,7 +700,7 @@ describe('interactive transactions', () => {
 		expect(refused).toBeInstanceOf(StatementUnsupported);
 		expect(refused).toMatchObject({
 			feature: 'interactive transaction',
-			cause: new UnsupportedFeatureError(Features.Transactions),
+			cause: new UnsupportedCapability('transactions'),
 		});
 	});
 

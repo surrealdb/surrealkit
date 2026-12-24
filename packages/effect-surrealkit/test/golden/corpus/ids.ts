@@ -28,6 +28,10 @@ export type BagId = typeof BagId.Type;
 export const DocId = SurrealSchema.RecordIdFor("doc").pipe(Schema.brand("corpus/doc"));
 export type DocId = typeof DocId.Type;
 
+/** Record id of `drawn_from`. */
+export const DrawnFromId = SurrealSchema.RecordIdFor("drawn_from", { key: Schema.Tuple([SurrealSchema.Uuid, SurrealSchema.Uuid]) }).pipe(Schema.brand("corpus/drawn_from"));
+export type DrawnFromId = typeof DrawnFromId.Type;
+
 /** Record id of `follows`. */
 export const FollowsId = SurrealSchema.RecordIdFor("follows").pipe(Schema.brand("corpus/follows"));
 export type FollowsId = typeof FollowsId.Type;
@@ -95,6 +99,14 @@ export type PurchaseId = typeof PurchaseId.Type;
 /** Record id of `rates`. */
 export const RatesId = SurrealSchema.RecordIdFor("rates").pipe(Schema.brand("corpus/rates"));
 export type RatesId = typeof RatesId.Type;
+
+/** Record id of `reading`, whose key names its parts: `city`, `at`. */
+export const ReadingId = SurrealSchema.RecordIdFor("reading", { key: Schema.Tuple([SurrealSchema.String, SurrealSchema.DateTime]), parts: ["city", "at"] }).pipe(Schema.brand("corpus/reading"));
+export type ReadingId = typeof ReadingId.Type;
+
+/** Record id of `sample`, whose key names its parts: `device`, `channel`, `at`. */
+export const SampleId = SurrealSchema.RecordIdFor("sample", { key: Schema.Tuple([SurrealSchema.Uuid, SurrealSchema.Int, SurrealSchema.DateTime]), parts: ["device", "channel", "at"] }).pipe(Schema.brand("corpus/sample"));
+export type SampleId = typeof SampleId.Type;
 
 /** Record id of `sink`. */
 export const SinkId = SurrealSchema.RecordIdFor("sink").pipe(Schema.brand("corpus/sink"));

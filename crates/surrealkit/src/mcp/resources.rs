@@ -263,10 +263,10 @@ pub fn read(ctx: &CallContext, uri: &str) -> Result<Vec<ResourceContents>> {
 			return Ok(vec![text(uri, &redact_toml(&std::fs::read_to_string(&config)?))]);
 		}
 		"types" => {
-			let generated = match ctx.typegen.json_path()? {
-				Some(configured) => configured,
-				None => folder.join("types").join("schema.json"),
-			};
+			let generated = ctx
+				.typegen
+				.json_path()?
+				.unwrap_or_else(|| crate::constants::typegen_output_path(&ctx.folder));
 			let allowed_root =
 				ctx.config_path.as_deref().and_then(Path::parent).unwrap_or(&ctx.root);
 			let canonical = generated.canonicalize().with_context(|| {

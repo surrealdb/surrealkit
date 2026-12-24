@@ -9,7 +9,6 @@ import {
 	Scope,
 	Stream,
 } from 'effect';
-import { UnavailableFeatureError, UnsupportedFeatureError } from 'surrealdb';
 
 import { codecIssueText } from '../internal/codecIssue.js';
 import type { Codec, Params, Statement } from '../statement/statement.js';
@@ -20,7 +19,11 @@ import {
 	StatementUnsupported,
 	StatementWriteOutcomeError,
 } from './errors.js';
-import { classify, isCollateralFailure } from './internal/classify.js';
+import {
+	classify,
+	isCollateralFailure,
+	isUnsupported,
+} from './internal/classify.js';
 import {
 	changesOf,
 	committedNote,
@@ -49,10 +52,11 @@ export const makeStream =
 		const index = valueSlot - 1;
 		const writes = changesOf([statement]);
 		const input = (args[0] ?? {}) as Readonly<Record<string, unknown>>;
-		const decodeRow = Schema.decodeUnknownEffect(result.value);
+		const decodeRow = Schema.decodeUnknownEffect(result.value, {
+			onExcessProperty: 'error',
+		});
 		const classifyError = (cause: unknown) =>
-			cause instanceof UnsupportedFeatureError ||
-			cause instanceof UnavailableFeatureError
+			isUnsupported(cause)
 				? new StatementUnsupported({
 						statement: name,
 						feature: 'stream',
@@ -144,7 +148,7 @@ export const makeStream =
 				const frames = Stream.fromAsyncIterable(
 					{
 						async *[Symbol.asyncIterator]() {
-							yield* transport.stream(request, signal);
+							yield* transport.stream(request, signal, true);
 						},
 					},
 					classifyError,
@@ -195,6 +199,13 @@ export const makeStream =
 						.decode(decode(statement, values, 0, 'none'))
 						.pipe(Effect.mapError(decodeError));
 				};
+				const rowError = (error: Schema.SchemaError) =>
+					decodeError(
+						makeDecodeError(
+							valueSlot,
+							codecIssueText(error.issue, result.value.ast),
+						),
+					);
 				const checkedFrame = nextFrame.pipe(
 					Effect.catchIf(Cause.isDone, (end) =>
 						Effect.gen(function* () {
@@ -212,9 +223,22 @@ export const makeStream =
 						}),
 					),
 				);
+				// Keep the SDK's own chunk, but expose and validate only the row
+				// requested. A bad row cannot retract an earlier successful pull.
+				let batch: ReadonlyArray<unknown> | undefined;
+				let position = 0;
 				const nextRow = Effect.gen(function* () {
 					while (true) {
-						const [frame] = yield* checkedFrame;
+						const frame =
+							batch === undefined
+								? (yield* checkedFrame)[0]
+								: {
+										kind: 'row' as const,
+										slot: index,
+										value: batch[position++],
+									};
+						if (batch !== undefined && position === batch.length)
+							batch = undefined;
 						const { slot } = frame;
 						if (
 							(frame.kind === 'done' || frame.kind === 'error') &&
@@ -256,30 +280,32 @@ export const makeStream =
 							if (slot === index || frame.value !== undefined)
 								yield* validate(slot, frame.value);
 							none.add(slot);
+						} else if (frame.kind === 'rows') {
+							if (slot !== index)
+								yield* validate(slot, frame.values);
+							else if (frame.values.length !== 0) {
+								batch = frame.values;
+								position = 0;
+							}
 						} else if (frame.kind === 'row') {
 							if (slot !== index) {
 								yield* validate(slot, [frame.value]);
 								continue;
 							}
-							const row = yield* recorder
-								.decode(
-									decodeRow(frame.value, {
-										onExcessProperty: 'error',
-									}),
-								)
-								.pipe(
-									Effect.mapError((error) =>
-										decodeError(
-											makeDecodeError(
-												valueSlot,
-												codecIssueText(
-													error.issue,
-													result.value.ast,
-												),
-											),
-										),
-									),
-								);
+							// A completed parser needs no per-row finalizer. Suspended
+							// decoders still run under the interruptible timing scope.
+							const start = yield* Clock.currentTimeNanos;
+							const parsed = decodeRow(frame.value);
+							recorder.parsed(
+								(yield* Clock.currentTimeNanos) - start,
+							);
+							const row =
+								Exit.isExit(parsed) && Exit.isSuccess(parsed)
+									? parsed.value
+									: yield* Effect.mapError(
+											recorder.decode(parsed),
+											rowError,
+										);
 							rows++;
 							return [row] as const;
 						}

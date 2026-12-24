@@ -32,7 +32,7 @@ export type BagVisibleEncoded = typeof BagVisible.Encoded;
 
 /** Input for `CREATE bag CONTENT` / `INSERT`. The record id is an operation argument. */
 export const BagCreate = Schema.StructWithRest(Schema.Struct({
-	label: Schema.optionalKey(BagFields.label),
+	label: SurrealSchema.createKey(BagFields.label),
 }), [Schema.Record(Schema.String, SurrealSchema.SurrealValue)]);
 export type BagCreate = typeof BagCreate.Type;
 export type BagCreateEncoded = typeof BagCreate.Encoded;

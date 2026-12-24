@@ -130,7 +130,7 @@ export type KindsVisibleEncoded = typeof KindsVisible.Encoded;
 
 /** Input for `CREATE kinds CONTENT` / `INSERT`. The record id is an operation argument. */
 export const KindsCreate = Schema.Struct({
-	k_any: Schema.optionalKey(KindsFields.k_any),
+	k_any: SurrealSchema.createKey(KindsFields.k_any),
 	k_array: KindsFields.k_array,
 	k_array_bounded: KindsFields.k_array_bounded,
 	k_array_nested: KindsFields.k_array_nested,
@@ -154,7 +154,7 @@ export const KindsCreate = Schema.Struct({
 	k_literal_mixed: KindsFields.k_literal_mixed,
 	k_literal_numbers: KindsFields.k_literal_numbers,
 	k_literal_strings: KindsFields.k_literal_strings,
-	k_none: Schema.optionalKey(KindsFields.k_none),
+	k_none: SurrealSchema.createKey(KindsFields.k_none),
 	k_null: KindsFields.k_null,
 	k_nullable: KindsFields.k_nullable,
 	k_number: KindsFields.k_number,
@@ -162,10 +162,10 @@ export const KindsCreate = Schema.Struct({
 	k_object_flexible: KindsFields.k_object_flexible,
 	k_object_literal: KindsFields.k_object_literal,
 	k_object_union: KindsFields.k_object_union,
-	k_option: Schema.optionalKey(KindsFields.k_option),
-	k_option_array: Schema.optionalKey(KindsFields.k_option_array),
-	k_option_nullable: Schema.optionalKey(KindsFields.k_option_nullable),
-	k_option_record: Schema.optionalKey(KindsFields.k_option_record),
+	k_option: SurrealSchema.createKey(KindsFields.k_option),
+	k_option_array: SurrealSchema.createKey(KindsFields.k_option_array),
+	k_option_nullable: SurrealSchema.createKey(KindsFields.k_option_nullable),
+	k_option_record: SurrealSchema.createKey(KindsFields.k_option_record),
 	k_primitive_union: KindsFields.k_primitive_union,
 	k_range: KindsFields.k_range,
 	k_record: KindsFields.k_record,

@@ -10,10 +10,17 @@
  * followed by another statement.
  */
 import { Layer } from 'effect';
-import { ExpressionError, Features, UnsupportedFeatureError } from 'surrealdb';
+import {
+	SurrealAlreadyExistsError,
+	SurrealEncodeError,
+	SurrealQueryError,
+	SurrealServerInternalError,
+	SurrealThrownError,
+} from 'surrealdb';
 
 import { type Client, makeWith, SurrealClient } from '../client/client.js';
 import type { StatementUnsupported } from '../client/errors.js';
+import { UnsupportedCapability } from '../client/internal/classify.js';
 import type {
 	LiveHandle,
 	Request,
@@ -39,7 +46,11 @@ export type Reply =
 			/** The last result, as the SDK would return it (NONE is `undefined`). */
 			readonly value: unknown;
 	  }
-	| { readonly [ReplyTypeId]: 'throw'; readonly message: string }
+	| {
+			readonly [ReplyTypeId]: 'throw';
+			readonly message: string;
+			readonly events?: ReadonlyArray<string>;
+	  }
 	| { readonly [ReplyTypeId]: 'conflict' }
 	| { readonly [ReplyTypeId]: 'duplicate'; readonly index: string }
 	| { readonly [ReplyTypeId]: 'exists' }
@@ -56,10 +67,21 @@ export const result = (value: unknown): Reply => ({
 	value,
 });
 
-/** The statement raises `THROW message`, as the engine reports it. */
-export const thrown = (message: string): Reply => ({
+/**
+ * The statement raises `THROW message`, as the engine reports it. With
+ * `events`, the message is thrown inside an event that a write of the
+ * statement fired, as SurrealDB 4.0 reports that: an `Internal` error that
+ * names each event the failure passed through, outermost first, in front of
+ * the message.
+ */
+export const thrown = (
+	message: string,
+	options: { readonly events?: ReadonlyArray<string> } = {},
+): Reply => ({
 	[ReplyTypeId]: 'throw',
 	message,
+	...(options.events !== undefined &&
+		options.events.length > 0 && { events: options.events }),
 });
 
 /** The request conflicts with another transaction. */
@@ -141,42 +163,62 @@ const sdkError = (
 ): Error => Object.assign(new Error(message), fields);
 
 const sdkFeatures = {
-	'interactive transaction': Features.Transactions,
-	'live query': Features.LiveQueries,
-	stream: Features.QueryStreaming,
+	'interactive transaction': 'transactions',
+	'live query': 'live',
+	stream: 'stream',
 } as const;
+
+/** The fields every server error of the SDK has. */
+const server = (message: string) => ({
+	code: -32000,
+	message,
+	statement: undefined,
+});
 
 const rejection = (reply: Reply): Error | undefined => {
 	switch (reply[ReplyTypeId]) {
 		case 'throw':
-			return sdkError(`An error occurred: ${reply.message}`, {
-				kind: 'Thrown',
-			});
+			return reply.events === undefined
+				? new SurrealThrownError({
+						...server(`An error occurred: ${reply.message}`),
+						details: undefined,
+					})
+				: new SurrealServerInternalError({
+						...server(
+							`${reply.events
+								.map(
+									(event) =>
+										`Error while processing event ${event}: `,
+								)
+								.join('')}An error occurred: ${reply.message}`,
+						),
+						kind: 'Internal',
+						details: undefined,
+					});
 		case 'conflict':
-			return sdkError(
-				'Transaction conflict: the transaction was retried but still conflicted',
-				{ isTransactionConflict: true },
-			);
+			return new SurrealQueryError({
+				...server(
+					'Transaction conflict: the transaction was retried but still conflicted',
+				),
+				details: { kind: 'TransactionConflict' },
+			});
 		case 'duplicate':
-			return sdkError(
-				`Database index \`${reply.index}\` already contains 'scripted value', with record \`scripted:record\``,
-				{ kind: 'Internal' },
-			);
+			return new SurrealServerInternalError({
+				...server(
+					`Database index \`${reply.index}\` already contains 'scripted value', with record \`scripted:record\``,
+				),
+				kind: 'Internal',
+				details: undefined,
+			});
 		case 'exists':
-			return sdkError(
-				'Database record `scripted:record` already exists',
-				{
-					kind: 'AlreadyExists',
-					details: {
-						kind: 'Record',
-						details: { id: 'scripted:record' },
-					},
-				},
-			);
+			return new SurrealAlreadyExistsError({
+				...server('Database record `scripted:record` already exists'),
+				details: { kind: 'Record', details: { id: 'scripted:record' } },
+			});
 		case 'failure':
 			return sdkError(reply.message);
 		case 'unsupported':
-			return new UnsupportedFeatureError(sdkFeatures[reply.feature]);
+			return new UnsupportedCapability(sdkFeatures[reply.feature]);
 		default:
 			return undefined;
 	}
@@ -185,21 +227,28 @@ const rejection = (reply: Reply): Error | undefined => {
 const control: ReadonlySet<string> = new Set(['BEGIN', 'COMMIT', 'CANCEL']);
 
 /**
- * What the SDK's `transaction()` refuses before sending: the client sends a
+ * What the SDK's `transaction()` refuses before sending, as it refuses it:
+ * `SurrealEncodeError` whose cause is the reason. The client sends a
  * transaction as one query, `queries[0]`.
  */
-const sdkRefusal = (sql: string): ExpressionError | undefined => {
+const sdkRefusal = (sql: string): SurrealEncodeError | undefined => {
 	let returned = false;
 	for (const keyword of scanTopLevel(sql).keywords) {
 		if (control.has(keyword)) {
-			return new ExpressionError(
-				`queries[0] contains a ${keyword} statement. transaction() wraps the queries in BEGIN and COMMIT itself, so they must not contain any`,
-			);
+			return new SurrealEncodeError({
+				path: 'queries[0]',
+				cause: {
+					reason: 'transaction-control',
+					index: 0,
+					statement: keyword,
+				},
+			});
 		}
 		if (returned) {
-			return new ExpressionError(
-				'queries[0] contains a RETURN statement which is followed by another statement (in queries[0]). Inside a transaction RETURN ends it early: the statements after it would be skipped but the transaction would still commit. Use SELECT or a bare expression instead, or move the RETURN to the end',
-			);
+			return new SurrealEncodeError({
+				path: 'queries[0]',
+				cause: { reason: 'return-before-end', index: 0 },
+			});
 		}
 		if (keyword === 'RETURN') returned = true;
 	}
@@ -324,7 +373,7 @@ export const scriptedTransport = (
 				signal.throwIfAborted();
 				const answer = reply(part, {});
 				const error = rejection(answer);
-				if (error instanceof UnsupportedFeatureError) throw error;
+				if (error instanceof UnsupportedCapability) throw error;
 				if (error !== undefined) {
 					yield { kind: 'error', slot: firstSlot(part), error };
 					continue;

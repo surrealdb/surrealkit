@@ -77,7 +77,7 @@ export {
 	type TaggedRecordId,
 	taggedRecordId,
 } from './record-id.js';
-export { NoneAsAbsent, stripNone } from './row.js';
+export { createKey, ExactInput, NoneAsAbsent, stripNone } from './row.js';
 export {
 	Bytes,
 	Float,
@@ -97,6 +97,7 @@ export {
 	type FunctionDescriptor,
 	type FunctionResult,
 	fn,
+	type IdAlias,
 	type IndexDescriptor,
 	type IndexType,
 	type Narrowing,

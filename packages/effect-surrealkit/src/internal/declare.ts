@@ -144,6 +144,8 @@ export const wrap = <
 		readonly equivalence?: (self: S['Type'], that: S['Type']) => boolean;
 		/** Applied to the input before the inner codec, when decoding only. */
 		readonly preprocess?: (input: unknown) => unknown;
+		/** Reject extra properties at a closed application input boundary. */
+		readonly exact?: boolean;
 		/**
 		 * Refuses an input during decoding, before the inner codec sees it.
 		 * The message is authored with the schema and carries no input.
@@ -172,7 +174,9 @@ export const wrap = <
 					? Effect.fail(staticCodecIssue(refuse.message))
 					: SchemaParser.decodeUnknownEffect(codec)(
 							before(input),
-							parseOptions,
+							annotations.exact
+								? { ...parseOptions, onExcessProperty: 'error' }
+								: parseOptions,
 						);
 			};
 		};

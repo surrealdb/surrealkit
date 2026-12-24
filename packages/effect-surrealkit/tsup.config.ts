@@ -23,6 +23,15 @@ export default defineConfig([
 		external: ["effect", "surrealdb", "@surrealdb/node"],
 	},
 	{
+		entry: { changefeed: "src/changefeed/index.ts" },
+		format: ["esm"],
+		dts: true,
+		sourcemap: true,
+		target: "node22",
+		platform: "node",
+		external: ["effect", "surrealdb"],
+	},
+	{
 		entry: { cli: "src/cli/main.ts" },
 		format: ["esm"],
 		sourcemap: true,

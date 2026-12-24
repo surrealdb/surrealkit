@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::builder::BoolishValueParser;
@@ -22,7 +22,9 @@ use surrealkit::sync::{self, SyncOpts};
 use surrealkit::templates::{self, InitOpts};
 use surrealkit::tester::{ReportFormat, TestOpts, run_test_to};
 use surrealkit::typegen::{TypegenOpts, run_typegen};
-use surrealkit::variables::{TemplateVars, build_project_vars, build_vars, parse_var_flag};
+use surrealkit::variables::{
+	TemplateVars, TypegenConfig, build_project_vars, build_vars, parse_var_flag,
+};
 
 use crate::output::Envelope;
 
@@ -71,8 +73,9 @@ pub struct Cli {
 
 	/// Database target to operate on (repeatable).
 	///
-	/// A `[target.<name>]` from surrealkit.toml. Omit for the ambient connection
-	/// (--host/--ns/--db and env).
+	/// A `[target.<name>]` from surrealkit.toml. Defaults to the primary
+	/// or only target, then the ambient connection. Database-wide commands
+	/// require one target. Test suites use their own databases.
 	#[arg(short = 't', long, global = true, value_name = "NAME", help_heading = SELECTION)]
 	target: Vec<String>,
 
@@ -219,6 +222,10 @@ enum Commands {
 		/// only file-level hashes are tracked.
 		#[arg(long)]
 		allow_all_statements: bool,
+		/// Fail when table, field, index, event, function, or analyzer definitions
+		/// span multiple schema files. Same as `[definitions] strict_duplicates`.
+		#[arg(long)]
+		strict_duplicates: bool,
 	},
 	/// Plan, run and roll back reviewed schema migrations.
 	#[command(arg_required_else_help = true)]
@@ -316,7 +323,11 @@ enum Commands {
 	/// Serve SurrealKit's capabilities to an AI agent over the Model Context
 	/// Protocol, on stdio. The MCP host launches this; you rarely run it by hand.
 	#[cfg(feature = "mcp")]
-	Mcp,
+	Mcp {
+		/// Permit confirmed MCP calls to run project-configured formatters and emitters.
+		#[arg(long)]
+		allow_configured_commands: bool,
+	},
 	/// Introspect the database and generate a typed schema document (JSON).
 	///
 	/// Reads one database: `--target`, else the ambient connection when
@@ -356,6 +367,10 @@ enum Commands {
 		/// `compile`) instead of a database. Nothing connects.
 		#[arg(long, value_name = "SCHEMA_JSON")]
 		from: Option<PathBuf>,
+		/// Fail when table, field, index, event, function, or analyzer definitions
+		/// span multiple schema files. Same as `[definitions] strict_duplicates`.
+		#[arg(long)]
+		strict_duplicates: bool,
 	},
 	/// Compile the schema modules to schema document v2 without a database.
 	///
@@ -386,6 +401,10 @@ enum Commands {
 		/// `[typegen] experimental`: surrealism, and files and gql, which change nothing.
 		#[arg(long = "allow-experimental", value_name = "FEATURE", value_delimiter = ',')]
 		allow_experimental: Vec<String>,
+		/// Fail when table, field, index, event, function, or analyzer definitions
+		/// span multiple schema files. Same as `[definitions] strict_duplicates`.
+		#[arg(long)]
+		strict_duplicates: bool,
 	},
 }
 
@@ -532,6 +551,36 @@ fn warn_unused_connection_flags(command: &str, args: &Cli) {
 	}
 }
 
+/// The source directory owns configured output paths. A CLI path remains relative to the
+/// invocation directory. Parent configuration must never introduce a command into a run.
+fn generation_config(typescript: Option<&Path>, read_only: bool) -> Result<TypegenConfig> {
+	let cwd = std::env::current_dir()?;
+	let config = ProjectConfig::discover(&cwd);
+	let mut cfg = surrealkit::variables::load_typegen_config(config.as_deref())?;
+	if let Some(root) = config.as_deref().and_then(Path::parent).filter(|root| *root != cwd) {
+		let has_format = cfg.format.is_some() && (cfg.typescript.is_some() || typescript.is_some());
+		if read_only {
+			cfg.emit.clear();
+			cfg.format = None;
+		} else if has_format || !cfg.emit.is_empty() {
+			bail!(
+				"the parent [typegen] configuration specifies a formatter or emitter. \
+				 Run the command from the project root ({})",
+				root.display()
+			);
+		}
+		cfg.resolve_output_paths(root);
+	}
+	if let Some(typescript) = typescript {
+		// A file wins outright. A directory still uses the configured filename.
+		if surrealkit::variables::is_typescript_file(typescript) {
+			cfg.filename = None;
+		}
+		cfg.typescript = Some(typescript.to_path_buf());
+	}
+	Ok(cfg)
+}
+
 /// The commands that read only files: `compile`, and `typegen --from`. They run before
 /// anything reads connection settings, so no `SURREALDB_*` variable or `.env` file can
 /// reach them. Returns `false` for every other command.
@@ -548,11 +597,12 @@ async fn run_offline(args: &Cli) -> Result<bool> {
 			check,
 			lenient,
 			allow_experimental,
+			strict_duplicates,
 		} => {
 			warn_unused_connection_flags("compile", args);
 			let project = ProjectConfig::load(config_path.as_deref())?;
 			let modules = select_modules(&project, &args.schema, args.all, args.no_deps)?;
-			let typegen_cfg = &project.typegen;
+			let typegen_cfg = generation_config(None, false)?;
 			// `sync` and `typegen` write the configured JSON in the configured version; compile
 			// writing v2 there would make the commands overwrite one another.
 			if out.is_none()
@@ -582,6 +632,7 @@ async fn run_offline(args: &Cli) -> Result<bool> {
 						vars: build_project_vars(&raw_vars, config_path.as_deref())?,
 					},
 					expected_engine: typegen_cfg.engine.clone(),
+					strict_duplicates: *strict_duplicates || project.definitions.strict_duplicates,
 				},
 				&TypegenOpts {
 					out: out.clone().or(typegen_cfg.json_path()?),
@@ -612,15 +663,10 @@ async fn run_offline(args: &Cli) -> Result<bool> {
 			strict,
 			no_generated_at,
 			from: Some(from),
+			strict_duplicates: _,
 		} => {
 			warn_unused_connection_flags("typegen --from", args);
-			let mut typegen_cfg = ProjectConfig::load(config_path.as_deref())?.typegen;
-			if let Some(typescript) = typescript {
-				if surrealkit::variables::is_typescript_file(typescript) {
-					typegen_cfg.filename = None;
-				}
-				typegen_cfg.typescript = Some(typescript.clone());
-			}
+			let typegen_cfg = generation_config(typescript.as_deref(), false)?;
 			surrealkit::typegen::run_typegen_from(
 				from,
 				&folder,
@@ -755,7 +801,7 @@ impl log::Log for CliLogger {
 /// stdout carries JSON-RPC framing and nothing else. Progress the CLI would have
 /// printed is captured per tool call and returned in the result instead.
 #[cfg(feature = "mcp")]
-async fn run_mcp(args: &Cli) -> Result<()> {
+async fn run_mcp(args: &Cli, allow_configured_commands: bool) -> Result<()> {
 	use surrealkit::mcp::{ServerConfig, SurrealKitMcp, serve_stdio};
 	use surrealkit::progress::StderrLogger;
 
@@ -791,7 +837,11 @@ async fn run_mcp(args: &Cli) -> Result<()> {
 	let config = ServerConfig::new(root, overrides, vars)?.with_dotenv(dotenv);
 	log::info!("surrealkit mcp: serving {} over stdio", config.root.display());
 
-	serve_stdio(SurrealKitMcp::new(config)).await
+	let mut server = SurrealKitMcp::new(config);
+	if allow_configured_commands {
+		server = server.with_configured_commands();
+	}
+	serve_stdio(server).await
 }
 
 /// Install the process logger. `--verbose` raises the level to `debug`, and
@@ -879,12 +929,20 @@ fn exit(code: i32) -> ! {
 	std::process::exit(code);
 }
 
-#[tokio::main]
-async fn main() {
+fn main() -> std::io::Result<()> {
 	let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
 	let args = parse_args();
+	let mut runtime = tokio::runtime::Builder::new_multi_thread();
+	// An unoptimised embedded engine needs the same stack budget as our
+	// tests. MCP handles calls on worker threads, unlike the CLI's main future.
+	#[cfg(all(feature = "mcp", debug_assertions))]
+	if matches!(args.command, Commands::Mcp { .. }) {
+		runtime.thread_stack_size(8 * 1024 * 1024);
+	}
+	runtime.enable_all().build()?.block_on(dispatch(args))
+}
 
+async fn dispatch(args: Cli) -> ! {
 	// The MCP server is dispatched before logging is installed, and deliberately
 	// so. Outside `--json`, the CLI logger writes `log::info!` to stdout, which on
 	// the stdio transport is the JSON-RPC channel: every progress line would
@@ -893,8 +951,11 @@ async fn main() {
 	// unrelated target would kill the server at startup instead of being reported
 	// through a tool result.
 	#[cfg(feature = "mcp")]
-	if matches!(args.command, Commands::Mcp) {
-		let code = match run_mcp(&args).await {
+	if let Commands::Mcp {
+		allow_configured_commands,
+	} = args.command
+	{
+		let code = match run_mcp(&args, allow_configured_commands).await {
 			Ok(()) => 0,
 			Err(err) => {
 				eprintln!("error: {err:#}");
@@ -1003,9 +1064,11 @@ async fn run(args: Cli) -> Result<i32> {
 			allow_shared_prune,
 			allow_empty_prune,
 			allow_all_statements,
+			strict_duplicates,
 		} => {
+			let strict_duplicates = strict_duplicates || project.definitions.strict_duplicates;
+			let typegen_cfg = generation_config(None, dry_run)?;
 			let selection = resolve_selection()?;
-			let typegen_cfg = &project.typegen;
 			let typegen_ts_out = typegen_cfg.typescript_path()?;
 			let typegen_json_out = typegen_cfg.json_path()?;
 			let typegen_schema_version = typegen_cfg.schema_version()?;
@@ -1045,6 +1108,11 @@ async fn run(args: Cli) -> Result<i32> {
 						entry.insert((layout, files));
 					}
 				}
+			}
+			if strict_duplicates {
+				let all_files: Vec<&surrealkit::schema_state::SchemaFile> =
+					filesystem_sources.values().flat_map(|(_, files)| files.iter()).collect();
+				surrealkit::compile::reject_strict_duplicates(&all_files, allow_all_statements)?;
 			}
 
 			let mut results: Vec<PairResult> = Vec::new();
@@ -1086,6 +1154,7 @@ async fn run(args: Cli) -> Result<i32> {
 						typegen_schema_version,
 						typegen_emitters: typegen_emitters.clone(),
 						typegen_acknowledge: typegen_acknowledge.clone(),
+						strict_duplicates,
 					};
 					let outcome =
 						sync::run_sync_with_filesystem_sources(&db, opts, layout, files).await;
@@ -1363,7 +1432,12 @@ async fn run(args: Cli) -> Result<i32> {
 			exec,
 			exec_root_token,
 		} => {
-			warn_unused_target_selection("test", target_selection_used);
+			if target_selection_used {
+				bail!(
+					"test creates per-suite databases. Use --host and the test connection flags \
+					 instead of --target or --all"
+				);
+			}
 			let exec: Vec<String> = match exec {
 				Some(cmd) => {
 					let argv: Vec<String> = cmd.split_whitespace().map(str::to_string).collect();
@@ -1411,7 +1485,9 @@ async fn run(args: Cli) -> Result<i32> {
 			.await?;
 		}
 		#[cfg(feature = "mcp")]
-		Commands::Mcp => unreachable!("dispatched before logging is installed"),
+		Commands::Mcp {
+			..
+		} => unreachable!("dispatched before logging is installed"),
 		Commands::Typegen {
 			out,
 			stdout,
@@ -1421,16 +1497,11 @@ async fn run(args: Cli) -> Result<i32> {
 			strict,
 			no_generated_at,
 			from: _,
+			strict_duplicates,
 		} => {
-			let mut typegen_cfg = project.typegen.clone();
-			if let Some(typescript) = typescript {
-				// A file on the command line wins outright; a directory still takes
-				// the configured file name.
-				if surrealkit::variables::is_typescript_file(&typescript) {
-					typegen_cfg.filename = None;
-				}
-				typegen_cfg.typescript = Some(typescript);
-			}
+			let strict_duplicates = strict_duplicates || project.definitions.strict_duplicates;
+			// Under --json without --check nothing is written, so no configured command runs.
+			let typegen_cfg = generation_config(typescript.as_deref(), json && !check)?;
 			let ts_out = typegen_cfg.typescript_path()?;
 			let json_out = typegen_cfg.json_path()?;
 			let schema_version = typegen_cfg.schema_version()?;
@@ -1440,36 +1511,38 @@ async fn run(args: Cli) -> Result<i32> {
 			let omit_generated_at = no_generated_at || !typegen_cfg.stamps_generated_at();
 			let selection = resolve_selection()?;
 			let target = selection.typegen_target(schema_selection_used)?;
+			if strict_duplicates {
+				let mut all_files = Vec::new();
+				for module in selection.modules_for(target) {
+					let layout = project.layout_for(&folder, &module);
+					let schema_dir = layout.schema_dir();
+					if schema_dir.exists() {
+						all_files.extend(surrealkit::schema_state::collect_schema_files_at(
+							layout.folder(),
+							&schema_dir,
+						)?);
+					}
+				}
+				let file_refs: Vec<&surrealkit::schema_state::SchemaFile> =
+					all_files.iter().collect();
+				surrealkit::compile::reject_strict_duplicates(&file_refs, false)?;
+			}
 			let db = connect(target.cfg()).await?;
 			if json && !check {
-				// The schema document is this command's data, so under --json it
-				// is what stdout carries, as with --stdout, and no file is written.
-				// It is the configured version, as `typegen` would have written.
-				let rendered = match schema_version {
-					surrealkit::typegen::SchemaVersion::V2 => {
-						let doc =
-							surrealkit::typegen::generate_v2_checked(&db, strict, &acknowledge)
-								.await?;
-						if compact {
-							serde_json::to_string(&doc)?
-						} else {
-							output::pretty(&doc)
-						}
-					}
-					surrealkit::typegen::SchemaVersion::V1 => {
-						let doc = surrealkit::typegen::generate_v1_checked(
-							&db,
-							strict,
-							&acknowledge,
-							omit_generated_at,
-						)
-						.await?;
-						if compact {
-							serde_json::to_string(&doc)?
-						} else {
-							output::pretty(&doc)
-						}
-					}
+				// The schema document is this command's data, so under --json it is what
+				// stdout carries, in the configured version. Unlike --stdout it writes no files.
+				let options = TypegenOpts {
+					strict,
+					omit_generated_at,
+					schema_version,
+					acknowledge,
+					..TypegenOpts::default()
+				};
+				let doc = surrealkit::typegen::typegen_document(&db, None, options).await?;
+				let rendered = if compact {
+					serde_json::to_string(&doc)?
+				} else {
+					output::pretty(&doc)
 				};
 				println!("{rendered}");
 				return Ok(0);

@@ -34,7 +34,7 @@ export type RatesVisibleEncoded = typeof RatesVisible.Encoded;
 
 /** Input for `CREATE rates CONTENT` / `INSERT`. The record id is an operation argument. */
 export const RatesCreate = Schema.Struct({
-	weight: Schema.optionalKey(RatesFields.weight),
+	weight: SurrealSchema.createKey(RatesFields.weight),
 });
 export type RatesCreate = typeof RatesCreate.Type;
 export type RatesCreateEncoded = typeof RatesCreate.Encoded;

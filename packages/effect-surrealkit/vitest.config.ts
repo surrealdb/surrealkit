@@ -8,6 +8,9 @@ export default defineConfig({
 		// sources so tests run without a build.
 		// The subpaths come first: an alias also matches what starts with it.
 		alias: {
+			'effect-surrealkit/client': fileURLToPath(
+				new URL('./src/client/index.ts', import.meta.url),
+			),
 			'effect-surrealkit/statement': fileURLToPath(
 				new URL('./src/statement/index.ts', import.meta.url),
 			),

@@ -6,16 +6,20 @@ import type { FieldPresence, Operation, Presence } from '../table.js';
 import {
 	admitsNoneKind,
 	compare,
+	idProfile,
 	type ModuleScope,
 	type PrintContext,
 	profileFor,
 } from './context.js';
-import type {
-	Field,
-	Kind,
-	Refinement,
-	Table,
-	TablePermissions,
+import {
+	type Field,
+	type KeyPart,
+	type Kind,
+	keyAlias,
+	keyParts,
+	type Refinement,
+	type Table,
+	type TablePermissions,
 } from './document.js';
 import {
 	applyRefinements,
@@ -182,12 +186,23 @@ const derivePresence = (
 	}
 };
 
-const wrap = (code: string, presence: Presence, pipeable?: boolean): string => {
+const wrap = (
+	code: string,
+	presence: Presence,
+	pipeable?: boolean,
+	operation?: Operation,
+): string => {
 	switch (presence) {
 		case 'required':
 			return code;
 		case 'optional':
-			return unarySchema('Schema.optionalKey', code, pipeable);
+			return unarySchema(
+				operation === 'create'
+					? 'SurrealSchema.createKey'
+					: 'Schema.optionalKey',
+				code,
+				pipeable,
+			);
 		case 'removable':
 		case 'resettable':
 			return unarySchema('Schema.optional', code, pipeable);
@@ -244,7 +259,20 @@ class TablePrinter {
 		 */
 		readonly visible = false,
 	) {
-		this.root = buildTree(table.fields);
+		this.root = buildTree(
+			table.fields.map((field) => {
+				if (field.kind !== undefined || field.computed === undefined)
+					return field;
+				const alias = keyAlias(table, field);
+				const kind =
+					alias?.kind === 'key'
+						? table.idKey
+						: alias && table.idKey?.kind === 'tuple'
+							? table.idKey.items[alias.position]
+							: undefined;
+				return kind === undefined ? field : { ...field, kind };
+			}),
+		);
 		this.isRelation = table.type.kind === 'relation';
 		this.lightweight =
 			table.type.kind === 'relation' && table.type.lightweight;
@@ -307,6 +335,10 @@ class TablePrinter {
 		// child), so such an object without declared children holds only `{}`.
 		const ctx: PrintContext = {
 			...this.context(fieldNode.path),
+			...(fieldNode.field &&
+				keyAlias(this.table, fieldNode.field) && {
+					profile: idProfile(this.options, this.table.name),
+				}),
 			...(this.table.schemafull &&
 				!info.flexible && { closedObjects: true }),
 		};
@@ -358,6 +390,7 @@ class TablePrinter {
 					this.field(child, operation, indent + 1, element),
 					presence,
 					this.options.pipeable,
+					operation,
 				),
 			]);
 		}
@@ -449,7 +482,14 @@ const varianceReason = (
 	const merge = perCode?.get('merge');
 	const others = [...(perCode?.entries() ?? [])]
 		.filter(([operation]) => operation !== 'merge')
-		.map(([, code]) => code);
+		.map(([operation, code]) =>
+			operation === 'create'
+				? code.replaceAll(
+						'SurrealSchema.createKey(',
+						'Schema.optionalKey(',
+					)
+				: code,
+		);
 	const othersAgree = others.every((code) => code === others[0]);
 	return merge !== undefined && othersAgree
 		? 'its children are partial in Merge'
@@ -564,6 +604,11 @@ export const printTable = (input: TableInput): string => {
 		return lines.join('\n');
 	}
 
+	const aliases = table.fields.flatMap((field) => {
+		const alias = keyAlias(table, field);
+		const key = field.path[0];
+		return alias && key !== undefined ? [{ key, alias }] : [];
+	});
 	const printer = new TablePrinter(table, scope, options);
 	const fields = printer.topLevel();
 	const operations: ReadonlyArray<Operation> = printer.lightweight
@@ -648,12 +693,25 @@ export const printTable = (input: TableInput): string => {
 	const relationType =
 		table.type.kind === 'relation' ? table.type : undefined;
 	const open = !table.schemafull;
+	// The named parts of the record id: SurrealDB returns each as a field of
+	// every row, straight after `id`, and takes none of them in a write. Each
+	// is printed exactly as the key's item is, so the row field and the part
+	// of the id are one schema.
+	const parts = keyParts(table) ?? [];
+	const partCode = (part: KeyPart, world?: 'json'): string =>
+		printKind(part.kind, {
+			scope,
+			profile: idProfile(options, table.name),
+			location: `${table.name}.${part.name}`,
+			...(world !== undefined && { world }),
+		});
 
 	for (const operation of operations) {
 		const name = `${pascal}${SUFFIX[operation]}`;
 		const entries: Array<readonly [string, string]> = [];
 		if (operation === 'select') {
 			entries.push(['id', idName]);
+			for (const part of parts) entries.push([part.name, partCode(part)]);
 			if (relationType !== undefined) {
 				entries.push(
 					['in', endpoint(relationType.in)],
@@ -667,9 +725,24 @@ export const printTable = (input: TableInput): string => {
 			const code = sharedKeys.has(field.key)
 				? `${fieldsName}${propertyAccess(field.key)}`
 				: (codes.get(field.key)?.get(operation) as string);
-			entries.push([field.key, wrap(code, p, options.pipeable)]);
+			entries.push([
+				field.key,
+				wrap(code, p, options.pipeable, operation),
+			]);
 		}
-		lines.push(`/** ${VARIANT_DOCS[operation](table.name)} */`);
+		// Optional never rejects supplied keys (including explicit undefined) on
+		// encode and decode. Simply omitting a key would silently strip it.
+		if (operation !== 'select')
+			for (const { key } of aliases)
+				entries.push([key, 'Schema.optionalKey(Schema.Never)']);
+		const partNames = parts.map((part) => `\`${part.name}\``);
+		const derived =
+			operation === 'select' && parts.length > 0
+				? parts.length === 1
+					? ` ${partNames[0]} is the named part of its record id: SurrealDB derives it from the id, and no write takes it.`
+					: ` ${partNames.slice(0, -1).join(', ')} and ${partNames[partNames.length - 1]} are the named parts of its record id: SurrealDB derives them from the id, and no write takes them.`
+				: '';
+		lines.push(`/** ${VARIANT_DOCS[operation](table.name)}${derived} */`);
 		lines.push(
 			`export const ${name} = ${struct(entries, 0, open, 'native', operation === 'merge')};`,
 		);
@@ -760,6 +833,17 @@ export const printTable = (input: TableInput): string => {
 			},
 		],
 	];
+	for (const part of parts) {
+		presenceEntries.push([
+			part.name,
+			{
+				select: 'required',
+				create: 'excluded',
+				merge: 'excluded',
+				content: 'excluded',
+			},
+		]);
+	}
 	if (relationType !== undefined) {
 		presenceEntries.push(
 			[
@@ -797,6 +881,14 @@ export const printTable = (input: TableInput): string => {
 		`\tschemafull: ${table.schemafull},`,
 		`\tdrop: ${table.drop},`,
 		`\tid: ${idName},`,
+		...(parts.length === 0
+			? []
+			: [`\tidParts: ${jsonList(parts.map((part) => part.name))},`]),
+		...(aliases.length
+			? [
+					`\tidAliases: { ${aliases.map(({ key, alias }) => `${propertyKey(key)}: ${json(alias)}`).join(', ')} },`,
+				]
+			: []),
 		...operations.flatMap((operation) =>
 			operation === 'select'
 				? [`\tselect: ${pascal},`, `\tvisible: ${pascal}Visible,`]
@@ -833,7 +925,16 @@ export const printTable = (input: TableInput): string => {
 		...(relationType === undefined ? [] : [`\tedge: ${pascal}Edge,`]),
 		'});',
 	);
-	lines.push('', ...printJsonWorld(input, fields, endpoint, relationType));
+	lines.push(
+		'',
+		...printJsonWorld(
+			input,
+			fields,
+			endpoint,
+			relationType,
+			parts.map((part) => [part.name, partCode(part, 'json')] as const),
+		),
+	);
 	return lines.join('\n');
 };
 
@@ -848,6 +949,8 @@ const printJsonWorld = (
 	fields: ReadonlyArray<FieldNode>,
 	endpoint: (tables: ReadonlyArray<string>) => string,
 	relationType: Extract<Table['type'], { kind: 'relation' }> | undefined,
+	/** The named parts of the record id, with their JSON-world schemas. */
+	parts: ReadonlyArray<readonly [string, string]>,
 ): string[] => {
 	const { table, scope, options } = input;
 	const pascal = scope.registry.pascal(table.name);
@@ -864,6 +967,9 @@ const printJsonWorld = (
 		`SurrealSchema.RecordIdFromJsonAs(${code})`;
 	const entries: Array<readonly [string, string]> = [
 		['id', fromJson(idName)],
+		...parts.map(
+			([name]) => [name, `${jsonFields}${propertyAccess(name)}`] as const,
+		),
 	];
 	if (relationType !== undefined) {
 		entries.push(
@@ -884,6 +990,7 @@ const printJsonWorld = (
 	return [
 		`/** JSON world: the field schemas of a selected \`${table.name}\` row as SurrealDB's HTTP \`/sql\` renders it (lossy; see the effect-surrealkit README), decoding to the native types. */`,
 		`export const ${jsonFields} = {`,
+		...parts.map(([name, code]) => `\t${propertyKey(name)}: ${code},`),
 		...selected.map(
 			([field]) =>
 				`\t${propertyKey(field.key)}: ${printer.field(field, 'select', 1, false)},`,
