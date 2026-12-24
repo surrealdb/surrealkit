@@ -4,6 +4,7 @@ on:
     push:
         tags:
             - "v*"
+            - "!vite-plugin-*"
     workflow_dispatch:
 
 permissions:

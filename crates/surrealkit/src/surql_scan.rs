@@ -259,6 +259,7 @@ const DEFINE_KINDS: &[&str] = &[
 	"CONFIG",
 	"DATABASE",
 	"EVENT",
+	"EXTENSION",
 	"FIELD",
 	"FUNCTION",
 	"INDEX",
@@ -268,6 +269,7 @@ const DEFINE_KINDS: &[&str] = &[
 	"PARAM",
 	"SEQUENCE",
 	"TABLE",
+	"TYPE",
 	"USER",
 ];
 
@@ -280,21 +282,36 @@ fn expects_operand_after(punct: &str) -> bool {
 	matches!(
 		punct,
 		"(" | "["
-			| "{" | ","
-			| ":" | ";"
-			| "=" | "!"
-			| "<" | ">"
-			| "+" | "-"
-			| "*" | "%"
-			| "?" | "|"
-			| "&" | "~"
-			| "^" | "@"
-			| "∋" | "∌"
-			| "∈" | "∉"
-			| "⊇" | "⊃"
-			| "⊅" | "⊆"
-			| "⊂" | "⊄"
-			| "×" | "÷"
+			| "{"
+			| ","
+			| ":"
+			| ";"
+			| "="
+			| "!"
+			| "<"
+			| ">"
+			| "+"
+			| "-"
+			| "*"
+			| "%"
+			| "?"
+			| "|"
+			| "&"
+			| "~"
+			| "^"
+			| "@"
+			| "∋"
+			| "∌"
+			| "∈"
+			| "∉"
+			| "⊇"
+			| "⊃"
+			| "⊅"
+			| "⊆"
+			| "⊂"
+			| "⊄"
+			| "×"
+			| "÷"
 	)
 }
 
@@ -1284,5 +1301,21 @@ mod tests {
 			e.to_string(),
 			"line 1, column 28: found `)` where `]` was expected (opened at line 1, column 23)"
 		);
+	}
+
+	#[test]
+	fn missing_semicolon_before_define_type_or_extension_is_caught() {
+		for next in ["DEFINE TYPE id VALUE string;", "DEFINE EXTENSION ext;"] {
+			let src = format!("DEFINE TABLE t\n{next}");
+			let e = err(&src);
+			assert_eq!(
+				e.kind,
+				ScanErrorKind::LostStatementBoundary {
+					statement_line: 1
+				},
+				"{next}"
+			);
+			assert_eq!((e.line, e.column), (2, 1), "{next}");
+		}
 	}
 }

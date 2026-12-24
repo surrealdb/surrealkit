@@ -13,14 +13,16 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 license.workspace = true
 
 [dependencies]
 surrealkit-macros = { workspace = true }
 anyhow = { workspace = true }
+# Signing test tokens for `kind = "token"` actors with `claims` (HS512).
+base64 = '0.22'
 clap = { version = '4.5.47', features = ['derive', 'env', 'wrap_help'], optional = true }
 hex = '0.4'
+hmac = '0.12'
 log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

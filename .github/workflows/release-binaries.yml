@@ -17,6 +17,7 @@ on:
     push:
         tags:
             - "v*"
+            - "!vite-plugin-*"
     workflow_dispatch:
 
 # Only the job that writes the GitHub release gets more.
@@ -51,7 +52,7 @@ jobs:
             - name: Install Rust toolchain
               uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
               with:
-                  toolchain: 1.95.0
+                  toolchain: 1.100.1
 
             - name: Resolve the version and channel
               id: vars
@@ -202,7 +203,7 @@ jobs:
             - name: Install Rust toolchain
               uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
               with:
-                  toolchain: 1.95.0
+                  toolchain: 1.100.1
                   targets: ${{ matrix.target }}
                   components: clippy, rustfmt
 
@@ -278,7 +279,7 @@ jobs:
                   BIN="target/${{ matrix.target }}/release/${BINARY_NAME}"
                   test -f "$BIN" || (echo "Missing binary: $BIN" && ls -la "target/${{ matrix.target }}/release" && exit 1)
                   ARCHIVE="${BINARY_NAME}-${TAG}-${{ matrix.target }}.tar.gz"
-                  tar -C "target/${{ matrix.target }}/release" -czf "${ARCHIVE}" "${BINARY_NAME}"
+                  COPYFILE_DISABLE=1 tar -C "target/${{ matrix.target }}/release" -czf "${ARCHIVE}" "${BINARY_NAME}"
                   shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256"
                   echo "archive=${ARCHIVE}" >> "${GITHUB_OUTPUT}"
                   echo "checksum=${ARCHIVE}.sha256" >> "${GITHUB_OUTPUT}"
@@ -324,7 +325,7 @@ jobs:
     release:
         name: Publish GitHub Release Assets
         if: startsWith(github.ref, 'refs/tags/')
-        needs: build
+        needs: [kit-prepare, build]
         runs-on: ubuntu-latest
         permissions:
             contents: write
@@ -340,6 +341,7 @@ jobs:
               uses: softprops/action-gh-release@153bb8e04406b158c6c84fc1615b65b24149a1fe
               with:
                   files: dist/*
+                  prerelease: ${{ needs.kit-prepare.outputs.pre-release == 'true' }}
                   generate_release_notes: true
                   fail_on_unmatched_files: true
 

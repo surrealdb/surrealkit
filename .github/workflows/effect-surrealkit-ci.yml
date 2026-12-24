@@ -164,7 +164,7 @@ jobs:
             - name: Install Rust toolchain
               uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
               with:
-                  toolchain: 1.95.0
+                  toolchain: 1.100.1
 
             - name: Cache Rust artifacts
               uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
@@ -247,7 +247,7 @@ jobs:
             - name: Install Rust toolchain
               uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9
               with:
-                  toolchain: 1.95.0
+                  toolchain: 1.100.1
 
             - name: Cache Rust artifacts
               uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4

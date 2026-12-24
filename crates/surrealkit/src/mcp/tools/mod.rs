@@ -327,6 +327,9 @@ pub struct ConnectionInfo {
 	pub database: String,
 	pub user: String,
 	pub auth_level: String,
+	/// Whether the connection authenticates with an access token rather than
+	/// `user`/`pass`. The token itself is never shown.
+	pub uses_token: bool,
 }
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
@@ -492,6 +495,7 @@ impl SurrealKitMcp {
 						database: ctx.cfg.db().to_string(),
 						user: ctx.cfg.user().to_string(),
 						auth_level: format!("{:?}", ctx.cfg.auth_level()).to_lowercase(),
+						uses_token: ctx.cfg.token().is_some(),
 					},
 					schema_modules,
 					targets,
@@ -638,6 +642,7 @@ impl SurrealKitMcp {
 						module: module.clone(),
 						typegen_ts_out: typegen_ts_out.clone(),
 						typegen_ts_format: ctx.typegen.format.clone(),
+						typegen_ts_table_constants: ctx.typegen.table_constants,
 						typegen_json_out: typegen_json_out.clone(),
 						typegen_strict: ctx.typegen.strict,
 						typegen_omit_generated_at: !ctx.typegen.stamps_generated_at(),
@@ -895,30 +900,43 @@ impl SurrealKitMcp {
 			},
 			|| async move {
 				let ctx = server.context(&input.work)?;
+				let json_out = ctx.typegen.json_path()?;
+				let ts_out = ctx.typegen.typescript_path()?;
+				let schema_version = ctx.typegen.schema_version()?;
+				let emitters = ctx.typegen.emitters()?;
+				let acknowledge = ctx.typegen.acknowledgements()?;
+				let omit_generated_at = !ctx.typegen.stamps_generated_at();
 				let selection = ctx.selection(&input.work)?;
 				let target = selection.typegen_target(!input.work.schema.is_empty())?;
 				let db = connect(target.cfg())
 					.await
 					.with_context(|| format!("connecting to target {:?}", target.name()))?;
-				let doc = crate::typegen::generate(&db).await?;
+				let doc = crate::typegen::generate_v1_checked(
+					&db,
+					ctx.typegen.strict,
+					&acknowledge,
+					omit_generated_at,
+				)
+				.await?;
 				if input.write {
 					let _guard = server.lock_folder(&ctx.folder).await;
 					crate::typegen::run_typegen(
 						&db,
 						&ctx.folder,
 						crate::typegen::TypegenOpts {
-							out: ctx.typegen.json_path()?,
+							out: json_out,
 							// Never true: on stdio, stdout is the JSON-RPC channel.
 							stdout: false,
 							pretty: true,
-							ts_out: ctx.typegen.typescript_path()?,
+							ts_out,
 							ts_format: ctx.typegen.format.clone(),
+							ts_table_constants: ctx.typegen.table_constants,
 							strict: ctx.typegen.strict,
 							check: false,
-							omit_generated_at: !ctx.typegen.stamps_generated_at(),
-							schema_version: ctx.typegen.schema_version()?,
-							emitters: ctx.typegen.emitters()?,
-							acknowledge: ctx.typegen.acknowledgements()?,
+							omit_generated_at,
+							schema_version,
+							emitters,
+							acknowledge,
 							emitter_failures_fatal: false,
 						},
 					)
@@ -984,6 +1002,9 @@ impl SurrealKitMcp {
 					// Never from tool input: a tool call must not choose a command to run.
 					exec: Vec::new(),
 					exec_root_token: false,
+					schema: input.work.schema.clone(),
+					no_deps: input.work.no_deps,
+					config: ctx.config_path.clone(),
 				};
 				let _guard = server.lock_folder(&ctx.folder).await;
 				crate::tester::run_test_report(None, opts, ctx.vars.clone(), &overrides).await

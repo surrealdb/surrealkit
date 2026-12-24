@@ -5,7 +5,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use walkdir::WalkDir;
 
 use super::types::{
-	CaseKind, GlobalTestConfig, LoadedSpecs, LoadedSuite, PermissionAction, SuiteSpec,
+	CaseKind, FixtureSpec, GlobalTestConfig, HookPoint, LoadedSpecs, LoadedSuite, PermissionAction,
+	SuiteSpec,
 };
 
 /// The test config and suites under `<folder>/tests`. Without suite files that is an error,
@@ -31,6 +32,10 @@ pub fn load_specs(folder: &str, exec: bool) -> Result<LoadedSpecs> {
 				tags: Vec::new(),
 				actors: Default::default(),
 				fixtures: Vec::new(),
+				before_all: Vec::new(),
+				before_each: Vec::new(),
+				after_each: Vec::new(),
+				after_all: Vec::new(),
 				cases: Vec::new(),
 			},
 		});
@@ -50,6 +55,13 @@ fn load_global_config(path: &Path) -> Result<GlobalTestConfig> {
 	let raw = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
 	let cfg: GlobalTestConfig =
 		toml::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
+	validate_hooks(&[
+		(HookPoint::BeforeAll, &cfg.before_all),
+		(HookPoint::BeforeEach, &cfg.before_each),
+		(HookPoint::AfterEach, &cfg.after_each),
+		(HookPoint::AfterAll, &cfg.after_all),
+	])
+	.with_context(|| format!("in {}", path.display()))?;
 	Ok(cfg)
 }
 
@@ -82,6 +94,12 @@ fn load_suites(suites_dir: &Path) -> Result<Vec<LoadedSuite>> {
 
 /// Reject what parses but can never run.
 pub(crate) fn validate_suite(spec: &SuiteSpec) -> Result<()> {
+	validate_hooks(&[
+		(HookPoint::BeforeAll, &spec.before_all),
+		(HookPoint::BeforeEach, &spec.before_each),
+		(HookPoint::AfterEach, &spec.after_each),
+		(HookPoint::AfterAll, &spec.after_all),
+	])?;
 	for case in &spec.cases {
 		let CaseKind::PermissionsMatrix(matrix) = &case.kind else {
 			continue;
@@ -95,6 +113,24 @@ pub(crate) fn validate_suite(spec: &SuiteSpec) -> Result<()> {
 				 create; test creation in a case with another record_id.",
 				case.name
 			);
+		}
+	}
+	Ok(())
+}
+
+/// Every hook needs exactly one of `sql` and `file`. Checked when the suite loads,
+/// so a typo shows up before any database is prepared, not once per case.
+fn validate_hooks(hooks: &[(HookPoint, &Vec<FixtureSpec>)]) -> Result<()> {
+	for (point, specs) in hooks {
+		for spec in specs.iter() {
+			let name = spec.name.as_deref().unwrap_or("unnamed");
+			match (&spec.sql, &spec.file) {
+				(Some(_), None) | (None, Some(_)) => {}
+				(Some(_), Some(_)) => {
+					bail!("{} hook '{name}' cannot define both sql and file", point.label())
+				}
+				(None, None) => bail!("{} hook '{name}' requires sql or file", point.label()),
+			}
 		}
 	}
 	Ok(())
@@ -130,5 +166,41 @@ mod tests {
 			"[[cases.rules]]\naction = \"select\"\n[[cases.rules]]\naction = \"delete\"\n",
 		))
 		.expect("select and delete on $auth are fine");
+	}
+
+	#[test]
+	fn hooks_parse_from_a_suite() {
+		let spec: SuiteSpec = toml::from_str(
+			"[[before_all]]\nsql = \"CREATE a;\"\n\
+			 [[before_each]]\nname = \"reset\"\nactor = \"root\"\nfile = \"reset.surql\"\n\
+			 [[after_each]]\nsql = \"DELETE a;\"\n\
+			 [[after_all]]\nsql = \"DELETE b;\"\n",
+		)
+		.unwrap();
+		assert_eq!(spec.before_all.len(), 1);
+		assert_eq!(spec.before_each[0].name.as_deref(), Some("reset"));
+		assert_eq!(spec.after_each.len(), 1);
+		assert_eq!(spec.after_all.len(), 1);
+		validate_suite(&spec).expect("well-formed hooks validate");
+	}
+
+	#[test]
+	fn a_hook_without_sql_or_file_is_rejected() {
+		let spec: SuiteSpec = toml::from_str("[[before_each]]\nname = \"empty\"\n").unwrap();
+		let err = validate_suite(&spec).unwrap_err().to_string();
+		assert!(err.contains("before_each hook 'empty' requires sql or file"), "{err}");
+
+		let spec: SuiteSpec =
+			toml::from_str("[[after_all]]\nsql = \"RETURN 1;\"\nfile = \"x.surql\"\n").unwrap();
+		let err = validate_suite(&spec).unwrap_err().to_string();
+		assert!(err.contains("after_all hook 'unnamed' cannot define both"), "{err}");
+	}
+
+	#[test]
+	fn an_unknown_hook_key_is_rejected() {
+		let err = toml::from_str::<SuiteSpec>("[[before_every]]\nsql = \"RETURN 1;\"\n")
+			.unwrap_err()
+			.to_string();
+		assert!(err.contains("before_every"), "{err}");
 	}
 }

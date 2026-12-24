@@ -466,7 +466,7 @@ fn table(name: &str, define: &str, info: &Value) -> RawTable {
 			assert: f.assert.map(str::to_string),
 			reference: f.reference.map(str::to_string),
 			permissions: field_permissions(f.permissions),
-			comment: f.comment.clone(),
+			comment: f.comment,
 			define: Some(define.clone()),
 		});
 	}

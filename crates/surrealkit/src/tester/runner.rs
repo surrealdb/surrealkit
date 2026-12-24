@@ -21,10 +21,12 @@ use super::api::execute_api_case;
 use super::assertions::{JsonAssertionContext, assert_json_value_with_context};
 use super::exec::{ExecTarget, run_exec};
 use super::types::{
-	AssertionReport, CaseKind, CaseReport, GlobalTestConfig, JsonAssertionSpec, LoadedSuite,
-	PermissionAction, RunReport, SchemaSource, SuiteReport, TestOpts, effective_schema_source,
+	AssertionReport, CaseKind, CaseReport, CaseSpec, FixtureSpec, GlobalTestConfig, HookPoint,
+	JsonAssertionSpec, LoadedSuite, PermissionAction, RunReport, SchemaSource, SuiteReport,
+	TestOpts, effective_schema_source,
 };
 use crate::config::{AuthLevel, DbCfg};
+use crate::constants::Layout;
 use crate::core::create_surreal_client;
 use crate::seed;
 use crate::setup::run_setup;
@@ -38,6 +40,9 @@ pub struct RunnerContext {
 	pub base_url: Option<String>,
 	pub timeout_ms: u64,
 	pub vars: TemplateVars,
+	/// Where each schema module `sync` applies to a suite database lives, in
+	/// dependency order.
+	schema_layouts: Vec<Layout>,
 	run_id: String,
 	/// Set by Ctrl-C while an --exec run is in progress: stop, tear down, fail.
 	interrupted: Arc<AtomicBool>,
@@ -51,6 +56,7 @@ impl RunnerContext {
 		base_url: Option<String>,
 		timeout_ms: u64,
 		vars: TemplateVars,
+		schema_layouts: Vec<Layout>,
 	) -> Self {
 		Self {
 			cfg,
@@ -59,6 +65,7 @@ impl RunnerContext {
 			base_url,
 			timeout_ms,
 			vars,
+			schema_layouts,
 			run_id: unique_run_id(),
 			interrupted: Arc::new(AtomicBool::new(false)),
 		}
@@ -211,6 +218,7 @@ impl RunnerContext {
 			base_url: self.base_url.clone(),
 			timeout_ms: self.timeout_ms,
 			vars: self.vars.clone(),
+			schema_layouts: self.schema_layouts.clone(),
 			run_id: self.run_id.clone(),
 			interrupted: self.interrupted.clone(),
 		}
@@ -289,47 +297,132 @@ impl RunnerContext {
 		})
 	}
 
-	/// Prepare the suite's database, run its cases, then its --exec command.
+	/// Prepare the suite's database, run its cases, then its --exec command, then its
+	/// `after_all` hooks.
 	async fn exercise_suite(
 		&self,
 		suite: &LoadedSuite,
 		target: &ExecTarget<'_>,
 	) -> Result<Vec<CaseReport>> {
+		// Preparation ends with `before_all`: when it fails there is nothing for
+		// `after_all` to undo, and the suite fails as a failed preparation does.
 		let actors = self
 			.prepare_suite(suite, target.host, target.namespace, target.database, target.source)
 			.await?;
 		let mut cases = Vec::new();
-		for case in &suite.spec.cases {
-			self.check_interrupted()?;
-			let case_start = Instant::now();
-			let case_result = run_case(case, &actors, target.api_url, self.timeout_ms).await;
+		let ran = self.run_cases(suite, target, &actors, &mut cases).await;
 
-			let report = match case_result {
-				Ok(mut report) => {
-					report.duration_ms = case_start.elapsed().as_millis();
-					report
-				}
-				Err(err) => CaseReport {
-					name: case.name.clone(),
-					kind: case.kind.label().to_string(),
-					duration_ms: case_start.elapsed().as_millis(),
+		// `after_all` runs however the cases went, but not once interrupted:
+		// teardown removes the database anyway, and Ctrl-C should stop promptly.
+		if !self.interrupted.load(Ordering::SeqCst)
+			&& !self.hooks(suite, HookPoint::AfterAll).is_empty()
+		{
+			let started = Instant::now();
+			if let Err(err) = self.run_hooks(suite, HookPoint::AfterAll, &actors).await {
+				cases.push(CaseReport {
+					name: HookPoint::AfterAll.label().to_string(),
+					kind: "hook".to_string(),
+					duration_ms: started.elapsed().as_millis(),
 					passed: false,
 					message: Some(format!("{err:#}")),
 					assertions: Vec::new(),
-				},
+				});
+			}
+		}
+		ran?;
+		Ok(cases)
+	}
+
+	/// Run the suite's cases, each between its `before_each` and `after_each` hooks,
+	/// then its --exec command.
+	async fn run_cases(
+		&self,
+		suite: &LoadedSuite,
+		target: &ExecTarget<'_>,
+		actors: &HashMap<String, ActorSession>,
+		cases: &mut Vec<CaseReport>,
+	) -> Result<()> {
+		for case in &suite.spec.cases {
+			self.check_interrupted()?;
+			let case_start = Instant::now();
+
+			// A failed `before_each` fails the case without running it: its
+			// starting state is not the one it was written for.
+			let mut report = match self.run_hooks(suite, HookPoint::BeforeEach, actors).await {
+				Err(err) => failed_case(case, &err),
+				Ok(()) => run_case(case, actors, target.api_url, self.timeout_ms)
+					.await
+					.unwrap_or_else(|err| failed_case(case, &err)),
 			};
+			// `after_each` runs whether the case passed or not, so it can put back
+			// what the case changed.
+			if let Err(err) = self.run_hooks(suite, HookPoint::AfterEach, actors).await {
+				report.passed = false;
+				let hook = format!("{err:#}");
+				report.message = Some(match report.message.take() {
+					Some(message) => format!("{message}; {hook}"),
+					None => hook,
+				});
+			}
+			report.duration_ms = case_start.elapsed().as_millis();
 
 			let failed = !report.passed;
 			cases.push(report);
 			if self.opts.fail_fast && failed {
-				return Ok(cases);
+				return Ok(());
 			}
 		}
 		if !self.opts.exec.is_empty() {
 			self.check_interrupted()?;
-			cases.push(run_exec(&self.opts.exec, target, &actors, &self.interrupted).await?);
+			cases.push(run_exec(&self.opts.exec, target, actors, &self.interrupted).await?);
 		}
-		Ok(cases)
+		Ok(())
+	}
+
+	/// The `tests/` directory, which `tests/config.toml` paths are relative to.
+	fn tests_dir(&self) -> PathBuf {
+		PathBuf::from(self.cfg.folder()).join("tests")
+	}
+
+	/// The hooks a suite runs at `point`, in order, each with the directory its
+	/// `file` is relative to.
+	///
+	/// Hooks nest the way they do in other test frameworks: the config's run
+	/// around the suite's, so for `before_*` the config's run first and for
+	/// `after_*` the suite's do.
+	fn hooks<'a>(
+		&'a self,
+		suite: &'a LoadedSuite,
+		point: HookPoint,
+	) -> Vec<(&'a FixtureSpec, PathBuf)> {
+		let (global, own) = match point {
+			HookPoint::BeforeAll => (&self.global.before_all, &suite.spec.before_all),
+			HookPoint::BeforeEach => (&self.global.before_each, &suite.spec.before_each),
+			HookPoint::AfterEach => (&self.global.after_each, &suite.spec.after_each),
+			HookPoint::AfterAll => (&self.global.after_all, &suite.spec.after_all),
+		};
+		let tests_dir = self.tests_dir();
+		let suite_dir =
+			suite.path.parent().map_or_else(|| tests_dir.join("suites"), Path::to_path_buf);
+		let global = global.iter().map(|hook| (hook, tests_dir.clone()));
+		let own = own.iter().map(|hook| (hook, suite_dir.clone()));
+		match point {
+			HookPoint::BeforeAll | HookPoint::BeforeEach => global.chain(own).collect(),
+			HookPoint::AfterEach | HookPoint::AfterAll => own.chain(global).collect(),
+		}
+	}
+
+	/// Run a suite's hooks at `point`, stopping at the first that fails.
+	async fn run_hooks(
+		&self,
+		suite: &LoadedSuite,
+		point: HookPoint,
+		actors: &HashMap<String, ActorSession>,
+	) -> Result<()> {
+		for (hook, base_dir) in self.hooks(suite, point) {
+			apply_sql_spec(hook, actors, &base_dir, &self.vars, point.label()).await?;
+		}
+		Ok(())
 	}
 
 	/// Fail once the runner has been interrupted, so the caller tears down and stops.
@@ -366,7 +459,7 @@ impl RunnerContext {
 			)?;
 		}
 
-		let tests_dir = PathBuf::from(self.cfg.folder()).join("tests");
+		let tests_dir = self.tests_dir();
 		let tests_suites_dir = tests_dir.join("suites");
 		for fixture in self.global.fixtures.iter().filter(|f| fixture_targets_root(f)) {
 			apply_fixture(fixture, &bootstrap_actors, &tests_dir, &self.vars).await?;
@@ -386,6 +479,8 @@ impl RunnerContext {
 			apply_fixture(fixture, &actors, suite_base, &self.vars).await?;
 		}
 
+		self.run_hooks(suite, HookPoint::BeforeAll, &actors).await?;
+
 		Ok(actors)
 	}
 
@@ -393,9 +488,17 @@ impl RunnerContext {
 	async fn build_schema(&self, db: &Surreal<Any>, source: SchemaSource) -> Result<()> {
 		match source {
 			SchemaSource::Sync | SchemaSource::Both => {
-				sync::run_sync(
-					db,
-					SyncOpts {
+				// Every selected module, in dependency order, as `surrealkit sync`
+				// applies them, so a suite database holds the whole schema.
+				for layout in &self.schema_layouts {
+					let module = layout.module();
+					let files = sync::collect_filesystem_schema_files(
+						layout.folder(),
+						&layout.schema_dir(),
+						module,
+						false,
+					)?;
+					let opts = SyncOpts {
 						watch: false,
 						debounce_ms: 250,
 						dry_run: false,
@@ -406,18 +509,22 @@ impl RunnerContext {
 						allow_all_statements: false,
 						vars: self.vars.clone(),
 						folder: self.cfg.folder().to_owned(),
-						module: crate::module::Module::default_module(),
+						module: module.clone(),
 						typegen_ts_out: None,
 						typegen_ts_format: None,
+						typegen_ts_table_constants: false,
 						typegen_json_out: None,
 						typegen_strict: false,
 						typegen_omit_generated_at: false,
 						typegen_schema_version: crate::typegen::SchemaVersion::V1,
 						typegen_emitters: Vec::new(),
 						typegen_acknowledge: Default::default(),
-					},
-				)
-				.await
+					};
+					sync::run_sync_with_filesystem_sources(db, opts, layout, &files)
+						.await
+						.with_context(|| format!("syncing schema module {:?}", module.name()))?;
+				}
+				Ok(())
 			}
 			SchemaSource::Rollouts => {
 				let report = crate::rollout::run_up(
@@ -1367,27 +1474,48 @@ async fn execute_sql_value(db: &Surreal<Any>, sql: &str) -> Result<Value> {
 }
 
 async fn apply_fixture(
-	fixture: &crate::tester::types::FixtureSpec,
+	fixture: &FixtureSpec,
 	actors: &HashMap<String, ActorSession>,
 	base_dir: &Path,
 	vars: &TemplateVars,
 ) -> Result<()> {
-	let actor_name = actor_name_or_default(fixture.actor.as_deref());
-	let actor = require_actor(actors, actor_name)?;
-	let raw_sql = fixture_sql(fixture, base_dir)?;
-	let sql = vars.apply(&raw_sql).with_context(|| {
-		format!(
-			"applying template variables to fixture '{}'",
-			fixture.name.as_deref().unwrap_or("unnamed")
-		)
-	})?;
-	execute_sql_value(&actor.db, &sql).await.with_context(|| {
-		format!("fixture '{}' failed", fixture.name.as_deref().unwrap_or("unnamed"))
-	})?;
+	apply_sql_spec(fixture, actors, base_dir, vars, "fixture").await
+}
+
+/// Run a fixture or hook as its actor. `what` names it in errors: `fixture`,
+/// `before_each` and so on.
+async fn apply_sql_spec(
+	spec: &FixtureSpec,
+	actors: &HashMap<String, ActorSession>,
+	base_dir: &Path,
+	vars: &TemplateVars,
+	what: &str,
+) -> Result<()> {
+	let name = spec.name.as_deref().unwrap_or("unnamed");
+	let actor_name = actor_name_or_default(spec.actor.as_deref());
+	let actor =
+		require_actor(actors, actor_name).with_context(|| format!("{what} '{name}' failed"))?;
+	let raw_sql = fixture_sql(spec, base_dir).with_context(|| format!("{what} '{name}' failed"))?;
+	let sql = vars
+		.apply(&raw_sql)
+		.with_context(|| format!("applying template variables to {what} '{name}'"))?;
+	execute_sql_value(&actor.db, &sql).await.with_context(|| format!("{what} '{name}' failed"))?;
 	Ok(())
 }
 
-fn fixture_sql(fixture: &crate::tester::types::FixtureSpec, base_dir: &Path) -> Result<String> {
+/// The report of a case that failed before it could report for itself.
+fn failed_case(case: &CaseSpec, err: &anyhow::Error) -> CaseReport {
+	CaseReport {
+		name: case.name.clone(),
+		kind: case.kind.label().to_string(),
+		duration_ms: 0,
+		passed: false,
+		message: Some(format!("{err:#}")),
+		assertions: Vec::new(),
+	}
+}
+
+fn fixture_sql(fixture: &FixtureSpec, base_dir: &Path) -> Result<String> {
 	match (&fixture.sql, &fixture.file) {
 		(Some(sql), None) => Ok(sql.clone()),
 		(None, Some(file)) => {
@@ -1416,7 +1544,7 @@ fn resolve_fixture_path(base_dir: &Path, file: &str) -> PathBuf {
 	}
 }
 
-fn fixture_targets_root(fixture: &crate::tester::types::FixtureSpec) -> bool {
+fn fixture_targets_root(fixture: &FixtureSpec) -> bool {
 	matches!(fixture.actor.as_deref(), None | Some("root"))
 }
 
@@ -1424,14 +1552,9 @@ async fn cleanup_suite_db(cfg: &DbCfg, host: &str, namespace: &str, database: &s
 	let db = create_surreal_client(&host.to_string())
 		.await
 		.with_context(|| format!("connecting for cleanup {host}"))?;
+	super::actors::sign_in_as_connection(&db, cfg, namespace, "cleanup").await?;
 	match cfg.auth_level() {
 		AuthLevel::Root => {
-			db.signin(surrealdb::opt::auth::Root {
-				username: cfg.user().to_string(),
-				password: cfg.pass().to_string(),
-			})
-			.await
-			.context("cleanup signin failed (auth_level=root)")?;
 			db.use_ns(namespace).await?;
 			let drop_db = format!("REMOVE DATABASE IF EXISTS {};", database);
 			let resp = db.query(drop_db).await?;
@@ -1441,13 +1564,7 @@ async fn cleanup_suite_db(cfg: &DbCfg, host: &str, namespace: &str, database: &s
 			let _ = resp.check();
 		}
 		AuthLevel::Namespace => {
-			db.signin(surrealdb::opt::auth::Namespace {
-				namespace: namespace.to_string(),
-				username: cfg.user().to_string(),
-				password: cfg.pass().to_string(),
-			})
-			.await
-			.context("cleanup signin failed (auth_level=namespace)")?;
+			db.use_ns(namespace).await?;
 			let drop_db = format!("REMOVE DATABASE IF EXISTS {};", database);
 			let resp = db.query(drop_db).await?;
 			let _ = resp.check();
